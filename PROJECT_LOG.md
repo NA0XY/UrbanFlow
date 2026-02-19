@@ -1,0 +1,121 @@
+# 🌊 UrbanFlow: Developer Diary & Work Log
+
+**Use Case:** Spatio-Temporal Graph Neural Network for Urban Flood Prediction  
+**Last Updated:** February 20, 2026 (02:00 AM IST)
+
+---
+
+## 👥 Team & Roles
+
+| Role | Member | Responsibilities |
+| :--- | :--- | :--- |
+| **Lead Data Engineer & ML Architect** | **Harsh Singhal** | Backend Architecture, Data Pipelines, GNN Model, Hardware Optimization |
+| **Frontend Developer & UI/UX** | **Parinita** | React Interface, Mapbox/Deck.gl Visualization, User Experience |
+
+---
+
+## 🏗️ 1. Project Overview
+
+**Mission:** To build a robust, Spatio-Temporal Graph Neural Network (ST-GNN) capable of predicting urban flood risk at a hyper-local level.
+
+**Core Innovation:** Unlike traditional hydrological models that rely on slow, computationally expensive Partial Differential Equations (PDEs), **UrbanFlow** leverages Graph Neural Networks (GNNs) to learn the physics of water flow across complex urban topographies. This enables near **real-time inference** suitable for emergency response scenarios.
+
+---
+
+## 🛠️ 2. Technology Stack (Selected by Harsh)
+
+### Core Backend & Machine Learning
+*   ![Python](https://img.shields.io/badge/Python-3.10+-blue?logo=python&logoColor=white) **Language:** Python 3.10+ (Testing compatibility with 3.14 via unpinned dependencies)
+*   ![FastAPI](https://img.shields.io/badge/FastAPI-0.104+-009688?logo=fastapi&logoColor=white) **Framework:** High-performance API layer.
+*   ![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-EE4C2C?logo=pytorch&logoColor=white) **Machine Learning:** PyTorch + PyTorch Geometric (PyG) for Graph Neural Networks.
+*   ![H3](https://img.shields.io/badge/Uber_H3-Resolution_9-black) **Spatial Indexing:** Hexagonal Hierarchical Spatial Index.
+
+### Geospatial Data Engineering
+*   **GeoPandas & Shapely:** Vector data manipulation and spatial operations.
+*   **OSMnx:** Retrieval of OpenStreetMap street networks and building footprints.
+*   **Rasterio:** High-performance raster I/O (handling DEM/Satellite imagery).
+*   **Folium:** Interactive map visualization and QA debugging.
+
+### Infrastructure & Operations
+*   **Data Format:** Parquet (Columnar storage for fast I/O) & GeoJSON (Interoperability).
+*   **Compute Strategy:** Hybrid CPU/GPU Architecture.
+
+---
+
+## 📅 3. Architectural Decision Record (ADR) - Executed by Harsh
+
+### 3.1. Hybrid Compute Architecture Strategy [Feb 19, 22:45]
+*   **Author:** Harsh Singhal
+*   **Context:** Urban flood modeling requires two distinct compute profiles:
+    1.  Memory-intensive spatial joins (e.g., mapping 100k buildings to 15k hexagons).
+    2.  Compute-intensive matrix multiplications (GNN Message Passing).
+*   **Decision:** Harsh designed a decoupled pipeline:
+    *   **Phase 1 & 2 (Data Engineering):** Runs entirely on **CPU**. Leverages vectorized operations in Pandas/GeoPandas.
+    *   **Phase 3 (Model Training):** Runs on **NVIDIA T4 GPU (16GB VRAM)**. The data is pre-processed into lightweight Graph Batches to fit comfortably in VRAM.
+*   **Impact:** Enables development on standard laptops without requiring a GPU until the final training phase.
+
+### 3.2. Config-Driven Multi-City Architecture [Feb 19, 23:15]
+*   **Author:** Harsh Singhal
+*   **Problem:** Hardcoding city coordinates (e.g., `lat=12.97`) makes code brittle and hard to scale.
+*   **Solution:** Harsh implemented a YAML-based configuration engine.
+    *   **Configuration:** `configs/cities.yaml` is the single source of truth for all spatial metadata (CRS, Bounding Box, Resolution).
+    *   **Dynamic Execution:** Scripts accept a `--city` CLI argument, allowing the same codebase to process Bengaluru, Mumbai, or Delhi without code changes.
+
+### 3.3. Spatial Discretization (The H3 Grid) [Feb 19, 23:45]
+*   **Author:** Harsh Singhal
+*   **Choice:** Uber H3 Hexagonal Grid System.
+*   **Rationale:**
+    *   **Uniform Adjacency:** Hexagons have 6 equidistant neighbors, simplifying Graph Convolution logic compared to squares (which have edge vs. corner neighbors).
+    *   **Resolution 9:** Harsh selected Resolution 9 (~0.1km² area, ~174m edge length) as the "Goldilocks" zone—fine enough to capture street-level flooding, but coarse enough to keep the graph size manageable (7k–15k nodes per city).
+
+### 3.4. The "Compute Masking" Strategy [Feb 20, 00:30]
+*   **Author:** Harsh Singhal
+*   **Context:** Flood waters ignore political boundaries. Simulating only inside official city limits (e.g., BBMP) is physically inaccurate because water flows in from upstream suburbs.
+*   **Innovation:** Harsh implemented a dual-layer spatial mask:
+    1.  **Simulation Domain (Bounding Box):** A large rectangular region capturing the entire metropolitan catchment area. This is where physics happens.
+    2.  **Visualization Domain (`is_core`):** A boolean mask derived from the city's natural boundary buffer.
+        *   `is_core=1`: The "Official" city. Displayed prominently in the UI.
+        *   `is_core=0`: The "Buffer" zone. Hidden in UI, but essential for the GNN to understand inflow/outflow.
+
+### 3.5. Elevation Sampling Strategy (Rasterio vs. Rasterstats) [Feb 20, 01:50]
+*   **Author:** Harsh Singhal
+*   **Context:** The initial plan used `rasterstats` for zonal statistics. However, this library depends on `fiona` and `gdal`, which have complex compilation requirements on Windows (often failing with DLL errors).
+*   **Decision:** Harsh refactored the pipeline to use **Pure Rasterio**.
+    *   **Technique:** Instead of calculating aggregate statistics (mean/median) for the entire hexagon polygon, the script calculates the **Centroid** of each hexagon and samples the elevation value at that exact point using `rasterio.sample()`.
+*   **Impact:** Removed vulnerable dependencies (`fiona`, `rasterstats`), significantly improving cross-platform compatibility and installation reliability.
+
+---
+
+## 📂 4. Implementation Log (Code by Harsh)
+
+### Phase 1: Grid Generation
+*   **Script:** `data_pipeline/generate_hex_grid.py`
+*   **Features:** Config parsing, dynamic BBox handling, H3 polyfilling, spatial join for Core Masking.
+*   **Output:** `data/raw/{city}/{city}_hex_grid.geojson`
+*   **Timestamp:** Feb 19, 23:55
+
+### Phase 2: Topography & Graph Construction
+*   **Script:** `data_pipeline/build_surface_edges.py`
+*   **Logic:**
+    1.  Validates `dem.tif` covers the H3 grid.
+    2.  **Elevation Sampling:** Calculates the centroid of every hexagon and samples the specific elevation value using `rasterio` (bypassing `rasterstats` dependencies).
+    3.  Constructs the **Graph Topology**: An edge exists from Hex A → Hex B if and only if:
+        *   They are neighbors (k=1).
+        *   Elevation(A) > Elevation(B) (Water flows downhill).
+*   **Output:** `data/processed/{city}/{city}_surface_edges.parquet`
+*   **Timestamp:** Feb 20, 01:55
+
+### Quality Assurance Tools
+*   **Script:** `data_pipeline/visualize_hex.py`
+*   **Function:** Generates interactive HTML maps to visually verify:
+    *   Grid coverage vs. Satellite imagery.
+    *   Correctness of the `is_core` masking logic.
+*   **Timestamp:** Feb 20, 00:15
+
+---
+
+## 🔮 5. Future Roadmap
+
+*   **Phase 3 (Features):** Integration of Soil Imperviousness (Satellite Data) and Rainfall inputs.
+*   **Phase 4 (Training):** Implementing the Temporal Graph Convolutional Network (T-GCN) model.
+*   **Phase 5 (Deployment):** Serving the model via FastAPI for real-time inference.
