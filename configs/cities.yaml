@@ -1,0 +1,21 @@
+cities:
+  bengaluru:
+    name: "Bengaluru, Karnataka, India"
+    h3_resolution: 9
+    epsg: 32643
+  mumbai:
+    name: "Mumbai, Maharashtra, India"
+    h3_resolution: 9
+    epsg: 32643
+  chennai:
+    name: "Chennai, Tamil Nadu, India"
+    h3_resolution: 9
+    epsg: 32644
+  delhi:
+    name: "New Delhi, Delhi, India"
+    h3_resolution: 9
+    epsg: 32643
+  hyderabad:
+    name: "Hyderabad, Telangana, India"
+    h3_resolution: 9
+    epsg: 32644

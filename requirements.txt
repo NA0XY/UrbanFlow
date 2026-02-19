@@ -1,0 +1,7 @@
+fastapi==0.104.1
+uvicorn==0.24.0
+pydantic==2.4.2
+h3==3.7.6
+osmnx==1.9.1
+geopandas==0.14.3
+shapely==2.0.3

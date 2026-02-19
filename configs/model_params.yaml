@@ -1,0 +1,13 @@
+# GAT/GRU Hyperparameters
+gat:
+  in_channels: 10
+  hidden_channels: 64
+  out_channels: 16
+  heads: 4
+gru:
+  hidden_size: 64
+  num_layers: 2
+training:
+  epochs: 100
+  batch_size: 32
+  learning_rate: 0.001
