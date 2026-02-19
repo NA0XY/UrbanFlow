@@ -3,6 +3,11 @@ cities:
     name: "Bengaluru, Karnataka, India"
     h3_resolution: 9
     epsg: 32643
+    bbox:
+      north: 13.1500
+      south: 12.8000
+      east: 77.8000
+      west: 77.4000
   mumbai:
     name: "Mumbai, Maharashtra, India"
     h3_resolution: 9

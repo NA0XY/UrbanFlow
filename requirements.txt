@@ -6,3 +6,4 @@ osmnx
 geopandas
 shapely
 PyYAML
+folium

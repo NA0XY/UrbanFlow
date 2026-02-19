@@ -6,7 +6,7 @@ import h3
 import osmnx as ox
 import geopandas as gpd
 import time
-from shapely.geometry import Polygon, mapping
+from shapely.geometry import Polygon, mapping, box
 from pathlib import Path
 
 # Setup paths
@@ -26,22 +26,33 @@ def fetch_boundary(city_name):
         gdf = ox.geocode_to_gdf(city_name)
         if gdf.empty:
             raise ValueError(f"No boundary found for {city_name}")
-        return gdf.iloc[0].geometry
+        return gdf
     except Exception as e:
         print(f"Error fetching boundary: {e}")
         sys.exit(1)
 
 def generate_hex_grid(city_key, city_config):
-    """Generate H3 hex grid for the city."""
+    """Generate H3 hex grid for the city with 'is_core' masking."""
     city_name = city_config["name"]
     resolution = city_config["h3_resolution"]
     
-    # 1. Fetch Boundary
-    boundary_poly = fetch_boundary(city_name)
+    # 1. Determine Grid Boundary (BBox vs OSM)
+    if "bbox" in city_config:
+        print(f"Using Bounding Box for {city_name} from config...")
+        bbox = city_config["bbox"]
+        # shapely.geometry.box(minx, miny, maxx, maxy) -> (west, south, east, north)
+        grid_boundary_poly = box(bbox["west"], bbox["south"], bbox["east"], bbox["north"])
+    else:
+        # Fallback to OSM
+        boundary_gdf = fetch_boundary(city_name)
+        grid_boundary_poly = boundary_gdf.iloc[0].geometry
     
-    # 2. Convert to GeoJSON-like dict
-    geo_json = mapping(boundary_poly)
-    
+    # 2. Fetch Core Boundary for Masking
+    print(f"Fetching core city boundary for masking: {city_name}...")
+    core_gdf = fetch_boundary(city_name)
+    # Buffer by 0.04 degrees (~4-5km) to capture suburbs
+    core_poly = core_gdf.iloc[0].geometry.buffer(0.04)
+
     # 3. Generate H3 Hexagons
     print(f"Generating H3 hexagons at resolution {resolution}...")
     
@@ -62,21 +73,23 @@ def generate_hex_grid(city_key, city_config):
     
     try:
         # Check if MultiPolygon
-        if boundary_poly.geom_type == 'MultiPolygon':
+        if grid_boundary_poly.geom_type == 'MultiPolygon':
             print("Found MultiPolygon boundary, processing parts...")
-            for part in boundary_poly.geoms:
+            for part in grid_boundary_poly.geoms:
                 latlng_poly = to_latlng_poly(part)
                 part_hexes = h3.polygon_to_cells(latlng_poly, resolution)
                 hex_ids.update(part_hexes)
         else:
             # Single Polygon
-            latlng_poly = to_latlng_poly(boundary_poly)
+            latlng_poly = to_latlng_poly(grid_boundary_poly)
             hex_ids = h3.polygon_to_cells(latlng_poly, resolution)
             
     except AttributeError:
-        # Fallback to v3 if LatLngPoly doesn't exist (unlikely given previous output)
+        # Fallback to v3 styling (using mapping)
         print("Fallback to v3 styling (using mapping)")
+        geo_json = mapping(grid_boundary_poly)
         hex_ids = h3.polyfill(geo_json, resolution, geo_json_conformant=True)
+        
     except Exception as e:
         print(f"H3 Generation Failed: {e}")
         sys.exit(1)
@@ -114,7 +127,19 @@ def generate_hex_grid(city_key, city_config):
         crs="EPSG:4326"
     )
     
-    # 6. Save to File
+    # 6. Compute Masking
+    print("Computing 'is_core' mask...")
+    # Check intersection with buffered core polygon
+    # Note: intersecting 15k hexagons with a complex polygon might take a moment.
+    # Using spatial index is automatic in recent GeoPandas for sjoin/intersects if not bulk
+    
+    # Vectorized check
+    gdf_hex['is_core'] = gdf_hex.intersects(core_poly).astype(int)
+    
+    core_count = gdf_hex['is_core'].sum()
+    print(f"Identified {core_count} core hexagons out of {len(gdf_hex)}.")
+    
+    # 7. Save to File
     output_dir = DATA_RAW_DIR / city_key
     os.makedirs(output_dir, exist_ok=True)
     output_path = output_dir / f"{city_key}_hex_grid.geojson"
