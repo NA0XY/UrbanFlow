@@ -5,6 +5,7 @@ import sys
 import h3
 import osmnx as ox
 import geopandas as gpd
+import time
 from shapely.geometry import Polygon, mapping
 from pathlib import Path
 
@@ -43,8 +44,44 @@ def generate_hex_grid(city_key, city_config):
     
     # 3. Generate H3 Hexagons
     print(f"Generating H3 hexagons at resolution {resolution}...")
-    hex_ids = h3.polyfill(geo_json, resolution, geo_json_conformant=True)
-    print(f"Generated {len(hex_ids)} hexagons.")
+    
+    start_time = time.time()
+    
+    def to_latlng_poly(poly_geom):
+        """Convert Shapely Polygon to h3.LatLngPoly (swapping coords)."""
+        # Exterior
+        outer = [(lat, lon) for lon, lat in poly_geom.exterior.coords]
+        # Interiors
+        holes = []
+        for interior in poly_geom.interiors:
+            holes.append([(lat, lon) for lon, lat in interior.coords])
+        
+        return h3.LatLngPoly(outer, *holes)
+
+    hex_ids = set()
+    
+    try:
+        # Check if MultiPolygon
+        if boundary_poly.geom_type == 'MultiPolygon':
+            print("Found MultiPolygon boundary, processing parts...")
+            for part in boundary_poly.geoms:
+                latlng_poly = to_latlng_poly(part)
+                part_hexes = h3.polygon_to_cells(latlng_poly, resolution)
+                hex_ids.update(part_hexes)
+        else:
+            # Single Polygon
+            latlng_poly = to_latlng_poly(boundary_poly)
+            hex_ids = h3.polygon_to_cells(latlng_poly, resolution)
+            
+    except AttributeError:
+        # Fallback to v3 if LatLngPoly doesn't exist (unlikely given previous output)
+        print("Fallback to v3 styling (using mapping)")
+        hex_ids = h3.polyfill(geo_json, resolution, geo_json_conformant=True)
+    except Exception as e:
+        print(f"H3 Generation Failed: {e}")
+        sys.exit(1)
+
+    print(f"Generated {len(hex_ids)} hexagons in {time.time() - start_time:.2f}s.")
     
     # 4. Reconstruct Geometry
     hex_polys = []
@@ -53,8 +90,16 @@ def generate_hex_grid(city_key, city_config):
     print("Reconstructing hexagon geometries...")
     for hid in hex_ids:
         try:
-            # h3_to_geo_boundary returns tuples of (lat, lon)
-            boundary_coords = h3.h3_to_geo_boundary(hid, geo_json=True)
+            # Handle API differences for boundary generation
+            try:
+                # v4 API: cell_to_boundary returns (lat, lon) tuples
+                boundary_coords = h3.cell_to_boundary(hid)
+                # Swap to (lon, lat) for Shapely/GeoJSON
+                boundary_coords = [(lon, lat) for lat, lon in boundary_coords]
+            except AttributeError:
+                # v3 API: h3_to_geo_boundary(geo_json=True) returns (lon, lat)
+                boundary_coords = h3.h3_to_geo_boundary(hid, geo_json=True)
+            
             # Create Polygon from coordinates
             poly = Polygon(boundary_coords)
             hex_polys.append(poly)
