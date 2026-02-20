@@ -112,6 +112,31 @@
     *   Correctness of the `is_core` masking logic.
 *   **Timestamp:** Feb 20, 00:15
 
+### Graph Connectivity Inspector
+*   **Script:** `data_pipeline/visualize_graph.py`
+*   **Function:** Interactive verification of flow direction.
+    *   **Features:** Elevation Choropleth (YlOrRd) + Flow Vectors (`AntPath`).
+    *   **Checks:** Verifies that edges strictly follow terrain gradients (Source > Target).
+*   **Timestamp:** Feb 20, 02:05
+
+### Automated Graph Physics Auditor
+*   **Script:** `data_pipeline/validate_graph_physics.py`
+*   **Function:** Automated integrity check for the directed graph.
+*   **Test Suite:**
+    *   **Gravity Law:** Ensures 100% of edges flow downhill (Elevation_Source > Elevation_Target).
+    *   **Sink Analysis:** Identifies dead-end nodes (potential pits/lakes).
+    *   **Orphan Check:** Verifies all edges connect to valid hexagons in the GeoJSON.
+*   **Timestamp:** Feb 20, 02:25
+
+### Data Version Control (DVC) Integration
+*   **Tool:** `dvc` (Iterative.ai)
+*   **Purpose:** To manage large geospatial datasets (`.geojson`, `.parquet`, `.tif`) that cannot be stored in Git.
+*   **Configuration:**
+    *   Initialize DVC in the repo.
+    *   Track `data/` directory.
+    *   Enable reproducible data pipelines.
+*   **Timestamp:** Feb 20, 13:15
+
 ---
 
 ## 🔮 5. Future Roadmap

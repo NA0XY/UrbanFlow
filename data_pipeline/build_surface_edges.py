@@ -126,6 +126,10 @@ def build_surface_edges(city_key):
          gdf["elevation_m"] = gdf["elevation_m"].fillna(0)
          
     print(f"Elevation extracted. Range: {gdf['elevation_m'].min():.2f}m to {gdf['elevation_m'].max():.2f}m")
+    
+    # Save enriched GeoJSON with elevation
+    print("Saving enriched Hex Grid (with elevation) to GeoJSON...")
+    gdf.to_file(hex_path, driver="GeoJSON")
 
     # 5. Graph Edge Construction
     print("Constructing topography-based flow edges...")
