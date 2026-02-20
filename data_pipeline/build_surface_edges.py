@@ -1,0 +1,208 @@
+import argparse
+import sys
+import os
+import yaml
+import h3
+import geopandas as gpd
+import pandas as pd
+import rasterio
+import numpy as np
+from pathlib import Path
+from termcolor import colored
+
+# Setup paths
+BASE_DIR = Path(__file__).parent.parent
+CONFIG_PATH = BASE_DIR / "configs" / "cities.yaml"
+DATA_RAW_DIR = BASE_DIR / "data" / "raw"
+DATA_PROCESSED_DIR = BASE_DIR / "data" / "processed"
+
+def load_config():
+    """Load cities configuration.
+
+    Returns:
+        dict: The cities configuration dictionary.
+    """
+    with open(CONFIG_PATH, "r") as f:
+        return yaml.safe_load(f)["cities"]
+
+def build_surface_edges(city_key):
+    """Build directed edges based on elevation data using Rasterio sampling.
+
+    Args:
+        city_key (str): The key for the city (e.g., 'bengaluru').
+    """
+    
+    # Paths
+    hex_path = DATA_RAW_DIR / city_key / f"{city_key}_hex_grid.geojson"
+    dem_path = DATA_RAW_DIR / city_key / "dem.tif"
+    output_dir = DATA_PROCESSED_DIR / city_key
+    output_path = output_dir / f"{city_key}_surface_edges.parquet"
+    
+    print(colored(f"Building surface edges for {city_key} (Rasterio Method)...", "cyan"))
+    
+    # 0. Check Validation - Files Exist
+    if not hex_path.exists():
+        print(colored(f"Error: Hex grid not found at {hex_path}", "red"))
+        sys.exit(1)
+        
+    if not dem_path.exists():
+        print(colored(f"Error: DEM file not found at {dem_path}", "red"))
+        print(colored("Please place the DEM file (dem.tif) in the city's raw data folder.", "yellow"))
+        sys.exit(1)
+
+    # 1. Load Data
+    print("Loading hex grid...")
+    gdf = gpd.read_file(hex_path)
+    
+    print("Loading DEM...")
+    try:
+        raster = rasterio.open(dem_path)
+    except Exception as e:
+        print(colored(f"Error opening DEM file: {e}", "red"))
+        sys.exit(1)
+
+    # 2. CRS Validation & Alignment
+    print(f"Hex CRS: {gdf.crs}")
+    print(f"DEM CRS: {raster.crs}")
+    
+    if gdf.crs != raster.crs:
+        print(colored("CRS Mismatch. Reprojecting Hex Grid to match DEM...", "yellow"))
+        gdf = gdf.to_crs(raster.crs)
+    
+    # 3. Coverage Validation
+    print("Verifying DEM coverage...")
+    minx, miny, maxx, maxy = gdf.total_bounds
+    dem_minx, dem_miny, dem_maxx, dem_maxy = raster.bounds
+    
+    # Tolerance for float comparison
+    tolerance = 1e-6
+    if (minx < dem_minx - tolerance or 
+        miny < dem_miny - tolerance or 
+        maxx > dem_maxx + tolerance or 
+        maxy > dem_maxy + tolerance):
+        
+        print(colored("CRITICAL ERROR: DEM does not cover the entire hex grid.", "red"))
+        print(f"Hex Bounds: {minx:.4f}, {miny:.4f}, {maxx:.4f}, {maxy:.4f}")
+        print(f"DEM Bounds: {dem_minx:.4f}, {dem_miny:.4f}, {dem_maxx:.4f}, {dem_maxy:.4f}")
+        print(colored("Please download a larger DEM that covers the full city and bounding box.", "yellow"))
+        sys.exit(1)
+    
+    print(colored("Coverage check passed.", "green"))
+
+    # 4. Elevation Extraction (Rasterio Sample)
+    print("Sampling elevation at hexagon centroids...")
+    
+    # Calculate centroids
+    centroids = gdf.geometry.centroid
+    
+    # Prepare coordinates list [(x, y), ...]
+    coords = [(point.x, point.y) for point in centroids]
+    
+    # Sample from raster
+    # raster.sample returns a generator of arrays (one value per band)
+    try:
+        sampled_values = raster.sample(coords)
+        # Extract the first band value
+        elevations = [val[0] for val in sampled_values]
+    except Exception as e:
+        print(colored(f"Error sampling elevation: {e}", "red"))
+        sys.exit(1)
+        
+    gdf["elevation_m"] = elevations
+    
+    # Handle NoData or NaNs
+    # Check raster nodata value
+    nodata = raster.nodata
+    if nodata is not None:
+         # formatted string to handle potential float/int diff
+        mask = gdf["elevation_m"] == nodata
+        if mask.any():
+            print(colored(f"Warning: {mask.sum()} hexagons have NoData value. Filling with 0.", "yellow"))
+            gdf.loc[mask, "elevation_m"] = 0
+
+    # Also check numpy nans
+    if gdf["elevation_m"].isnull().any():
+         print(colored("Warning: NaN elevations found. Filling with 0.", "yellow"))
+         gdf["elevation_m"] = gdf["elevation_m"].fillna(0)
+         
+    print(f"Elevation extracted. Range: {gdf['elevation_m'].min():.2f}m to {gdf['elevation_m'].max():.2f}m")
+
+    # 5. Graph Edge Construction
+    print("Constructing topography-based flow edges...")
+    
+    # Create lookup map: hex_id -> elevation
+    elevation_map = dict(zip(gdf["hex_id"], gdf["elevation_m"]))
+    
+    edges = []
+    count_processed = 0
+    
+    for _, row in gdf.iterrows():
+        source_hex = row["hex_id"]
+        source_elev = row["elevation_m"]
+        
+        # Get neighbors
+        try:
+            # H3 v4
+            neighbors = h3.grid_disk(source_hex, 1)
+        except AttributeError:
+             # v3 fallback
+            neighbors = h3.k_ring(source_hex, 1)
+
+        for target_hex in neighbors:
+            if target_hex == source_hex:
+                continue
+            
+            # Boundary check
+            if target_hex not in elevation_map:
+                continue
+            
+            target_elev = elevation_map[target_hex]
+            
+            # Flow Condition: Source > Target
+            if source_elev > target_elev:
+                elevation_diff = source_elev - target_elev
+                edges.append({
+                    "source": source_hex,
+                    "target": target_hex,
+                    "elevation_diff": float(elevation_diff),
+                    "slope": float(elevation_diff) # Proxy for now
+                })
+                
+        count_processed += 1
+        if count_processed % 2000 == 0:
+            print(f"\rProcessed {count_processed} hexagons...", end="")
+            
+    print(f"\rProcessed {count_processed} hexagons. Generated {len(edges)} edges.")
+
+    # 6. Save as Parquet
+    print("Saving edges to Parquet...")
+    
+    edges_df = pd.DataFrame(edges)
+    
+    if edges_df.empty:
+        print(colored("Warning: No edges generated! Grid might be perfectly flat.", "yellow"))
+    else:
+        os.makedirs(output_dir, exist_ok=True)
+        edges_df.to_parquet(output_path, index=False)
+        print(colored(f"Success! Saved edges to {output_path}", "green"))
+    
+    raster.close()
+
+def main():
+    """Main CLI entrypoint."""
+    parser = argparse.ArgumentParser(description="Build Surface Flow Edges from DEM (Rasterio).")
+    parser.add_argument("--city", required=True, help="City key (e.g., bengaluru)")
+    
+    args = parser.parse_args()
+    city_key = args.city.lower()
+    
+    # Verify city exists
+    cities_config = load_config()
+    if city_key not in cities_config:
+        print(f"Error: City '{city_key}' not defined in config.")
+        sys.exit(1)
+        
+    build_surface_edges(city_key)
+
+if __name__ == "__main__":
+    main()
