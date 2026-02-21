@@ -11,3 +11,6 @@ rasterio
 pyarrow
 scipy
 termcolor
+openmeteo-requests
+requests-cache
+retry-requests

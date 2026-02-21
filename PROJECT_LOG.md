@@ -112,6 +112,63 @@
     *   Correctness of the `is_core` masking logic.
 *   **Timestamp:** Feb 20, 00:15
 
+### Graph Connectivity Inspector
+*   **Script:** `data_pipeline/visualize_graph.py`
+*   **Function:** Interactive verification of flow direction.
+    *   **Features:** Elevation Choropleth (YlOrRd) + Flow Vectors (`AntPath`).
+    *   **Checks:** Verifies that edges strictly follow terrain gradients (Source > Target).
+*   **Timestamp:** Feb 20, 02:05
+
+### Automated Graph Physics Auditor
+*   **Script:** `data_pipeline/validate_graph_physics.py`
+*   **Function:** Automated integrity check for the directed graph.
+*   **Test Suite:**
+    *   **Gravity Law:** Ensures 100% of edges flow downhill (Elevation_Source > Elevation_Target).
+    *   **Sink Analysis:** Identifies dead-end nodes (potential pits/lakes).
+    *   **Orphan Check:** Verifies all edges connect to valid hexagons in the GeoJSON.
+*   **Timestamp:** Feb 20, 02:25
+
+### Data Version Control (DVC) Integration
+*   **Tool:** `dvc` (Iterative.ai)
+*   **Purpose:** To manage large geospatial datasets (`.geojson`, `.parquet`, `.tif`) that cannot be stored in Git.
+*   **Configuration:**
+    *   Initialize DVC in the repo.
+    *   Track `data/` directory.
+    *   Enable reproducible data pipelines.
+*   **Timestamp:** Feb 20, 13:15
+
+### Temporal Data Acquisition (Climate-Scale Rainfall & Soil Moisture)
+*   **Script:** `data_pipeline/fetch_rainfall.py`
+*   **Source:** Open-Meteo Archive API (Historical).
+*   **Strategy:** 
+    *   Fetches hourly `precipitation` and `soil_moisture` for the city's centroid from 2004 to 2025.
+    *   **Chunking:** Loops in 2-year chunks to bypass API timeout limits.
+    *   **Resilience:** Uses `retry-requests` with exponential backoff for stable long-running extraction.
+    *   **Optimization:** Converts variables to `float32` in-memory.
+*   **Output:** `data/raw/{city}/{city}_rainfall.parquet` (~192,000 hours of data, Brotli compressed).
+*   **Timestamp:** Feb 20, 13:55
+
+### Urban Infrastructure & Land Use Mapping (Phase 2.5)
+*   **Script:** `data_pipeline/map_urban_features.py`
+*   **Logic:**
+    1.  **Node Features:** Extracts land-use polygons (`building`, `natural`) from OSM and performs a spatial join with the H3 Grid to set `impervious_score` (between 0.2 and 0.9) and flag water bodies as `is_sink=1`.
+    2.  **Infrastructure Edges:** Extracts drainage lines and pipelines, establishing direct directed edges between source and target hexagons with a fast `velocity_multiplier` (2.0) to simulate underground pipes.
+*   **Cloud Architecture:** Because an OSMnx extraction over a metropolis like Bengaluru yields a massive geometry that chokes local RAM with recursive subdivision, the script is optimized with `ox.settings.max_query_area_size = 2500000000`. It is built to execute remotely on Google Cloud via the Antigravity Colab Extension while retaining local files.
+*   **Outputs:** 
+    *   Enriched `data/raw/{city}/{city}_hex_grid.geojson`
+    *   New `data/processed/{city}/{city}_infra_edges.parquet`
+*   **Timestamp:** Feb 20, 14:35
+
+### Cloud-Hybrid Architecture (GitHub -> Colab -> Drive) (Step 14)
+*   **Role:** Senior Data Engineer
+*   **Context:** Shifting the compute workload of Phase 2.5 (Urban Features) from the local CPU/RAM to a Google Cloud Colab environment.
+*   **Execution Strategy:** 
+    *   **Code:** Developed locally in VS Code and version-controlled via GitHub.
+    *   **Compute:** The GitHub repository is cloned directly into a Google Colab notebook instance.
+    *   **Storage:** Massive output files (Parquet/GeoJSON) bypass the ephemeral Colab storage and write directly to a mounted Google Drive (`/content/drive/MyDrive/UrbanFlow_Data`).
+*   **Path Resilience:** A new `config_utils.py` module was implemented. It detects if the environment is `google.colab` and dynamically routes file I/O to the mounted Google Drive, allowing scripts like `map_urban_features.py` to run seamlessly in both local and cloud contexts without modification.
+*   **Timestamp:** Feb 21, 22:35
+
 ---
 
 ## 🔮 5. Future Roadmap
