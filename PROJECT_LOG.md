@@ -169,6 +169,19 @@
 *   **Path Resilience:** A new `config_utils.py` module was implemented. It detects if the environment is `google.colab` and dynamically routes file I/O to the mounted Google Drive, allowing scripts like `map_urban_features.py` to run seamlessly in both local and cloud contexts without modification.
 *   **Timestamp:** Feb 21, 22:35
 
+### The Colab Master Orchestrator (Step 15)
+*   **Role:** Senior Data Engineer
+*   **Script:** `UrbanFlow_Colab_Master.ipynb`
+*   **Function:** A comprehensive UI execution engine for the Google Colab environment.
+*   **Core Mechanics:**
+    1.  **Environment Sync:** Securely mounts Google Drive and prompts the user for a GitHub Personal Access Token to clone the private `Geospatial-Urban-Flood-Analytics` repository (branch: `harsh`).
+    2.  **Dependency Handling:** Automatically installs heavyweight geospatial C-extensions (`osmnx`, `rasterio`, `h3`, etc.) onto the remote Ubuntu environment.
+    3.  **Idempotent Execution Pipeline:** 
+        *   Implements a custom `PipelineTask` class wrapping the python extraction scripts.
+        *   **Caching Logic:** Before executing a costly script (like scraping 21 years of rainfall or querying Bengaluru's master OSM bounding box), the notebook scans the mounted `/content/drive/MyDrive/UrbanFlow_Data/...` paths.
+        *   If the target files (`.parquet`/`.geojson`) already exist, it prints `↪ CACHED` and gracefully skips the process, preventing redundant extraction and saving hours of cloud compute time.
+*   **Timestamp:** Feb 21, 22:55
+
 ---
 
 ## 🔮 5. Future Roadmap
