@@ -10,11 +10,14 @@ import numpy as np
 from pathlib import Path
 from termcolor import colored
 
+# Import the environment-aware path manager
+from config_utils import get_config_path, get_data_dir
+
 # Setup paths
-BASE_DIR = Path(__file__).parent.parent
-CONFIG_PATH = BASE_DIR / "configs" / "cities.yaml"
-DATA_RAW_DIR = BASE_DIR / "data" / "raw"
-DATA_PROCESSED_DIR = BASE_DIR / "data" / "processed"
+CONFIG_PATH = get_config_path()
+DATA_DIR = get_data_dir()
+DATA_RAW_DIR = DATA_DIR / "raw"
+DATA_PROCESSED_DIR = DATA_DIR / "processed"
 
 def load_config():
     """Load cities configuration.

@@ -182,6 +182,18 @@
         *   If the target files (`.parquet`/`.geojson`) already exist, it prints `↪ CACHED` and gracefully skips the process, preventing redundant extraction and saving hours of cloud compute time.
 *   **Timestamp:** Feb 21, 22:55
 
+### Research-Grade Spatial Weather Engine (Step 16)
+*   **Role:** Senior Data Engineer
+*   **Object:** `data_pipeline/fetch_hourly_spatial_weather.py`
+*   **Context:** A single weather coordinate is insufficient for modeling flood dynamics across a 700km² metropolitan area like Bengaluru. We need localized rainfall variance.
+*   **Execution Strategy:**
+    1.  **Spatial Grid Generation:** The script reads the city's bounding box and generates a sweeping matrix of API coordinates spaced at `0.025` degrees (~2.5km resolution).
+    2.  **Idempotent Bulk Fetching:** For each node in the grid, it downloads 21 years (2004-2025) of hourly precipitation and soil moisture, caching each node's history individually in `data/raw/{city}/weather_cache/` so interruptions don't cause data loss.
+    3.  **The Hex-Link (cKDTree Nearest-Neighbor):** The script loads the 7,200 H3 hexagons. Using `scipy.spatial.cKDTree`, it performs blindingly fast nearest-neighbor lookups to map every single hexagon to its closest weather grid node.
+    4.  **Massive DataFrame Explode:** The weather timelines are broadcast across the mapped hexagons, resulting in a >1.3 million row Multi-Index `[timestamp, hex_id]` DataFrame.
+    5.  **Storage:** It utilizes `float16` precision for the meteorological variables to save RAM and writes the massive table directly to the persistent Google Drive mount as `hourly_spatial_weather.parquet`.
+*   **Timestamp:** Feb 21, 23:45
+
 ---
 
 ## 🔮 5. Future Roadmap
