@@ -1,0 +1,5 @@
+outs:
+- md5: 4c3fc4a8675a69e6dc043daa93a0a3ec
+  size: 394356
+  hash: md5
+  path: bengaluru_surface_edges.parquet
