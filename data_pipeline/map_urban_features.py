@@ -9,6 +9,7 @@ import osmnx as ox
 from pathlib import Path
 from shapely.geometry import Point
 from termcolor import colored
+from tqdm import tqdm
 
 # Import the environment-aware path manager
 from config_utils import get_config_path, get_data_dir
@@ -22,8 +23,41 @@ DATA_PROCESSED_DIR = DATA_DIR / "processed"
 # OSMnx settings for Heavy Compute
 ox.settings.use_cache = True
 ox.settings.log_console = False
-ox.settings.max_query_area_size = 2500000000  # Disable subdivision
+ox.settings.max_query_area_size = 50000000000 # 50 Billion sq meters to prevent auto-subdivision warnings
 ox.settings.timeout = 600                     # Prevent timeouts
+
+def fetch_features_with_progress(bbox_tuple, tags, label):
+    """
+    Subdivides the bounding box into a 5x5 grid (25 sub-queries) and fetches OSM 
+    features with a progress bar to prevent silent hangs on massive areas.
+    """
+    north, south, east, west = bbox_tuple
+    n_splits = 5
+    lats = np.linspace(south, north, n_splits + 1)
+    lons = np.linspace(west, east, n_splits + 1)
+    
+    sub_bboxes = []
+    for i in range(len(lats) - 1):
+        for j in range(len(lons) - 1):
+            sub_bboxes.append((lats[i+1], lats[i], lons[j+1], lons[j]))
+            
+    gdfs = []
+    # Using tqdm to show progress for the 25 sub-queries
+    for sub_box in tqdm(sub_bboxes, desc=colored(f"     {label}", "cyan"), leave=False):
+        try:
+            gdf = ox.features_from_bbox(bbox=sub_box, tags=tags)
+            if not gdf.empty:
+                gdfs.append(gdf)
+        except Exception:
+            pass # Ignore empty or failed sub-queries
+            
+    if not gdfs:
+        return gpd.GeoDataFrame()
+        
+    merged = pd.concat(gdfs)
+    # Drop duplicate features that cross subdivision boundaries MultiIndex: ['element_type', 'osmid']
+    merged = merged[~merged.index.duplicated(keep='first')]
+    return merged
 
 def load_config():
     """Load cities configuration."""
@@ -65,7 +99,7 @@ def process_land_use(city_key, hex_gdf, bbox):
     
     # 1. Process Impervious (High runoff) - Score 0.9
     try:
-        impervious_features = ox.features_from_bbox(bbox=bbox_tuple, tags=tags_impervious)
+        impervious_features = fetch_features_with_progress(bbox_tuple, tags_impervious, "Fetching Impervious")
         if not impervious_features.empty:
             # Ensure CRS matches
             if impervious_features.crs != hex_gdf.crs:
@@ -83,7 +117,7 @@ def process_land_use(city_key, hex_gdf, bbox):
 
     # 2. Process Pervious (High absorption) - Score 0.2
     try:
-        pervious_features = ox.features_from_bbox(bbox=bbox_tuple, tags=tags_pervious)
+        pervious_features = fetch_features_with_progress(bbox_tuple, tags_pervious, "Fetching Pervious")
         if not pervious_features.empty:
             if pervious_features.crs != hex_gdf.crs:
                 pervious_features = pervious_features.to_crs(hex_gdf.crs)
@@ -99,7 +133,7 @@ def process_land_use(city_key, hex_gdf, bbox):
         
     # 3. Process Sinks (Water bodies)
     try:
-        water_features = ox.features_from_bbox(bbox=bbox_tuple, tags=tags_water)
+        water_features = fetch_features_with_progress(bbox_tuple, tags_water, "Fetching Water Bodies")
         if not water_features.empty:
              if water_features.crs != hex_gdf.crs:
                  water_features = water_features.to_crs(hex_gdf.crs)
@@ -129,7 +163,7 @@ def process_infrastructure_edges(city_key, hex_gdf, bbox):
     infra_edges = []
     
     try:
-        drainage = ox.features_from_bbox(bbox=bbox_tuple, tags=tags_drainage)
+        drainage = fetch_features_with_progress(bbox_tuple, tags_drainage, "Fetching Drainage")
         
         if not drainage.empty:
             # Filter for LineStrings/MultiLineStrings
