@@ -13,4 +13,4 @@ scipy
 termcolor
 openmeteo-requests
 requests-cache
-retry-requests
+retry-requestsscipy

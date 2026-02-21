@@ -9,10 +9,12 @@ import time
 from shapely.geometry import Polygon, mapping, box
 from pathlib import Path
 
+# Import the environment-aware path manager
+from config_utils import get_config_path, get_data_dir
+
 # Setup paths
-BASE_DIR = Path(__file__).parent.parent
-CONFIG_PATH = BASE_DIR / "configs" / "cities.yaml"
-DATA_RAW_DIR = BASE_DIR / "data" / "raw"
+CONFIG_PATH = get_config_path()
+DATA_RAW_DIR = get_data_dir() / "raw"
 
 def load_config():
     """Load cities configuration."""

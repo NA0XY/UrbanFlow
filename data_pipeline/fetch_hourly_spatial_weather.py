@@ -1,0 +1,236 @@
+import argparse
+import yaml
+import os
+import sys
+import time
+from datetime import datetime
+import pandas as pd
+import numpy as np
+import openmeteo_requests
+import requests_cache
+from retry_requests import retry
+from pathlib import Path
+from termcolor import colored
+import geopandas as gpd
+from scipy.spatial import cKDTree
+
+# Import the environment-aware path manager
+from config_utils import get_config_path, get_data_dir
+
+# Setup paths
+CONFIG_PATH = get_config_path()
+DATA_RAW_DIR = get_data_dir() / "raw"
+DATA_PROCESSED_DIR = get_data_dir() / "processed"
+
+def load_config():
+    """Load cities configuration."""
+    with open(CONFIG_PATH, "r") as f:
+        return yaml.safe_load(f)["cities"]
+
+def get_grid_points(bbox, resolution=0.025):
+    """
+    Generate a grid of (lat, lon) coordinates covering the bounding box.
+    0.025 degrees is roughly 2.5km-3km spacing depending on latitude.
+    """
+    lats = np.arange(bbox["south"], bbox["north"] + resolution, resolution)
+    lons = np.arange(bbox["west"], bbox["east"] + resolution, resolution)
+    
+    # Create meshgrid
+    lon_grid, lat_grid = np.meshgrid(lons, lats)
+    
+    # Flatten to list of (lat, lon) tuples
+    grid_points = list(zip(lat_grid.flatten(), lon_grid.flatten()))
+    return grid_points
+
+def fetch_chunk(openmeteo, lat, lon, start_date_str, end_date_str):
+    """Fetches a single chunk of data from Open-Meteo for a specific coordinate."""
+    url = "https://archive-api.open-meteo.com/v1/archive"
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "start_date": start_date_str,
+        "end_date": end_date_str,
+        "hourly": ["precipitation", "soil_moisture_0_to_7cm"],
+        "timezone": "auto"
+    }
+    
+    try:
+        responses = openmeteo.weather_api(url, params=params)
+        response = responses[0]
+        hourly = response.Hourly()
+        
+        # Optimize memory: convert to float16 immediately since precision isn't sub-millimeter
+        hourly_precipitation = hourly.Variables(0).ValuesAsNumpy().astype(np.float16)
+        hourly_soil_moisture = hourly.Variables(1).ValuesAsNumpy().astype(np.float16)
+        
+        hourly_data = {
+            "timestamp": pd.date_range(
+                start = pd.to_datetime(hourly.Time(), unit = "s", utc = True),
+                end = pd.to_datetime(hourly.TimeEnd(), unit = "s", utc = True),
+                freq = pd.Timedelta(seconds = hourly.Interval()),
+                inclusive = "left"
+            )
+        }
+        
+        hourly_data["precipitation_mm"] = hourly_precipitation
+        hourly_data["soil_moisture"] = hourly_soil_moisture
+        
+        # Add coordinate identifiers so we can map back to hexes later
+        hourly_data["grid_lat"] = np.float32(lat)
+        hourly_data["grid_lon"] = np.float32(lon)
+        
+        return pd.DataFrame(data=hourly_data)
+        
+    except Exception as e:
+        print(colored(f"\nError fetching chunk {start_date_str} to {end_date_str} at ({lat}, {lon}): {e}", "red"))
+        return None
+
+def fetch_point_history(openmeteo, lat, lon, start_date, end_date, cache_file):
+    """
+    Fetches the full 21-year history for a single point, chunked by 2-years.
+    Saves to a temporary parquet file so we can resume if killed.
+    """
+    if os.path.exists(cache_file):
+        print(f"   {colored('↪ CACHED:', 'green')} Found history for ({lat:.4f}, {lon:.4f})")
+        return pd.read_parquet(cache_file)
+        
+    start_dt = pd.to_datetime(start_date)
+    end_dt = pd.to_datetime(end_date)
+    date_chunks = pd.date_range(start=start_dt, end=end_dt, freq='2YS').tolist()
+    
+    if len(date_chunks) == 0 or date_chunks[-1] < end_dt:
+         date_chunks.append(end_dt)
+    if date_chunks[0] > start_dt:
+         date_chunks.insert(0, start_dt)
+         
+    total_chunks = len(date_chunks) - 1
+    point_frames = []
+    
+    for i in range(total_chunks):
+        c_start = date_chunks[i].strftime('%Y-%m-%d')
+        c_end = (date_chunks[i+1] - pd.Timedelta(days=1)).strftime('%Y-%m-%d') if i < total_chunks - 1 else date_chunks[i+1].strftime('%Y-%m-%d')
+        
+        df_chunk = fetch_chunk(openmeteo, lat, lon, c_start, c_end)
+        if df_chunk is not None:
+             point_frames.append(df_chunk)
+        time.sleep(0.5) # API Respect
+        
+    if not point_frames:
+        return None
+        
+    full_point_df = pd.concat(point_frames, ignore_index=True)
+    full_point_df = full_point_df.sort_values(by="timestamp").drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
+    
+    # Save to individual point cache
+    full_point_df.to_parquet(cache_file, engine='pyarrow', compression='brotli', index=False)
+    return full_point_df
+
+def execute_spatial_weather_engine(city_key, start_date, end_date):
+    print(colored(f"\n🌍 Init Hourly Spatial Weather Engine: {city_key.upper()}", "cyan", attrs=['bold']))
+    
+    # 1. Config & Validation
+    cities_config = load_config()
+    if city_key not in cities_config:
+         sys.exit(colored(f"Error: '{city_key}' not in configs.", "red"))
+         
+    hex_path = DATA_RAW_DIR / city_key / f"{city_key}_hex_grid.geojson"
+    if not hex_path.exists():
+         sys.exit(colored(f"Error: {city_key}_hex_grid.geojson not found! Run generate_hex_grid.py first.", "red"))
+
+    # 2. Generate Sampling Grid
+    bbox = cities_config[city_key]["bbox"]
+    # 0.025 degrees ~ 2.5km resolution
+    grid_points = get_grid_points(bbox, resolution=0.025)
+    print(colored(f"🗺️  Generated Spatial Sampling Grid: {len(grid_points)} Weather Nodes.", "yellow"))
+    
+    # 3. Setup Directories & Cache Layer
+    output_dir = DATA_PROCESSED_DIR / city_key
+    cache_dir = DATA_RAW_DIR / city_key / "weather_cache"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    
+    # API Resiliency
+    cache_session = requests_cache.CachedSession('.cache', expire_after=-1)
+    retry_session = retry(cache_session, retries=5, backoff_factor=1.0)
+    openmeteo = openmeteo_requests.Client(session=retry_session)
+
+    # 4. The Bulk Fetcher
+    print(colored("\n📥 Commencing Bulk Historical Extraction (21 Years per Node)...", "cyan"))
+    all_weather_dfs = []
+    
+    for idx, (lat, lon) in enumerate(grid_points):
+        print(f"\nNode {idx+1}/{len(grid_points)}: ({lat:.4f}, {lon:.4f})")
+        cache_file = cache_dir / f"node_{idx}_weather.parquet"
+        
+        df = fetch_point_history(openmeteo, lat, lon, start_date, end_date, cache_file)
+        if df is not None:
+            all_weather_dfs.append(df)
+            
+    if not all_weather_dfs:
+         sys.exit(colored("Critical Error: No weather data extracted.", "red"))
+         
+    # Merge all grid data into one master DataFrame
+    print(colored("\n🧩 Merging spatial weather nodes...", "yellow"))
+    master_weather_df = pd.concat(all_weather_dfs, ignore_index=True)
+    
+    # Create KDTree from unique grid points for fast nearest-neighbor lookups
+    unique_coords = master_weather_df[['grid_lat', 'grid_lon']].drop_duplicates().values
+    tree = cKDTree(unique_coords)
+    
+    # 5. The "Hex-Link" (Spatial Mapping)
+    print(colored("\n🔗 Performing 'Hex-Link' Nearest-Neighbor Mapping...", "cyan"))
+    gdf_hex = gpd.read_file(hex_path)
+    
+    # Extract hex centroids
+    centroids = gdf_hex.geometry.centroid
+    hex_coords = np.array([(pt.y, pt.x) for pt in centroids]) # (lat, lon)
+    
+    # Query the KDTree: For each hex centroid, find the index of the nearest weather grid node
+    print("Executing cKDTree search across 7,200 hexagons...")
+    distances, indices = tree.query(hex_coords)
+    
+    # Map the nearest weather node coordinates back to the hexagons
+    nearest_weather_nodes = unique_coords[indices]
+    gdf_hex['match_lat'] = np.float32(nearest_weather_nodes[:, 0])
+    gdf_hex['match_lon'] = np.float32(nearest_weather_nodes[:, 1])
+    
+    # Create the mapping between hex_id and the weather node it belongs to
+    hex_mapping_df = pd.DataFrame({
+         'hex_id': gdf_hex['hex_id'],
+         'grid_lat': gdf_hex['match_lat'],
+         'grid_lon': gdf_hex['match_lon']
+    })
+    
+    # 6. The Massive Expand (Join Weather to Hexagons)
+    print(colored("\n💥 Exploding Spatial Matrix to 192,000+ hours per Hexagon...", "yellow"))
+    # Memory Warning: This joins the 21-year hourly timeseries onto all 7,200 hexagons. 
+    # Because many hexagons share the same weather node, it will broadcast the data massively.
+    final_df = hex_mapping_df.merge(master_weather_df, on=['grid_lat', 'grid_lon'], how='left')
+    
+    # Drop grid cols, keep only what we need
+    final_df = final_df.drop(columns=['grid_lat', 'grid_lon'])
+    
+    # Multi-Index: [timestamp, hex_id] provides hyper-fast queries later for GNN training.
+    final_df = final_df.set_index(["timestamp", "hex_id"]).sort_index()
+
+    # 7. Save to Production
+    output_path = output_dir / f"{city_key}_hourly_spatial_weather.parquet"
+    print(colored(f"\n💾 Saving {len(final_df):,} rows to disk...", "green"))
+    # Engine 'pyarrow' handles multi-index properly
+    final_df.to_parquet(output_path, engine='pyarrow', compression='brotli')
+    
+    file_size_mb = os.path.getsize(output_path) / (1024 * 1024)
+    print(colored(f"✅ Success! Generated Engine Registry ({file_size_mb:.2f} MB)", "green", attrs=['bold']))
+    print(f"Path: {output_path.name}")
+
+def main():
+    parser = argparse.ArgumentParser(description="Research-Grade Hourly Spatial Weather Engine")
+    parser.add_argument("--city", required=True, help="City key (e.g., bengaluru)")
+    parser.add_argument("--start_date", default="2004-01-01", help="Start date (YYYY-MM-DD)")
+    parser.add_argument("--end_date", default="2025-12-31", help="End date (YYYY-MM-DD)")
+    
+    args = parser.parse_args()
+    execute_spatial_weather_engine(args.city.lower(), args.start_date, args.end_date)
+
+if __name__ == "__main__":
+    main()
