@@ -23,16 +23,17 @@ DATA_PROCESSED_DIR = DATA_DIR / "processed"
 # OSMnx settings for Heavy Compute
 ox.settings.use_cache = True
 ox.settings.log_console = False
-ox.settings.max_query_area_size = 50000000000 # 50 Billion sq meters to prevent auto-subdivision warnings
-ox.settings.timeout = 600                     # Prevent timeouts
+ox.settings.max_query_area_size = 250000000000 # 250 Billion sq meters to completely suppress subdivision warnings
+ox.settings.timeout = 600                      # Prevent API timeouts
 
 def fetch_features_with_progress(bbox_tuple, tags, label):
     """
-    Subdivides the bounding box into a 5x5 grid (25 sub-queries) and fetches OSM 
-    features with a progress bar to prevent silent hangs on massive areas.
+    Subdivides the bounding box into a 10x10 grid (100 sub-queries) and fetches OSM 
+    features with a progress bar. A finer grid drastically reduces the payload per
+    request, circumventing Overpass API RAM limits and silent subdivision hangs.
     """
     north, south, east, west = bbox_tuple
-    n_splits = 5
+    n_splits = 10
     lats = np.linspace(south, north, n_splits + 1)
     lons = np.linspace(west, east, n_splits + 1)
     
@@ -42,8 +43,17 @@ def fetch_features_with_progress(bbox_tuple, tags, label):
             sub_bboxes.append((lats[i+1], lats[i], lons[j+1], lons[j]))
             
     gdfs = []
-    # Using tqdm to show progress for the 25 sub-queries
-    for sub_box in tqdm(sub_bboxes, desc=colored(f"     {label}", "cyan"), leave=False):
+    total_boxes = len(sub_bboxes)
+    print(colored(f"     {label} - Initiating {total_boxes} spatial chunks...", "cyan"))
+    sys.stdout.flush()
+    
+    # We drop tqdm because Colab's subprocess.Popen readline() blocks on carriage returns (\r)
+    # causing the output to appear frozen for 10 minutes. Explicit prints stream correctly.
+    for i, sub_box in enumerate(sub_bboxes):
+        if (i + 1) % 10 == 0 or i == 0:
+            print(colored(f"     -> Progress: {i+1}/{total_boxes} chunks completed.", "cyan"))
+            sys.stdout.flush()
+            
         try:
             gdf = ox.features_from_bbox(bbox=sub_box, tags=tags)
             if not gdf.empty:
