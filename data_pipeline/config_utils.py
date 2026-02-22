@@ -3,8 +3,11 @@ import sys
 from pathlib import Path
 
 def is_colab():
-    """Check if the script is running inside Google Colab."""
-    return 'google.colab' in sys.modules
+    """
+    Check if the script is running inside Google Colab.
+    Checking sys.modules fails in subprocesses, so we also check for the /content/drive path.
+    """
+    return 'google.colab' in sys.modules or os.path.exists('/content/drive')
 
 def get_base_dir():
     """

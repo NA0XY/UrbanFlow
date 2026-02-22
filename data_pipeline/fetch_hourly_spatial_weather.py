@@ -9,9 +9,12 @@ import numpy as np
 import openmeteo_requests
 import requests_cache
 from retry_requests import retry
-from pathlib import Path
 from termcolor import colored
 import geopandas as gpd
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+from scipy.spatial import cKDTree
 from scipy.spatial import cKDTree
 
 # Import the environment-aware path manager
@@ -91,7 +94,7 @@ def fetch_point_history(openmeteo, lat, lon, start_date, end_date, cache_file):
     Saves to a temporary parquet file so we can resume if killed.
     """
     if os.path.exists(cache_file):
-        print(f"   {colored('↪ CACHED:', 'green')} Found history for ({lat:.4f}, {lon:.4f})")
+        print(f"   {colored('↪ CACHED:', 'green')} Found history for ({lat:.4f}, {lon:.4f}) at {cache_file.name}. Skipping download.")
         return pd.read_parquet(cache_file)
         
     start_dt = pd.to_datetime(start_date)
@@ -113,7 +116,8 @@ def fetch_point_history(openmeteo, lat, lon, start_date, end_date, cache_file):
         df_chunk = fetch_chunk(openmeteo, lat, lon, c_start, c_end)
         if df_chunk is not None:
              point_frames.append(df_chunk)
-        time.sleep(0.5) # API Respect
+        # API Respect - Increased to prevent "Minutely/Hourly API request limit exceeded"
+        time.sleep(1.5)
         
     if not point_frames:
         return None
@@ -142,6 +146,7 @@ def execute_spatial_weather_engine(city_key, start_date, end_date):
     # 0.025 degrees ~ 2.5km resolution
     grid_points = get_grid_points(bbox, resolution=0.025)
     print(colored(f"🗺️  Generated Spatial Sampling Grid: {len(grid_points)} Weather Nodes.", "yellow"))
+    print(f"   (At 0.025° resolution [~2.5km], it requires {len(grid_points)} sampling points to fully cover {city_key}'s bounding box.)\n")
     
     # 3. Setup Directories & Cache Layer
     output_dir = DATA_PROCESSED_DIR / city_key
@@ -149,9 +154,22 @@ def execute_spatial_weather_engine(city_key, start_date, end_date):
     output_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
     
-    # API Resiliency
+    # API Resiliency - Upgraded for heavy bulk extraction
+    # The Open-Meteo free tier has strict limits (10,000/day, 500/hour, 100/min approx)
     cache_session = requests_cache.CachedSession('.cache', expire_after=-1)
-    retry_session = retry(cache_session, retries=5, backoff_factor=1.0)
+    
+    # Configure retry strategy with capped connection pooling
+    retry_strategy = Retry(
+        total=10, # Increased retries
+        backoff_factor=2.0, # Exponential backoff: 2, 4, 8, 16, 32...
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["HEAD", "GET", "OPTIONS"]
+    )
+    adapter = HTTPAdapter(max_retries=retry_strategy, pool_connections=1, pool_maxsize=1)
+    cache_session.mount("https://", adapter)
+    cache_session.mount("http://", adapter)
+    
+    retry_session = retry(cache_session, retries=10, backoff_factor=2.0)
     openmeteo = openmeteo_requests.Client(session=retry_session)
 
     # 4. The Bulk Fetcher
@@ -159,8 +177,10 @@ def execute_spatial_weather_engine(city_key, start_date, end_date):
     all_weather_dfs = []
     
     for idx, (lat, lon) in enumerate(grid_points):
-        print(f"\nNode {idx+1}/{len(grid_points)}: ({lat:.4f}, {lon:.4f})")
-        cache_file = cache_dir / f"node_{idx}_weather.parquet"
+        print(colored(f"\nNode {idx+1}/{len(grid_points)}: ({lat:.4f}, {lon:.4f})", "magenta"))
+        
+        # Save cache directly to the Drive path so it persists across Colab sessions
+        cache_file = cache_dir / f"node_{idx}_{lat:.4f}_{lon:.4f}.parquet"
         
         df = fetch_point_history(openmeteo, lat, lon, start_date, end_date, cache_file)
         if df is not None:
