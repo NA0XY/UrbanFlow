@@ -9,7 +9,8 @@ import osmnx as ox
 from pathlib import Path
 from shapely.geometry import Point
 from termcolor import colored
-from tqdm import tqdm
+import time
+import threading
 
 # Import the environment-aware path manager
 from config_utils import get_config_path, get_data_dir
@@ -40,7 +41,10 @@ def fetch_features_with_progress(bbox_tuple, tags, label):
     sub_bboxes = []
     for i in range(len(lats) - 1):
         for j in range(len(lons) - 1):
-            sub_bboxes.append((lats[i+1], lats[i], lons[j+1], lons[j]))
+            # OSMnx 2.0+ uses (left, bottom, right, top) -> (west, south, east, north)
+            # This fixes the massive area bug caused by passing North/South to Left/Right
+            sub_box = (lons[j], lats[i], lons[j+1], lats[i+1])
+            sub_bboxes.append(sub_box)
             
     gdfs = []
     total_boxes = len(sub_bboxes)
@@ -54,12 +58,29 @@ def fetch_features_with_progress(bbox_tuple, tags, label):
             print(colored(f"     -> Progress: {i+1}/{total_boxes} chunks completed.", "cyan"))
             sys.stdout.flush()
             
+        # Background heartbeat for Colab Activity Tracking
+        stop_heartbeat = False
+        def heartbeat():
+            elapsed = 0
+            while not stop_heartbeat:
+                time.sleep(1)
+                elapsed += 1
+                if elapsed > 0 and elapsed % 30 == 0 and not stop_heartbeat:
+                    print(colored(f"        ... still extracting chunk {i+1} ({elapsed}s elapsed) ...", "cyan"))
+                    sys.stdout.flush()
+                    
+        t = threading.Thread(target=heartbeat)
+        t.start()
+            
         try:
             gdf = ox.features_from_bbox(bbox=sub_box, tags=tags)
             if not gdf.empty:
                 gdfs.append(gdf)
         except Exception:
             pass # Ignore empty or failed sub-queries
+        finally:
+            stop_heartbeat = True
+            t.join()
             
     if not gdfs:
         return gpd.GeoDataFrame()
