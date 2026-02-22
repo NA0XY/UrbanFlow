@@ -3,6 +3,7 @@ import yaml
 import os
 import sys
 import time
+import threading
 from datetime import datetime
 import pandas as pd
 import numpy as np
@@ -109,15 +110,34 @@ def fetch_point_history(openmeteo, lat, lon, start_date, end_date, cache_file):
     total_chunks = len(date_chunks) - 1
     point_frames = []
     
-    for i in range(total_chunks):
-        c_start = date_chunks[i].strftime('%Y-%m-%d')
-        c_end = (date_chunks[i+1] - pd.Timedelta(days=1)).strftime('%Y-%m-%d') if i < total_chunks - 1 else date_chunks[i+1].strftime('%Y-%m-%d')
-        
-        df_chunk = fetch_chunk(openmeteo, lat, lon, c_start, c_end)
-        if df_chunk is not None:
-             point_frames.append(df_chunk)
-        # API Respect - Increased to prevent "Minutely/Hourly API request limit exceeded"
-        time.sleep(1.5)
+    # Background heartbeat for Colab Activity Tracking
+    stop_heartbeat = False
+    def heartbeat():
+        elapsed = 0
+        while not stop_heartbeat:
+            time.sleep(1)
+            elapsed += 1
+            if elapsed > 0 and elapsed % 30 == 0 and not stop_heartbeat:
+                print(colored(f"        ... still downloading 21-yr history ({elapsed}s elapsed) ...", "magenta"))
+                sys.stdout.flush()
+                
+    t = threading.Thread(target=heartbeat)
+    t.start()
+    
+    try:
+        for i in range(total_chunks):
+            c_start = date_chunks[i].strftime('%Y-%m-%d')
+            c_end = (date_chunks[i+1] - pd.Timedelta(days=1)).strftime('%Y-%m-%d') if i < total_chunks - 1 else date_chunks[i+1].strftime('%Y-%m-%d')
+            
+            df_chunk = fetch_chunk(openmeteo, lat, lon, c_start, c_end)
+            if df_chunk is not None:
+                 point_frames.append(df_chunk)
+            
+            # API Respect - Increased to prevent "Minutely/Hourly API request limit exceeded"
+            time.sleep(1.5)
+    finally:
+        stop_heartbeat = True
+        t.join()
         
     if not point_frames:
         return None
