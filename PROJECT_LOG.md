@@ -199,9 +199,10 @@
 *   **Context:** Stabilizing pipeline execution on Google Colab for large-scale extractions (e.g., Bengaluru's 250 billion sq meter bounding box & 21-year weather histories).
 *   **Key Fixes:**
     1.  **Subprocess Environment Detection:** Updated `config_utils.py` to check for the physical existence of `/content/drive` instead of relying on `sys.modules['google.colab']`, as detached subprocesses (launched by the Master Notebook) spawn in clean environments, inadvertently routing massive data dumps to ephemeral local storage. This ensures writes permanently persist to Drive.
-    2.  **Unblocking Remote Standard Output (Stdout):** Replaced the silent `tqdm` progress loaders in `map_urban_features.py` with explicit, manual `sys.stdout.flush()` print statements. Subprocesses parsing stdout (like Colab's orchestrator) notoriously buffer or hang on carriage returns (`\r`), appearing to completely freeze during 10+ minute OSMnx spatial chunking operations. This guarantees visible, real-time logging.
-    3.  **Open-Meteo Rate Limiting:** Implemented strict connection pooling (`pool_maxsize=1`) and an exponential backoff (`urllib3.util.retry.Retry(total=10, backoff_backoff_factor=2.0)`) on the `requests_cache.CachedSession`. This prevents parallel race conditions from tripping the API's free-tier "Minutely API request limit exceeded" bounds while fetching the 255 discrete, high-resolution spatial nodes.
-*   **Timestamp:** Feb 22, 22:20
+    2.  **Unblocking Remote Standard Output (Stdout):** Replaced the silent `tqdm` progress loaders in `map_urban_features.py` with explicit, manual `sys.stdout.flush()` print statements. Subprocesses parsing stdout (like Colab's orchestrator) notoriously buffer or hang on carriage returns (`\r`), appearing to completely freeze during 10+ minute OSMnx spatial chunking operations. This guarantees visible, real-time logging, further enhanced by a background 30-second heartbeat thread.
+    3.  **Open-Meteo Rate Limiting:** Implemented strict connection pooling (`pool_maxsize=1`) and an exponential backoff (`urllib3.util.retry.Retry(total=10, backoff_factor=2.0)`) on the `requests_cache.CachedSession`. This prevents parallel race conditions from tripping the API's free-tier "Minutely API request limit exceeded" bounds while fetching the 255 discrete, high-resolution spatial nodes.
+    4.  **OSMnx 2.0 Coordinate Mapping:** Fixed a critical bug where `ox.features_from_bbox` was receiving coordinates in the legacy `(north, south, east, west)` format. OSMnx 2.0+ silently requires `(left, bottom, right, top)` format. The mismatched bounds caused an infinite subdivision loop by accidentally requesting a 50-million km² bounding box spanning from India to Africa.
+*   **Timestamp:** Feb 23, 01:35
 
 ---
 
