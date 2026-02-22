@@ -86,6 +86,10 @@ def fetch_chunk(openmeteo, lat, lon, start_date_str, end_date_str):
         return pd.DataFrame(data=hourly_data)
         
     except Exception as e:
+        error_str = str(e)
+        if "limit exceeded" in error_str.lower():
+             print(colored(f"\n[!] Rate Limit Detected at chunk {start_date_str}: {error_str}", "red"))
+             return "RATE_LIMIT"
         print(colored(f"\nError fetching chunk {start_date_str} to {end_date_str} at ({lat}, {lon}): {e}", "red"))
         return None
 
@@ -129,9 +133,33 @@ def fetch_point_history(openmeteo, lat, lon, start_date, end_date, cache_file):
             c_start = date_chunks[i].strftime('%Y-%m-%d')
             c_end = (date_chunks[i+1] - pd.Timedelta(days=1)).strftime('%Y-%m-%d') if i < total_chunks - 1 else date_chunks[i+1].strftime('%Y-%m-%d')
             
-            df_chunk = fetch_chunk(openmeteo, lat, lon, c_start, c_end)
-            if df_chunk is not None:
-                 point_frames.append(df_chunk)
+            chunk_success = False
+            while not chunk_success:
+                df_chunk = fetch_chunk(openmeteo, lat, lon, c_start, c_end)
+                
+                if isinstance(df_chunk, pd.DataFrame):
+                     point_frames.append(df_chunk)
+                     chunk_success = True
+                elif df_chunk == "RATE_LIMIT":
+                     print(colored(f"\n⏸️  HOURLY LIMIT HIT! The API has locked us out. Sleeping for 20 minutes to wait for the hourly reset...", "yellow", attrs=['bold']))
+                     # Suspend the heartbeat so we don't spam for 20 minutes
+                     stop_heartbeat = True
+                     t.join() 
+                     
+                     # The 20-minute hibernation
+                     for m in range(20, 0, -1):
+                         print(colored(f"   ⏳ Resuming in {m} minutes...", "yellow"))
+                         time.sleep(60)
+                         
+                     print(colored("\n▶️  Resuming extraction...", "green", attrs=['bold']))
+                     
+                     # Restart the heartbeat thread
+                     stop_heartbeat = False
+                     t = threading.Thread(target=heartbeat)
+                     t.start()
+                else:
+                     # It returned None (some other unrecoverable error), skip chunk
+                     chunk_success = True
             
             # API Respect - Increased to prevent "Minutely/Hourly API request limit exceeded"
             time.sleep(1.5)
