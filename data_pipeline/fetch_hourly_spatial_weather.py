@@ -86,6 +86,10 @@ def fetch_chunk(openmeteo, lat, lon, start_date_str, end_date_str):
         return pd.DataFrame(data=hourly_data)
         
     except Exception as e:
+        error_str = str(e)
+        if "limit exceeded" in error_str.lower():
+             print(colored(f"\n[!] Rate Limit Detected at chunk {start_date_str}: {error_str}", "red"))
+             return "RATE_LIMIT"
         print(colored(f"\nError fetching chunk {start_date_str} to {end_date_str} at ({lat}, {lon}): {e}", "red"))
         return None
 
@@ -129,9 +133,33 @@ def fetch_point_history(openmeteo, lat, lon, start_date, end_date, cache_file):
             c_start = date_chunks[i].strftime('%Y-%m-%d')
             c_end = (date_chunks[i+1] - pd.Timedelta(days=1)).strftime('%Y-%m-%d') if i < total_chunks - 1 else date_chunks[i+1].strftime('%Y-%m-%d')
             
-            df_chunk = fetch_chunk(openmeteo, lat, lon, c_start, c_end)
-            if df_chunk is not None:
-                 point_frames.append(df_chunk)
+            chunk_success = False
+            while not chunk_success:
+                df_chunk = fetch_chunk(openmeteo, lat, lon, c_start, c_end)
+                
+                if isinstance(df_chunk, pd.DataFrame):
+                     point_frames.append(df_chunk)
+                     chunk_success = True
+                elif df_chunk == "RATE_LIMIT":
+                     print(colored(f"\n⏸️  HOURLY LIMIT HIT! The API has locked us out. Sleeping for 20 minutes to wait for the hourly reset...", "yellow", attrs=['bold']))
+                     # Suspend the heartbeat so we don't spam for 20 minutes
+                     stop_heartbeat = True
+                     t.join() 
+                     
+                     # The 20-minute hibernation
+                     for m in range(20, 0, -1):
+                         print(colored(f"   ⏳ Resuming in {m} minutes...", "yellow"))
+                         time.sleep(60)
+                         
+                     print(colored("\n▶️  Resuming extraction...", "green", attrs=['bold']))
+                     
+                     # Restart the heartbeat thread
+                     stop_heartbeat = False
+                     t = threading.Thread(target=heartbeat)
+                     t.start()
+                else:
+                     # It returned None (some other unrecoverable error), skip chunk
+                     chunk_success = True
             
             # API Respect - Increased to prevent "Minutely/Hourly API request limit exceeded"
             time.sleep(1.5)
@@ -217,8 +245,12 @@ def execute_spatial_weather_engine(city_key, start_date, end_date):
     unique_coords = master_weather_df[['grid_lat', 'grid_lon']].drop_duplicates().values
     tree = cKDTree(unique_coords)
     
+    # Memory optimization: allow python to free the list of 255 separate DFs
+    del all_weather_dfs
+    
     # 5. The "Hex-Link" (Spatial Mapping)
     print(colored("\n🔗 Performing 'Hex-Link' Nearest-Neighbor Mapping...", "cyan"))
+    sys.stdout.flush()
     gdf_hex = gpd.read_file(hex_path)
     
     # Extract hex centroids
@@ -227,12 +259,17 @@ def execute_spatial_weather_engine(city_key, start_date, end_date):
     
     # Query the KDTree: For each hex centroid, find the index of the nearest weather grid node
     print("Executing cKDTree search across 7,200 hexagons...")
+    sys.stdout.flush()
     distances, indices = tree.query(hex_coords)
     
     # Map the nearest weather node coordinates back to the hexagons
     nearest_weather_nodes = unique_coords[indices]
     gdf_hex['match_lat'] = np.float32(nearest_weather_nodes[:, 0])
     gdf_hex['match_lon'] = np.float32(nearest_weather_nodes[:, 1])
+    
+    # Assign a unique integer ID to each weather node to reduce memory in joins
+    unique_coords_df = pd.DataFrame(unique_coords, columns=['grid_lat', 'grid_lon'])
+    unique_coords_df['weather_node_id'] = unique_coords_df.index.astype(np.int16)
     
     # Create the mapping between hex_id and the weather node it belongs to
     hex_mapping_df = pd.DataFrame({
@@ -241,27 +278,35 @@ def execute_spatial_weather_engine(city_key, start_date, end_date):
          'grid_lon': gdf_hex['match_lon']
     })
     
-    # 6. The Massive Expand (Join Weather to Hexagons)
-    print(colored("\n💥 Exploding Spatial Matrix to 192,000+ hours per Hexagon...", "yellow"))
-    # Memory Warning: This joins the 21-year hourly timeseries onto all 7,200 hexagons. 
-    # Because many hexagons share the same weather node, it will broadcast the data massively.
-    final_df = hex_mapping_df.merge(master_weather_df, on=['grid_lat', 'grid_lon'], how='left')
+    hex_mapping_df = hex_mapping_df.merge(unique_coords_df, on=['grid_lat', 'grid_lon'], how='left')
+    # Keep only the optimal mapping info
+    hex_mapping_df = hex_mapping_df[['hex_id', 'weather_node_id', 'grid_lat', 'grid_lon']]
     
-    # Drop grid cols, keep only what we need
-    final_df = final_df.drop(columns=['grid_lat', 'grid_lon'])
+    # 6. Refactor into Relational Tables (OOM-Safe)
+    print(colored("\n💥 Refactoring into Relational Memory-Optimized Engine Tables...", "yellow"))
+    sys.stdout.flush()
+    # Apply optimal IDs, drop heavy 32-bit floats
+    master_weather_df = master_weather_df.merge(unique_coords_df, on=['grid_lat', 'grid_lon'], how='left')
+    master_weather_df = master_weather_df.drop(columns=['grid_lat', 'grid_lon'])
     
-    # Multi-Index: [timestamp, hex_id] provides hyper-fast queries later for GNN training.
-    final_df = final_df.set_index(["timestamp", "hex_id"]).sort_index()
+    # Multi-Index: [weather_node_id, timestamp] provides hyper-fast lookups for GNN training.
+    master_weather_df = master_weather_df.set_index(["weather_node_id", "timestamp"]).sort_index()
 
     # 7. Save to Production
-    output_path = output_dir / f"{city_key}_hourly_spatial_weather.parquet"
-    print(colored(f"\n💾 Saving {len(final_df):,} rows to disk...", "green"))
-    # Engine 'pyarrow' handles multi-index properly
-    final_df.to_parquet(output_path, engine='pyarrow', compression='brotli')
+    output_path_nodes = output_dir / f"{city_key}_hourly_weather_nodes.parquet"
+    output_path_map = output_dir / f"{city_key}_hex_weather_mapping.parquet"
     
-    file_size_mb = os.path.getsize(output_path) / (1024 * 1024)
-    print(colored(f"✅ Success! Generated Engine Registry ({file_size_mb:.2f} MB)", "green", attrs=['bold']))
-    print(f"Path: {output_path.name}")
+    print(colored(f"\n💾 Saving Memory-Optimized Parquets to disk...", "green"))
+    sys.stdout.flush()
+    # Engine 'pyarrow' handles multi-index properly
+    master_weather_df.to_parquet(output_path_nodes, engine='pyarrow', compression='brotli')
+    hex_mapping_df.to_parquet(output_path_map, engine='pyarrow', compression='brotli')
+    
+    w_size = os.path.getsize(output_path_nodes) / (1024 * 1024)
+    h_size = os.path.getsize(output_path_map) / (1024 * 1024)
+    print(colored(f"✅ Success! Generated Split Engine Registry.", "green", attrs=['bold']))
+    print(f"Weather Nodes: {output_path_nodes.name} ({w_size:.2f} MB)")
+    print(f"Hex Mapping: {output_path_map.name} ({h_size:.2f} MB)")
 
 def main():
     parser = argparse.ArgumentParser(description="Research-Grade Hourly Spatial Weather Engine")
