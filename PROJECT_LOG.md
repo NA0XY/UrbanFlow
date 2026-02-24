@@ -1,7 +1,7 @@
 # 🌊 UrbanFlow: Developer Diary & Work Log
 
 **Use Case:** Spatio-Temporal Graph Neural Network for Urban Flood Prediction  
-**Last Updated:** February 20, 2026 (02:00 AM IST)
+**Last Updated:** February 24, 2026
 
 ---
 
@@ -205,7 +205,16 @@
     5.  **OSMnx 2.0 Coordinate Mapping:** Fixed a critical bug where `ox.features_from_bbox` was receiving coordinates in the legacy `(north, south, east, west)` format. OSMnx 2.0+ silently requires `(left, bottom, right, top)` format. The mismatched bounds caused an infinite subdivision loop by accidentally requesting a 50-million km² bounding box spanning from India to Africa.
 *   **Timestamp:** Feb 23, 09:43
 
----
+### Distributed High-Resolution Spatial Weather Scraper (Phase 2.6)
+*   **Role:** Senior Data Engineer
+*   **Context:** While the 2.5km resolution extraction generated 255 unique weather nodes, it mapped onto 15,000 hexagons, resulting in a somewhat "chunky" distribution (~60 hexagons sharing identical meteorological data). To achieve true research-grade fidelity, the architecture was upgraded to a **1km spatial resolution**, resulting in **1,600 API nodes**.
+*   **Challenge & Strategy:** Extracting 21 years of hourly data across 1,600 points requires over 17,000 requests. Due to Open-Meteo's strict 500-request/hour rate limits, this extraction would take ~35 consecutive hours. To solve this, a distributed computing architecture was designed.
+*   **Execution Strategy (Feb 24 Data Scraping):**
+    1. **Node Slicing (`fetch_hourly_weather_distributed.py`):** The scraper was rewritten to accept `--worker_id` and `--total_workers` arguments. When the 1,600 nodes are generated, the list is sliced mathematically so each Colab instance processes a distinct chunk independently.
+    2. **Dual-Colab Orchestrator:** Designed `UrbanFlow_Colab_Distributed_Weather.ipynb`. Deployed as two concurrent tabs on Google Colab, Worker 1 processing nodes 1-800, and Worker 2 processing 801-1600 simultaneously to halve the extraction time.
+    3. **Data Isolation:** All distributed cache parquets drop into a new, safe `.raw/{city}/weather_high_res_cache` drive folder, strictly separated from the Phase 2.5 architecture baseline.
+    4. **Source Validation (`validate_weather_sources.py`):** Wrote an empirical data verification script connecting to the **NASA POWER** (Prediction of Worldwide Energy Resources) API, allowing the mathematical validation of Open-Meteo's intense flood curves against NASA's 0.5-degree resolution satellite empirical data sets.
+*   **Timestamp:** Feb 24, 23:45
 
 ## 🔮 5. Future Roadmap
 
