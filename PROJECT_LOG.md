@@ -216,6 +216,17 @@
     4. **Source Validation (`validate_weather_sources.py`):** Wrote an empirical data verification script connecting to the **NASA POWER** (Prediction of Worldwide Energy Resources) API, allowing the mathematical validation of Open-Meteo's intense flood curves against NASA's 0.5-degree resolution satellite empirical data sets.
 *   **Timestamp:** Feb 24, 23:45
 
+### Out-Of-Memory (OOM) Spatial Mapping Refactor (Step 19)
+*   **Role:** Senior Data Engineer
+*   **Context:** While executing Phase 2.6 across multiple distributed workers, Colab triggered a Code 137 (OOM Error). The script was attempting to run `scipy.spatial.cKDTree` across 7,200 hexagons immediately after performing massive `pandas.concat()` multi-index assignments for 21 years of hourly data.
+*   **Distributed Overwrite Bug:** Furthermore, each worker shard was successfully pulling down its node slice, but inadvertently compiling and overwriting the exact same `_hourly_weather_nodes_raw.parquet` master file, continuously wiping out the other workers' multi-hour progress.
+*   **Execution Strategy (Feb 25 Hotfix):**
+    1. **Decoupled Architecture:** Extracted the Heavy `Hex-Link` mapping operation out of the worker scripts entirely. Created a standalone `link_weather_to_hexagons.py` to act as the final, isolated joining step of the pipeline.
+    2. **Shard Safety (`fetch_hourly_weather_distributed.py`):** Refactored the distributed script to output `worker_{id}.parquet` shards, guaranteeing concurrent Colab instances do not overwrite identical file pointers.
+    3. **Compiler Script (`compile_distributed_weather.py`):** Built a dedicated compiler that sweeps the directory, loads all worker shard strings, deduplicates geospatial overlaps, re-assigns dense global Graph ID arrays in memory, and writes the definitive 1,476-node master dataset.
+    4. **Orchestrator Update:** Regenerated `UrbanFlow_Colab_Master.ipynb` to cleanly execute the Compiler step first, followed immediately by the standalone `Hex-Link` mapper, establishing a fault-tolerant, fully idempotent, multi-machine scraper capable of hitting 1km spatial resolution parameters.
+*   **Timestamp:** Feb 25, 12:45
+
 ## 🔮 5. Future Roadmap
 
 *   **Phase 3 (Features):** Integration of Soil Imperviousness (Satellite Data) and Rainfall inputs.

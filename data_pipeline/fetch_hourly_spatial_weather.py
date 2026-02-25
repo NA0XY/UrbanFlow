@@ -191,10 +191,10 @@ def execute_spatial_weather_engine(city_key, start_date, end_date):
 
     # 2. Generate Sampling Grid
     bbox = cities_config[city_key]["bbox"]
-    # 0.025 degrees ~ 2.5km resolution
-    grid_points = get_grid_points(bbox, resolution=0.025)
+    # 0.01 degrees ~ 1km resolution
+    grid_points = get_grid_points(bbox, resolution=0.01)
     print(colored(f"🗺️  Generated Spatial Sampling Grid: {len(grid_points)} Weather Nodes.", "yellow"))
-    print(f"   (At 0.025° resolution [~2.5km], it requires {len(grid_points)} sampling points to fully cover {city_key}'s bounding box.)\n")
+    print(f"   (At 0.01° resolution [~1km], it requires {len(grid_points)} sampling points to fully cover {city_key}'s bounding box.)\n")
     
     # 3. Setup Directories & Cache Layer
     output_dir = DATA_PROCESSED_DIR / city_key
