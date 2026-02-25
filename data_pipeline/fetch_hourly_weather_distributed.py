@@ -244,8 +244,6 @@ def execute_spatial_weather_engine(city_key, start_date, end_date, worker_id, to
         
         df = fetch_point_history(openmeteo, lat, lon, start_date, end_date, cache_file)
         if df is not None:
-            if 'grid_lat' in df.columns:
-                df = df.drop(columns=['grid_lat', 'grid_lon'])
             df['weather_node_id'] = np.int32(global_idx)
             all_weather_dfs.append(df)
             valid_nodes_info.append({
