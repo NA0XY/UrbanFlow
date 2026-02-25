@@ -237,76 +237,26 @@ def execute_spatial_weather_engine(city_key, start_date, end_date):
     if not all_weather_dfs:
          sys.exit(colored("Critical Error: No weather data extracted.", "red"))
          
-    # Merge all grid data into one master DataFrame
-    print(colored("\n🧩 Merging spatial weather nodes...", "yellow"))
-    master_weather_df = pd.concat(all_weather_dfs, ignore_index=True)
+    # 5. Save Raw Unmapped Nodes
+    output_path_nodes = output_dir / f"{city_key}_hourly_weather_nodes_raw.parquet"
     
-    # Create KDTree from unique grid points for fast nearest-neighbor lookups
-    unique_coords = master_weather_df[['grid_lat', 'grid_lon']].drop_duplicates().values
-    tree = cKDTree(unique_coords)
-    
-    # Memory optimization: allow python to free the list of 255 separate DFs
-    del all_weather_dfs
-    
-    # 5. The "Hex-Link" (Spatial Mapping)
-    print(colored("\n🔗 Performing 'Hex-Link' Nearest-Neighbor Mapping...", "cyan"))
-    sys.stdout.flush()
-    gdf_hex = gpd.read_file(hex_path)
-    
-    # Extract hex centroids
-    centroids = gdf_hex.geometry.centroid
-    hex_coords = np.array([(pt.y, pt.x) for pt in centroids]) # (lat, lon)
-    
-    # Query the KDTree: For each hex centroid, find the index of the nearest weather grid node
-    print("Executing cKDTree search across 7,200 hexagons...")
-    sys.stdout.flush()
-    distances, indices = tree.query(hex_coords)
-    
-    # Map the nearest weather node coordinates back to the hexagons
-    nearest_weather_nodes = unique_coords[indices]
-    gdf_hex['match_lat'] = np.float32(nearest_weather_nodes[:, 0])
-    gdf_hex['match_lon'] = np.float32(nearest_weather_nodes[:, 1])
-    
-    # Assign a unique integer ID to each weather node to reduce memory in joins
-    unique_coords_df = pd.DataFrame(unique_coords, columns=['grid_lat', 'grid_lon'])
-    unique_coords_df['weather_node_id'] = unique_coords_df.index.astype(np.int16)
-    
-    # Create the mapping between hex_id and the weather node it belongs to
-    hex_mapping_df = pd.DataFrame({
-         'hex_id': gdf_hex['hex_id'],
-         'grid_lat': gdf_hex['match_lat'],
-         'grid_lon': gdf_hex['match_lon']
-    })
-    
-    hex_mapping_df = hex_mapping_df.merge(unique_coords_df, on=['grid_lat', 'grid_lon'], how='left')
-    # Keep only the optimal mapping info
-    hex_mapping_df = hex_mapping_df[['hex_id', 'weather_node_id', 'grid_lat', 'grid_lon']]
-    
-    # 6. Refactor into Relational Tables (OOM-Safe)
-    print(colored("\n💥 Refactoring into Relational Memory-Optimized Engine Tables...", "yellow"))
-    sys.stdout.flush()
-    # Apply optimal IDs, drop heavy 32-bit floats
-    master_weather_df = master_weather_df.merge(unique_coords_df, on=['grid_lat', 'grid_lon'], how='left')
-    master_weather_df = master_weather_df.drop(columns=['grid_lat', 'grid_lon'])
-    
-    # Multi-Index: [weather_node_id, timestamp] provides hyper-fast lookups for GNN training.
-    master_weather_df = master_weather_df.set_index(["weather_node_id", "timestamp"]).sort_index()
-
-    # 7. Save to Production
-    output_path_nodes = output_dir / f"{city_key}_hourly_weather_nodes.parquet"
-    output_path_map = output_dir / f"{city_key}_hex_weather_mapping.parquet"
-    
-    print(colored(f"\n💾 Saving Memory-Optimized Parquets to disk...", "green"))
+    print(colored(f"\n💾 Saving Raw Extracted Parquets to disk...", "green"))
     sys.stdout.flush()
     # Engine 'pyarrow' handles multi-index properly
+    master_weather_df = pd.concat(all_weather_dfs, ignore_index=True)
+    
+    # Store 'weather_node_id' to match the new format
+    unique_coords_df = master_weather_df[['grid_lat', 'grid_lon']].drop_duplicates()
+    unique_coords_df = unique_coords_df.reset_index(drop=True)
+    unique_coords_df['weather_node_id'] = np.arange(len(unique_coords_df), dtype=np.int32)
+    
+    master_weather_df = master_weather_df.merge(unique_coords_df, on=['grid_lat', 'grid_lon'], how='left')
+
     master_weather_df.to_parquet(output_path_nodes, engine='pyarrow', compression='brotli')
-    hex_mapping_df.to_parquet(output_path_map, engine='pyarrow', compression='brotli')
     
     w_size = os.path.getsize(output_path_nodes) / (1024 * 1024)
-    h_size = os.path.getsize(output_path_map) / (1024 * 1024)
     print(colored(f"✅ Success! Generated Split Engine Registry.", "green", attrs=['bold']))
     print(f"Weather Nodes: {output_path_nodes.name} ({w_size:.2f} MB)")
-    print(f"Hex Mapping: {output_path_map.name} ({h_size:.2f} MB)")
 
 def main():
     parser = argparse.ArgumentParser(description="Research-Grade Hourly Spatial Weather Engine")
