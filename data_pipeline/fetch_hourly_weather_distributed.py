@@ -266,8 +266,8 @@ def execute_spatial_weather_engine(city_key, start_date, end_date, worker_id, to
     unique_coords = unique_coords_df[['grid_lat', 'grid_lon']].values
     weather_node_ids = unique_coords_df['weather_node_id'].values
     
-    # 5. Save Raw Unmapped Nodes
-    output_path_nodes = output_dir / f"{city_key}_hourly_weather_nodes_raw.parquet"
+    # 5. Save Raw Unmapped Nodes for this Worker
+    output_path_nodes = output_dir / f"{city_key}_hourly_weather_nodes_worker_{worker_id}.parquet"
     
     print(colored(f"\n💾 Saving Raw Extracted Parquets to disk...", "green"))
     sys.stdout.flush()
@@ -275,8 +275,8 @@ def execute_spatial_weather_engine(city_key, start_date, end_date, worker_id, to
     master_weather_df.to_parquet(output_path_nodes, engine='pyarrow', compression='brotli')
     
     w_size = os.path.getsize(output_path_nodes) / (1024 * 1024)
-    print(colored(f"✅ Success! Generated Split Engine Registry.", "green", attrs=['bold']))
-    print(f"Weather Nodes: {output_path_nodes.name} ({w_size:.2f} MB)")
+    print(colored(f"✅ Success! Worker {worker_id} successfully compiled its node slice.", "green", attrs=['bold']))
+    print(f"Worker {worker_id} Nodes: {output_path_nodes.name} ({w_size:.2f} MB)")
 
 def main():
     parser = argparse.ArgumentParser(description="Distributed High-Resolution Spatial Weather Engine (1km)")
