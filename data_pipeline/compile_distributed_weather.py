@@ -26,38 +26,52 @@ def compile_workers(city_key):
         
     print(colored(f"📥 Found {len(worker_files)} worker shards to compile...", "cyan"))
     
-    # Read and merge
-    dfs = []
+    # 1. First Pass: Identify all Unique Coordinates efficiently
+    unique_coords_set = set()
     for f in sorted(worker_files):
-        print(f"   Merging: {f.name}")
-        dfs.append(pd.read_parquet(f))
+        print(f"   Scanning Coords: {f.name}")
+        # Need to read just the coords. Columns might vary so read full then extract
+        df = pd.read_parquet(f, columns=['grid_lat', 'grid_lon']).drop_duplicates()
+        for row in df.itertuples(index=False):
+             unique_coords_set.add((row.grid_lat, row.grid_lon))
+             
+    # Sort for deterministic ID assignment
+    unique_coords_list = sorted(list(unique_coords_set))
+    # Create the Mapping Dictionary
+    coord_to_id = {coord: idx for idx, coord in enumerate(unique_coords_list)}
+    
+    # 2. Second Pass: Read, Remap, and Append
+    dfs = []
+    print(colored("\n🧩 Restoring sequential node IDs across full dataset...", "yellow"))
+    for f in sorted(worker_files):
+        print(f"   Merging & Remapping: {f.name}")
+        df_chunk = pd.read_parquet(f)
         
+        # Vectorized mapping of the new IDs
+        # Creating a temporary series of tuples to map
+        coords_series = pd.Series(zip(df_chunk['grid_lat'], df_chunk['grid_lon']))
+        df_chunk['weather_node_id'] = coords_series.map(coord_to_id).astype('int32')
+        
+        dfs.append(df_chunk)
+        
+    # Free up chunk variables before massive concat
+    del df_chunk, coords_series
+    
+    # 3. Final Concat (Much safer now because no subsequent joins are needed)
+    print(colored(f"\n💾 Concatenating Master DataFrame...", "yellow"))
     master_df = pd.concat(dfs, ignore_index=True)
-    
-    # Deduplicate nodes to handle edge-case overlaps
-    print(colored("\n🧩 Restoring sequential node IDs across full merged dataset...", "yellow"))
-    
-    # Get unique coords
-    unique_coords_df = master_df[['grid_lat', 'grid_lon']].drop_duplicates()
-    unique_coords_df = unique_coords_df.reset_index(drop=True)
-    # Assign global node IDs
-    unique_coords_df['weather_node_id_new'] = unique_coords_df.index.astype(int)
-    
-    # Mapping back to the master set
-    master_df = master_df.merge(unique_coords_df, on=['grid_lat', 'grid_lon'], how='left')
-    master_df['weather_node_id'] = master_df['weather_node_id_new']
-    master_df = master_df.drop(columns=['weather_node_id_new'])
+    del dfs
     
     output_path = weather_dir / f"{city_key}_hourly_weather_nodes_raw.parquet"
     
-    print(colored(f"\n💾 Saving Master Raw Parquet to disk...", "green"))
+    print(colored(f"💾 Saving Master Raw Parquet to disk...", "green"))
     master_df.to_parquet(output_path, engine='pyarrow', compression='brotli')
     
     import os
     w_size = os.path.getsize(output_path) / (1024 * 1024)
-    print(colored(f"✅ Success! Compiled all nodes into a single master set.", "green", attrs=['bold']))
+    print(colored(f"✅ Success! Compiled all nodes into a memory-safe master set.", "green", attrs=['bold']))
     print(f"Master Raw Nodes: {output_path.name} ({w_size:.2f} MB)")
-    print(f"Total Unique Nodes Compiled: {len(unique_coords_df)}")
+    print(f"Total Unique Nodes Compiled: {len(unique_coords_list)}")
     
     # Optional cleanup of worker files
     for f in worker_files:
