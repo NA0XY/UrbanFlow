@@ -265,6 +265,18 @@
 *   **Resilience — Checkpoint Caching:** The SoilGrids pillar (15,548 API calls at 1 req/sec = ~4.3 hours) saves a checkpoint parquet to `data/raw/{city}/soil_cache/` every 100 hexagons. On Colab disconnect or crash, the script auto-resumes from the last checkpoint, preventing any data loss. An emergency `finally` block guarantees a checkpoint is written even on unexpected termination.
 *   **Timestamp:** March 4, 2026
 
+### 100% Open-Source Empirical Ground Truth Validation (Step 22)
+*   **Role:** Senior AI / NLP Engineer (Harsh)
+*   **Script:** `data_pipeline/build_empirical_validation.py`
+*   **Context:** UrbanFlow's validation protocol is pivoting from a purely physics-based Synthetic Ground Truth (SCS-CN) to a real-world Empirical Ground Truth. Because the official KSNDMC flood CSV is not publicly available, and paid APIs (Gemini, X/Twitter) are restricted, this pipeline implements a fully zero-cost, open-source architecture to extract and map real flood events to the H3 grid.
+*   **Extraction Adapters:**
+    1.  **BBMP Official Records:** Automatically downloads and ingests the "Flooding Locations in Bengaluru Urban" dataset published by the BBMP on OpenCity.in. Mapped 200+ officially recognized vulnerable street coordinates.
+    2.  **DuckDuckGo News Web Scraper:** Scrapes the HTML-lite duckduckgo engine for news snippets matching `Bengaluru (flood OR waterlogged OR submerged)`. Uses `BeautifulSoup` to bypass dynamic JS blocks.
+    3.  **HuggingFace NLP (NER):** Loads the `dslim/bert-base-NER` transformer model directly into Colab's GPU to scan news snippets for `LOC` entities (e.g., "Outer Ring Road"), completely replacing the need for a paid Gemini key.
+*   **Spatial Mapping:** Textual locations from the NLP pipeline are passed through OSM Nominatim (`osmnx.geocode`) to acquire Lat/Lon, and then all gathered coordinates are spatially joined (`sjoin`) to the 15,548 H3 hexagons.
+*   **Output:** `{city}_empirical_ground_truth.geojson` containing a subset of the hex grid that officially flooded (column: `empirical_flood_count > 0`), acting as the new primary target variable ($y$) for the upcoming GNN model.
+*   **Timestamp:** March 4, 2026
+
 ## 🔮 5. Future Roadmap
 
 *   **Phase 3 (Features):** Integration of Soil Imperviousness (Satellite Data) and Rainfall inputs.
