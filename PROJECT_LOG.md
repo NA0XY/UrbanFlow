@@ -244,6 +244,26 @@
         *   **Output step:** Replaced `master_weather_df.drop(...).set_index(...).to_parquet(...)` with `pq.ParquetFile.iter_batches(batch_size=500_000)` — reads the raw parquet 500k rows at a time. Each batch drops lat/lon, sets the multi-index, is converted to an Arrow Table, and stream-written to the output `ParquetWriter`. **Peak RAM: one 500k-row batch at a time instead of the full file.**
 *   **Timestamp:** March 4, 2026
 
+### PyArrow Stream Processing for Massive Parquets (Step 20)
+*   **Role:** Lead Data Engineer (Harsh)
+*   **Context:** Even after fixing the compiler logic, loading a fully joined 1.5GB Parquet file containing 284.6 million rows spanning 21 years of hourly weather data simply exceeded instantaneous memory limits during the final Multi-Index assignment.
+*   **The Streaming Architecture:** Harsh completely bypassed standard Pandas bulk-loading logic by implementing lower-level `pyarrow.parquet.ParquetFile.iter_batches()`.
+    *   **Phase 1 (Lightweight Topology):** The script first reads *only* the spatial coordinate columns (dropping the heavy time series data temporarily) to build the `cKDTree` and perform the 15,548-hexagon spatial mapping. Memory is rapidly cleared via explicit garbage collection (`del tree, distances, indices`).
+    *   **Phase 2 (Chunked Multi-Index Engine):** It loads the raw data in chunks of 500,000 rows at a time. Each chunk is locally optimized, re-indexed with `[weather_node_id, timestamp]`, converted to a PyArrow Table, and appended sequentially to disk via `pq.ParquetWriter()`.
+*   **Impact:** This streaming architecture successfully processed and indexed 284,667,264 distinct spatio-temporal rows using minimal RAM, establishing a true enterprise-grade geospatial pipeline backbone.
+
+### Research-Grade Advanced Static Feature Mapper (Step 21)
+*   **Role:** Senior Geospatial Scientist & Data Engineer (Harsh)
+*   **Script:** `data_pipeline/map_advanced_features.py`
+*   **Context:** Before GNN training, the 15,548 H3 hexagons need comprehensive static knowledge beyond basic land-use classes. This script attaches four pillars of scientific and social intelligence to every hexagon.
+*   **Four Pillars:**
+    1.  **Hydrologic Soil Groups (SoilGrids REST API):** Queries `rest.isric.org` for Sand/Clay/Silt texture at every hex centroid (0-5cm depth, no deduplication — maximum fidelity). Classifies into USDA Hydrologic Soil Groups A-D. Cross-references with `impervious_score` to compute standard **USDA Curve Numbers** for runoff modelling.
+    2.  **Sentinel-2 Satellite Indices (STAC):** Connects to the Microsoft Planetary Computer via `pystac_client` to fetch the most recent cloud-free Sentinel-2 L2A scene. Calculates **NDVI** (vegetation index) and **NDBI** (built-up index) at each centroid. Satellite-derived NDBI **overwrites the OSM-based `impervious_score`** with a calibrated linear mapping for ground-truth accuracy.
+    3.  **Population Density (WorldPop):** Downloads the WorldPop India 2020 constrained 100m population raster (~1.7GB GeoTIFF). Samples population count at every hex centroid using `rasterio.sample()` for constant-time lookup.
+    4.  **Critical Infrastructure (OSMnx):** Queries OSM for hospitals, fire stations, police stations, and power plants. Tags hexagons as `is_critical=1` if they intersect any critical amenity for prioritised flood response modelling.
+*   **Output:** `data/raw/{city}/{city}_hex_grid_enriched.geojson` with new columns: `sand_pct`, `clay_pct`, `silt_pct`, `soil_group`, `curve_number`, `ndvi_mean`, `ndbi_mean`, `pop_count`, `is_critical`.
+*   **Timestamp:** March 4, 2026
+
 ## 🔮 5. Future Roadmap
 
 *   **Phase 3 (Features):** Integration of Soil Imperviousness (Satellite Data) and Rainfall inputs.
