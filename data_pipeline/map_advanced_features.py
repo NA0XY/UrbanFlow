@@ -145,59 +145,108 @@ def fetch_soil_for_point(lat, lon, session):
         return None, None, None
 
 
-def enrich_soil(hex_gdf):
-    """Pillar 1: Fetch soil texture from SoilGrids and compute HSG + CN."""
+def enrich_soil(hex_gdf, city_key):
+    """Pillar 1: Fetch soil texture from SoilGrids and compute HSG + CN.
+    Saves a checkpoint parquet every 100 hexagons so interrupted runs resume."""
     print(colored("\n═══════════════════════════════════════════════════════", "cyan"))
     print(colored("  PILLAR 1 — Hydrologic Soil Groups  (SoilGrids API)", "cyan", attrs=["bold"]))
     print(colored("═══════════════════════════════════════════════════════\n", "cyan"))
 
     lats, lons = extract_centroids(hex_gdf)
     n = len(lats)
+
+    # ── Checkpoint Setup ──
+    CHECKPOINT_INTERVAL = 100
+    cache_dir = DATA_RAW_DIR / city_key / "soil_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = cache_dir / f"{city_key}_soilgrids_checkpoint.parquet"
+
     sand_arr  = np.full(n, np.nan, dtype=np.float32)
     clay_arr  = np.full(n, np.nan, dtype=np.float32)
     silt_arr  = np.full(n, np.nan, dtype=np.float32)
     group_arr = np.full(n, 2, dtype=np.int8)  # default → Group B
 
-    session = requests.Session()
-    adapter = requests.adapters.HTTPAdapter(
-        max_retries=requests.adapters.Retry(total=5, backoff_factor=1.0,
-                                             status_forcelist=[429, 500, 502, 503, 504]),
-        pool_connections=1, pool_maxsize=1,
-    )
-    session.mount("https://", adapter)
+    # ── Resume from checkpoint if it exists ──
+    start_idx = 0
+    if checkpoint_path.exists():
+        print(colored(f"   ↪ RESUMING from checkpoint: {checkpoint_path.name}", "green", attrs=["bold"]))
+        ckpt_df = pd.read_parquet(checkpoint_path)
+        start_idx = len(ckpt_df)
+        sand_arr[:start_idx]  = ckpt_df["sand_pct"].values
+        clay_arr[:start_idx]  = ckpt_df["clay_pct"].values
+        silt_arr[:start_idx]  = ckpt_df["silt_pct"].values
+        group_arr[:start_idx] = ckpt_df["soil_group"].values
+        del ckpt_df
+        print(colored(f"   ✔ Loaded {start_idx}/{n} cached results. Resuming from hex {start_idx}...", "green"))
 
-    # Heartbeat to keep Colab alive during long API runs
-    stop_heartbeat = False
-    def heartbeat():
-        elapsed = 0
-        while not stop_heartbeat:
-            time.sleep(1)
-            elapsed += 1
-            if elapsed > 0 and elapsed % 60 == 0 and not stop_heartbeat:
-                print(colored(f"   ... SoilGrids heartbeat — {elapsed}s elapsed ...", "magenta"))
-                sys.stdout.flush()
+    if start_idx >= n:
+        print(colored(f"   ✔ All {n} hexagons already cached. Skipping API calls.", "green"))
+    else:
+        session = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(
+            max_retries=requests.adapters.Retry(total=5, backoff_factor=1.0,
+                                                 status_forcelist=[429, 500, 502, 503, 504]),
+            pool_connections=1, pool_maxsize=1,
+        )
+        session.mount("https://", adapter)
 
-    t = threading.Thread(target=heartbeat)
-    t.start()
+        # Heartbeat to keep Colab alive during long API runs
+        stop_heartbeat = False
+        def heartbeat():
+            elapsed = 0
+            while not stop_heartbeat:
+                time.sleep(1)
+                elapsed += 1
+                if elapsed > 0 and elapsed % 60 == 0 and not stop_heartbeat:
+                    print(colored(f"   ... SoilGrids heartbeat — {elapsed}s elapsed ...", "magenta"))
+                    sys.stdout.flush()
 
-    try:
-        for i in tqdm(range(n), desc="   🌍 SoilGrids", unit="hex", ncols=80):
-            sand, clay, silt = fetch_soil_for_point(lats[i], lons[i], session)
+        t = threading.Thread(target=heartbeat)
+        t.start()
 
-            if sand is not None:
-                sand_arr[i] = sand
-            if clay is not None:
-                clay_arr[i] = clay
-            if silt is not None:
-                silt_arr[i] = silt
+        try:
+            for i in tqdm(range(start_idx, n), desc="   🌍 SoilGrids",
+                          unit="hex", ncols=80, initial=start_idx, total=n):
+                sand, clay, silt = fetch_soil_for_point(lats[i], lons[i], session)
 
-            if sand is not None and clay is not None and silt is not None:
-                group_arr[i] = classify_hsg(sand, clay, silt)
+                if sand is not None:
+                    sand_arr[i] = sand
+                if clay is not None:
+                    clay_arr[i] = clay
+                if silt is not None:
+                    silt_arr[i] = silt
 
-            time.sleep(1)   # API respect
-    finally:
-        stop_heartbeat = True
-        t.join()
+                if sand is not None and clay is not None and silt is not None:
+                    group_arr[i] = classify_hsg(sand, clay, silt)
+
+                # ── Save checkpoint every 100 hexagons ──
+                processed = i + 1
+                if processed % CHECKPOINT_INTERVAL == 0 or processed == n:
+                    ckpt_df = pd.DataFrame({
+                        "sand_pct":   sand_arr[:processed],
+                        "clay_pct":   clay_arr[:processed],
+                        "silt_pct":   silt_arr[:processed],
+                        "soil_group": group_arr[:processed],
+                    })
+                    ckpt_df.to_parquet(checkpoint_path, engine="pyarrow", compression="snappy")
+                    print(colored(f"\n   💾 Checkpoint saved: {processed}/{n} hexagons", "green"))
+                    sys.stdout.flush()
+
+                time.sleep(1)   # API respect
+        finally:
+            # Always save final checkpoint on exit (even on crash/interrupt)
+            processed = max(start_idx, min(i + 1, n)) if 'i' in dir() else start_idx
+            if processed > start_idx:
+                ckpt_df = pd.DataFrame({
+                    "sand_pct":   sand_arr[:processed],
+                    "clay_pct":   clay_arr[:processed],
+                    "silt_pct":   silt_arr[:processed],
+                    "soil_group": group_arr[:processed],
+                })
+                ckpt_df.to_parquet(checkpoint_path, engine="pyarrow", compression="snappy")
+                print(colored(f"\n   💾 Emergency checkpoint saved: {processed}/{n} hexagons", "yellow"))
+            stop_heartbeat = True
+            t.join()
 
     hex_gdf["sand_pct"]    = sand_arr
     hex_gdf["clay_pct"]    = clay_arr
@@ -549,7 +598,7 @@ def map_advanced_features(city_key):
     print(f"   🗺️  Hexagons loaded: {len(hex_gdf):,}")
 
     # ── Execute Pillars ──
-    hex_gdf = enrich_soil(hex_gdf)
+    hex_gdf = enrich_soil(hex_gdf, city_key)
     hex_gdf = enrich_satellite(hex_gdf, bbox)
     hex_gdf = enrich_population(hex_gdf, city_key)
     hex_gdf = enrich_critical_infra(hex_gdf, bbox)
