@@ -315,11 +315,9 @@ def enrich_satellite(hex_gdf, bbox):
         hex_gdf["ndbi_mean"] = np.float32(np.nan)
         return hex_gdf
 
-    # Pick the item with lowest cloud cover
-    best = min(items, key=lambda it: it.properties.get("eo:cloud_cover", 100))
-    print(colored(f"   ✔ Selected scene: {best.id}  "
-                  f"(cloud: {best.properties.get('eo:cloud_cover', '?')}%)", "green"))
-
+    # Sort items by cloud cover, pick the top 4
+    items_sorted = sorted(items, key=lambda it: it.properties.get("eo:cloud_cover", 100))[:4]
+    
     # Band mapping for Sentinel-2 L2A on Planetary Computer
     band_keys = {
         "red":  "B04",  # Band 4 — Red  (10m)
@@ -333,67 +331,87 @@ def enrich_satellite(hex_gdf, bbox):
     ndvi_arr = np.full(n, np.nan, dtype=np.float32)
     ndbi_arr = np.full(n, np.nan, dtype=np.float32)
 
-    # Read bands into memory for fast centroid sampling
-    band_data = {}
-    band_transform = {}
-    band_crs = {}
+    for item in items_sorted:
+        # Stop early if all pixels are filled
+        if np.count_nonzero(~np.isnan(ndvi_arr)) == n:
+            break
+            
+        print(colored(f"\n   🛰️  Selected scene: {item.id} (cloud: {item.properties.get('eo:cloud_cover', '?')}%)", "cyan"))
 
-    target_crs = None
-    for name, key in band_keys.items():
-        asset = best.assets.get(key)
-        if asset is None:
-            print(colored(f"   [!] Missing asset '{key}'. Skipping satellite.", "yellow"))
-            hex_gdf["ndvi_mean"] = np.float32(np.nan)
-            hex_gdf["ndbi_mean"] = np.float32(np.nan)
-            return hex_gdf
+        # Read bands into memory for fast centroid sampling
+        band_data = {}
+        band_transform = {}
+        target_crs = None
+        
+        valid_assets = True
+        for name, key in band_keys.items():
+            asset = item.assets.get(key)
+            if asset is None:
+                print(colored(f"   [!] Missing asset '{key}' in scene. Skipping this scene.", "yellow"))
+                valid_assets = False
+                break
 
-        href = asset.href
-        print(f"   📥 Reading {name.upper()} band ({key})...")
+            href = asset.href
+            print(f"   📥 Reading {name.upper()} band ({key})...")
+            sys.stdout.flush()
+
+            try:
+                with rasterio.open(href) as src:
+                    # Read the first band as float32 to allow NaN and division
+                    band_data[name] = src.read(1).astype(np.float32)
+                    band_transform[name] = src.transform
+                    if target_crs is None:
+                        target_crs = src.crs
+            except Exception as e:
+                print(colored(f"   [!] Failed to read raster: {e}", "yellow"))
+                valid_assets = False
+                break
+                
+        if not valid_assets:
+            continue
+
+        # ── Handle CRS Reprojection per scene ──
+        print(f"   🔄 Projecting coordinates to raster CRS: {target_crs}")
+        if HAS_PYPROJ and target_crs is not None:
+            transformer = Transformer.from_crs("EPSG:4326", target_crs, always_xy=True)
+            sample_xs, sample_ys = transformer.transform(lons, lats)
+        else:
+            sample_xs, sample_ys = lons, lats
+            if not HAS_PYPROJ:
+                print(colored("   [!] Missing pyproj. Cannot transform coordinates. Expect 0 pixels.", "yellow"))
+
+        print("   🧮 Computing NDVI & NDBI and mosaicing missing gaps...")
         sys.stdout.flush()
 
-        with rasterio.open(href) as src:
-            # Read the first band as float32 to allow NaN and division
-            band_data[name] = src.read(1).astype(np.float32)
-            band_transform[name] = src.transform
-            if target_crs is None:
-                target_crs = src.crs
+        fills_this_round = 0
+        for i in tqdm(range(n), desc="   🛰️  Sampling", unit="hex", ncols=80):
+            # Only sample if this hex still needs data
+            if np.isnan(ndvi_arr[i]) or np.isnan(ndbi_arr[i]):
+                try:
+                    def _sample(band_name):
+                        r, c = rowcol(band_transform[band_name], sample_xs[i], sample_ys[i])
+                        data = band_data[band_name]
+                        if 0 <= r < data.shape[0] and 0 <= c < data.shape[1]:
+                            v = data[r, c]
+                            return v if v > 0 else np.nan   # 0 often = nodata
+                        return np.nan
 
-    # ── Handle CRS Reprojection ──
-    print(f"   🔄 Projecting coordinates to raster CRS: {target_crs}")
-    if HAS_PYPROJ and target_crs is not None:
-        transformer = Transformer.from_crs("EPSG:4326", target_crs, always_xy=True)
-        sample_xs, sample_ys = transformer.transform(lons, lats)
-    else:
-        sample_xs, sample_ys = lons, lats
-        if not HAS_PYPROJ:
-            print(colored("   [!] Missing pyproj. Cannot transform coordinates. Expect 0 pixels.", "yellow"))
+                    red  = _sample("red")
+                    nir  = _sample("nir")
+                    swir = _sample("swir")
 
-    print("   🧮 Computing NDVI & NDBI at hex centroids...")
-    sys.stdout.flush()
-
-    for i in tqdm(range(n), desc="   🛰️  Sampling", unit="hex", ncols=80):
-        try:
-            # Sample each band at the transformed coordinate
-            def _sample(band_name):
-                r, c = rowcol(band_transform[band_name], sample_xs[i], sample_ys[i])
-                data = band_data[band_name]
-                if 0 <= r < data.shape[0] and 0 <= c < data.shape[1]:
-                    v = data[r, c]
-                    return v if v > 0 else np.nan   # 0 often = nodata
-                return np.nan
-
-            red  = _sample("red")
-            nir  = _sample("nir")
-            swir = _sample("swir")
-
-            if not np.isnan(nir) and not np.isnan(red) and (nir + red) != 0:
-                ndvi_arr[i] = (nir - red) / (nir + red)
-
-            if not np.isnan(swir) and not np.isnan(nir) and (swir + nir) != 0:
-                ndbi_arr[i] = (swir - nir) / (swir + nir)
-
-        except Exception:
-            pass
+                    if not np.isnan(nir) and not np.isnan(red) and (nir + red) != 0:
+                        ndvi_arr[i] = (nir - red) / (nir + red)
+                    
+                    if not np.isnan(swir) and not np.isnan(nir) and (swir + nir) != 0:
+                        ndbi_arr[i] = (swir - nir) / (swir + nir)
+                        
+                    if not np.isnan(ndvi_arr[i]) and not np.isnan(ndbi_arr[i]):
+                        fills_this_round += 1
+                except Exception:
+                    pass
+                    
+        print(f"   ✔ Mosaiced {fills_this_round} new pixels from this scene.")
 
     hex_gdf["ndvi_mean"] = ndvi_arr
     hex_gdf["ndbi_mean"] = ndbi_arr
