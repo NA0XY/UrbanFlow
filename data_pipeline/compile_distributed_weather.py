@@ -1,11 +1,12 @@
 import argparse
 import sys
-import copy
 from pathlib import Path
 import pandas as pd
 import numpy as np
 from termcolor import colored
 import yaml
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 # Import the environment-aware path manager
 from config_utils import get_config_path, get_data_dir
@@ -63,39 +64,41 @@ def compile_workers(city_key):
     # Map old ID -> new gapless ID
     old_id_to_new_id = {old_id: new_id for new_id, old_id in enumerate(sorted_valid_ids)}
     
-    # 3. Process each shard
-    dfs = []
-    print(colored("\n🧩 Restoring coordinates and assigning sequential gapless node IDs...", "yellow"))
-    for f in sorted(worker_files):
-        print(f"   Modifying & Merging: {f.name}")
-        df_chunk = pd.read_parquet(f)
-        
-        # Restore coordinates
-        df_chunk['grid_lat'] = df_chunk['weather_node_id'].map(id_to_lat).astype('float32')
-        df_chunk['grid_lon'] = df_chunk['weather_node_id'].map(id_to_lon).astype('float32')
-        
-        # Remap to gapless ID
-        df_chunk['weather_node_id'] = df_chunk['weather_node_id'].map(old_id_to_new_id).astype('int32')
-        
-        dfs.append(df_chunk)
-        
-    # Free up chunk variables before concat
-    del df_chunk
-    
-    # 4. Final Concat 
-    print(colored(f"\n💾 Concatenating Master DataFrame...", "yellow"))
-    master_df = pd.concat(dfs, ignore_index=True)
-    del dfs
-    
+    # 3. Stream each shard directly to the output Parquet file (no full in-memory concat)
     output_path = weather_dir / f"{city_key}_hourly_weather_nodes_raw.parquet"
     
-    print(colored(f"💾 Saving Master Raw Parquet to disk...", "green"))
-    master_df.to_parquet(output_path, engine='pyarrow', compression='brotli')
-    
+    print(colored("\n🧩 Restoring coordinates and streaming to output parquet...", "yellow"))
+    parquet_writer = None
+    total_rows = 0
+    try:
+        for f in sorted(worker_files):
+            print(f"   Processing: {f.name}")
+            df_chunk = pd.read_parquet(f)
+
+            # Restore coordinates
+            df_chunk['grid_lat'] = df_chunk['weather_node_id'].map(id_to_lat).astype('float32')
+            df_chunk['grid_lon'] = df_chunk['weather_node_id'].map(id_to_lon).astype('float32')
+
+            # Remap to gapless ID
+            df_chunk['weather_node_id'] = df_chunk['weather_node_id'].map(old_id_to_new_id).astype('int32')
+
+            # Convert to Arrow table and stream-write
+            table = pa.Table.from_pandas(df_chunk, preserve_index=False)
+            if parquet_writer is None:
+                parquet_writer = pq.ParquetWriter(output_path, table.schema, compression='brotli')
+            parquet_writer.write_table(table)
+
+            total_rows += len(df_chunk)
+            del df_chunk, table
+    finally:
+        if parquet_writer:
+            parquet_writer.close()
+
     import os
     w_size = os.path.getsize(output_path) / (1024 * 1024)
     print(colored(f"✅ Success! Compiled all nodes into a memory-safe master set.", "green", attrs=['bold']))
     print(f"Master Raw Nodes: {output_path.name} ({w_size:.2f} MB)")
+    print(f"Total Rows Written: {total_rows:,}")
     print(f"Total Unique Nodes Compiled: {len(sorted_valid_ids)}")
     
     # Optional cleanup of worker files

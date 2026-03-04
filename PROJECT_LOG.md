@@ -1,7 +1,7 @@
 # 🌊 UrbanFlow: Developer Diary & Work Log
 
 **Use Case:** Spatio-Temporal Graph Neural Network for Urban Flood Prediction  
-**Last Updated:** February 24, 2026
+**Last Updated:** March 4, 2026
 
 ---
 
@@ -226,6 +226,23 @@
     3. **Compiler Script (`compile_distributed_weather.py`):** Built a dedicated compiler that sweeps the directory, loads all worker shard strings, deduplicates geospatial overlaps, re-assigns dense global Graph ID arrays in memory, and writes the definitive 1,476-node master dataset.
     4. **Orchestrator Update:** Regenerated `UrbanFlow_Colab_Master.ipynb` to cleanly execute the Compiler step first, followed immediately by the standalone `Hex-Link` mapper, establishing a fault-tolerant, fully idempotent, multi-machine scraper capable of hitting 1km spatial resolution parameters.
 *   **Timestamp:** Feb 25, 12:45
+
+### Pipeline OOM Hardening — Streaming Parquet Writes (Step 20)
+*   **Author:** Harsh Singhal
+*   **Role:** Senior Data Engineer
+*   **Context:** After deploying the Step 19 decoupled architecture on Colab free tier (CPU runtime, ~12.6 GB RAM), both the compiler and the hex-link mapper were killed with **Code 137 (OOM)** on Bengaluru's dataset.
+    *   `compile_distributed_weather.py` — crashed during the final concat of all worker shards.
+    *   `link_weather_to_hexagons.py` — crashed when loading the full raw parquet for the KDTree step, then again during the multi-index set + write.
+*   **Root Cause Analysis:**
+    *   **Compiler:** `dfs.append(df_chunk)` accumulated every shard in RAM simultaneously, then `pd.concat(dfs)` created a second full copy before writing — peak usage = 2× full dataset.
+    *   **Hex-Link Mapper:** Three compounding pressure points: (1) `pd.read_parquet(...)` loaded the entire multi-GB raw file for coordinate extraction; (2) `.drop(columns=[...])` produced a full in-memory copy; (3) `.set_index(...).to_parquet(...)` materialised the entire final DataFrame before the write started.
+*   **GPU Note:** Switching to the Colab GPU runtime was considered and rejected — `cKDTree` and pandas are CPU/RAM-bound operations. GPU runtimes on Colab free tier allocate *less* system RAM to the process than the CPU runtime (GPU VRAM is isolated and unusable for DataFrames), making OOM more likely on GPU.
+*   **Fixes Applied (March 4, 2026):**
+    1.  **`compile_distributed_weather.py` — Streaming Writer:** Removed `dfs` list accumulation and bulk `pd.concat()`. Replaced with a single `pq.ParquetWriter` opened before the shard loop. Each shard is processed sequentially: coordinates restored, IDs remapped, converted to an Arrow `Table`, and written immediately via `writer.write_table(table)`. Explicit `del df_chunk, table` after each iteration releases memory before the next shard is read. A `try/finally` block guarantees the writer is closed even on error. **Peak RAM: one shard at a time.**
+    2.  **`link_weather_to_hexagons.py` — Column Projection + Streaming Writer:**
+        *   **KDTree step:** Replaced full `pd.read_parquet(master_weather_path)` with `pd.read_parquet(..., columns=['weather_node_id', 'grid_lat', 'grid_lon'])` — loads only 3 columns. After extracting unique coordinates, `del coords_df` and `del unique_coords_df` free that memory before the KDTree or hex GeoJSON are loaded. KDTree arrays and mapping intermediates are also `del`'d immediately after use.
+        *   **Output step:** Replaced `master_weather_df.drop(...).set_index(...).to_parquet(...)` with `pq.ParquetFile.iter_batches(batch_size=500_000)` — reads the raw parquet 500k rows at a time. Each batch drops lat/lon, sets the multi-index, is converted to an Arrow Table, and stream-written to the output `ParquetWriter`. **Peak RAM: one 500k-row batch at a time instead of the full file.**
+*   **Timestamp:** March 4, 2026
 
 ## 🔮 5. Future Roadmap
 
