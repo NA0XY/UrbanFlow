@@ -42,6 +42,12 @@ try:
 except ImportError:
     HAS_OSMNX = False
 
+try:
+    from pyproj import Transformer
+    HAS_PYPROJ = True
+except ImportError:
+    HAS_PYPROJ = False
+
 # Import the environment-aware path manager
 from config_utils import get_config_path, get_data_dir
 
@@ -332,6 +338,7 @@ def enrich_satellite(hex_gdf, bbox):
     band_transform = {}
     band_crs = {}
 
+    target_crs = None
     for name, key in band_keys.items():
         asset = best.assets.get(key)
         if asset is None:
@@ -348,16 +355,27 @@ def enrich_satellite(hex_gdf, bbox):
             # Read the first band as float32 to allow NaN and division
             band_data[name] = src.read(1).astype(np.float32)
             band_transform[name] = src.transform
-            band_crs[name] = src.crs
+            if target_crs is None:
+                target_crs = src.crs
+
+    # ── Handle CRS Reprojection ──
+    print(f"   🔄 Projecting coordinates to raster CRS: {target_crs}")
+    if HAS_PYPROJ and target_crs is not None:
+        transformer = Transformer.from_crs("EPSG:4326", target_crs, always_xy=True)
+        sample_xs, sample_ys = transformer.transform(lons, lats)
+    else:
+        sample_xs, sample_ys = lons, lats
+        if not HAS_PYPROJ:
+            print(colored("   [!] Missing pyproj. Cannot transform coordinates. Expect 0 pixels.", "yellow"))
 
     print("   🧮 Computing NDVI & NDBI at hex centroids...")
     sys.stdout.flush()
 
     for i in tqdm(range(n), desc="   🛰️  Sampling", unit="hex", ncols=80):
         try:
-            # Sample each band at the centroid coordinate
+            # Sample each band at the transformed coordinate
             def _sample(band_name):
-                r, c = rowcol(band_transform[band_name], lons[i], lats[i])
+                r, c = rowcol(band_transform[band_name], sample_xs[i], sample_ys[i])
                 data = band_data[band_name]
                 if 0 <= r < data.shape[0] and 0 <= c < data.shape[1]:
                     v = data[r, c]
@@ -458,8 +476,18 @@ def enrich_population(hex_gdf, city_key):
 
     try:
         with rasterio.open(raster_path) as src:
+            target_crs = src.crs
+            print(f"   🔄 Projecting coordinates to raster CRS: {target_crs}")
+            sys.stdout.flush()
+            
+            if HAS_PYPROJ and target_crs is not None:
+                transformer = Transformer.from_crs("EPSG:4326", target_crs, always_xy=True)
+                sample_xs, sample_ys = transformer.transform(lons, lats)
+            else:
+                sample_xs, sample_ys = lons, lats
+
             # Batch sample using rasterio — ultra-efficient
-            coords = list(zip(lons, lats))  # rasterio expects (x, y) = (lon, lat)
+            coords = list(zip(sample_xs, sample_ys))  # rasterio expects (x, y)
             samples = list(src.sample(coords))
 
             for i, val in enumerate(samples):
