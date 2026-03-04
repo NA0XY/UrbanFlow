@@ -262,6 +262,7 @@
     3.  **Population Density (WorldPop):** Downloads the WorldPop India 2020 constrained 100m population raster (~1.7GB GeoTIFF). Samples population count at every hex centroid using `rasterio.sample()` for constant-time lookup.
     4.  **Critical Infrastructure (OSMnx):** Queries OSM for hospitals, fire stations, police stations, and power plants. Tags hexagons as `is_critical=1` if they intersect any critical amenity for prioritised flood response modelling.
 *   **Output:** `data/raw/{city}/{city}_hex_grid_enriched.geojson` with new columns: `sand_pct`, `clay_pct`, `silt_pct`, `soil_group`, `curve_number`, `ndvi_mean`, `ndbi_mean`, `pop_count`, `is_critical`.
+*   **Resilience — Checkpoint Caching:** The SoilGrids pillar (15,548 API calls at 1 req/sec = ~4.3 hours) saves a checkpoint parquet to `data/raw/{city}/soil_cache/` every 100 hexagons. On Colab disconnect or crash, the script auto-resumes from the last checkpoint, preventing any data loss. An emergency `finally` block guarantees a checkpoint is written even on unexpected termination.
 *   **Timestamp:** March 4, 2026
 
 ## 🔮 5. Future Roadmap
