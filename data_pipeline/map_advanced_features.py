@@ -402,7 +402,7 @@ def enrich_satellite(hex_gdf, bbox):
 
 WORLDPOP_URL = (
     "https://data.worldpop.org/GIS/Population/Global_2000_2020_Constrained/"
-    "2020/maxar_v1/IND/ind_ppp_2020_constrained.tif"
+    "2020/BSGM/IND/ind_ppp_2020_constrained.tif"
 )
 
 
