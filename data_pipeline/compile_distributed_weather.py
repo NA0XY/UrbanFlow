@@ -36,6 +36,13 @@ def compile_workers(city_key):
     if not weather_dir.exists():
          sys.exit(colored(f"Error: Weather directory '{weather_dir}' not found.", "red"))
 
+    output_path = weather_dir / f"{city_key}_hourly_weather_nodes_raw.parquet"
+
+    # 0. Check if it's already been compiled
+    if output_path.exists():
+        print(colored(f"   ℹ️  Compiled weather node parquet already exists at {output_path.name}. Skipping...", "yellow"))
+        return
+
     # Find all worker output files
     worker_files = list(weather_dir.glob(f"{city_key}_hourly_weather_nodes_worker_*.parquet"))
     
@@ -65,8 +72,6 @@ def compile_workers(city_key):
     old_id_to_new_id = {old_id: new_id for new_id, old_id in enumerate(sorted_valid_ids)}
     
     # 3. Stream each shard directly to the output Parquet file (no full in-memory concat)
-    output_path = weather_dir / f"{city_key}_hourly_weather_nodes_raw.parquet"
-    
     print(colored("\n🧩 Restoring coordinates and streaming to output parquet...", "yellow"))
     parquet_writer = None
     total_rows = 0

@@ -477,6 +477,10 @@ def enrich_population(hex_gdf, city_key):
 
     raster_path = DATA_RAW_DIR / city_key / "worldpop_ind_2020.tif"
 
+    if raster_path.exists() and raster_path.stat().st_size < 1000000:
+        print(colored(f"   [!] Found invalid WorldPop file ({raster_path.stat().st_size} bytes). Deleting...", "yellow"))
+        raster_path.unlink()
+
     if not raster_path.exists():
         try:
             download_worldpop(raster_path)

@@ -282,7 +282,8 @@
 - **WorldPop Raster Repair:** Discovered the Colab machine hung onto a phantom 404 cache of the WorldPop raster. Implemented an automatic file size checker (< 1MB) that forcibly overrides and deletes corrupted partial downloads from Drive. 
 - **Satellite Mosaicing (10k+ Missing Pixel Fix):** Solved an issue where the clearest Sentinel-2 scene only captured an edge of the bounding box. Engineered a pipeline rewrite that loops over the top 4 clearest scenes, recursively filling the WGS84 hex pixels using `pyproj` CRS conversions and raster-stack patching.
 - **DuckDuckGo CSS Adaptation:** Swapped obsolete NLP news extraction tags from `result__snippet` to `result__body`.
-- **OpenCity KSNDMC/BBMP Pivot:** BBMP retired the target CSV source for vulnerable hotspots. Rewrote geopandas extraction adapter to use `fiona` KML drivers directly against the active OpenCity datastore.
+- **OpenCity KSNDMC/BBMP Pivot:** BBMP retired the target CSV source for vulnerable hotspots. Rewrote geopandas extraction adapter to use `fiona` KML drivers directly against the active OpenCity datastore. Found that OpenCity dynamically restricts/blocks KML endpoint access as well. Hardcoded a resilient 18-location BBMP fallback lookup dictionary directly into the script to preserve pipeline integrity against persistent 404 upstream blocks.
+- **Distributed Compile Skip:** Added logic to `compile_distributed_weather.py` to auto-skip execution if the master `.parquet` file has already been successfully compiled, guarding against scenarios where users proactively clean up local shard cache blocks.
 ---
 
 ## 🔮 5. Future Roadmap
