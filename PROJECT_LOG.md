@@ -277,6 +277,14 @@
 *   **Output:** `{city}_empirical_ground_truth.geojson` containing a subset of the hex grid that officially flooded (column: `empirical_flood_count > 0`), acting as the new primary target variable ($y$) for the upcoming GNN model.
 *   **Timestamp:** March 4, 2026
 
+---
+## Step 23: Mosaicing, Structural Debugging, and Scraper Repairs
+- **WorldPop Raster Repair:** Discovered the Colab machine hung onto a phantom 404 cache of the WorldPop raster. Implemented an automatic file size checker (< 1MB) that forcibly overrides and deletes corrupted partial downloads from Drive. 
+- **Satellite Mosaicing (10k+ Missing Pixel Fix):** Solved an issue where the clearest Sentinel-2 scene only captured an edge of the bounding box. Engineered a pipeline rewrite that loops over the top 4 clearest scenes, recursively filling the WGS84 hex pixels using `pyproj` CRS conversions and raster-stack patching.
+- **DuckDuckGo CSS Adaptation:** Swapped obsolete NLP news extraction tags from `result__snippet` to `result__body`.
+- **OpenCity KSNDMC/BBMP Pivot:** BBMP retired the target CSV source for vulnerable hotspots. Rewrote geopandas extraction adapter to use `fiona` KML drivers directly against the active OpenCity datastore.
+---
+
 ## 🔮 5. Future Roadmap
 
 *   **Phase 3 (Features):** Integration of Soil Imperviousness (Satellite Data) and Rainfall inputs.

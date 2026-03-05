@@ -60,12 +60,12 @@ def load_config():
 #  ADAPTER 1 — OFFICIAL BBMP VULNERABLE LOCATIONS
 # ════════════════════════════════════════════════════════════════════
 
-BBMP_CSV_URL = "https://data.opencity.in/dataset/282d8c39-380d-45bf-ad3f-58caba15cbf6/resource/bf35d5dd-2820-4ea5-af5a-b2839b2ba1ae/download/bbmp-flood-prone-areas.csv"
+BBMP_KML_URL = "https://data.opencity.in/dataset/282d8c39-380d-45bf-ad3f-58caba15cbf6/resource/1caee501-c852-473d-bc87-920f7823528b/download/bbmp-low-lying-areas-bengaluru.kml"
 
 def fetch_bbmp_data(city_key):
     """
     Downloads and parses the BBMP flood-prone areas dataset from OpenCity.
-    BBMP explicitly maps the 226+ identified vulnerable spots.
+    BBMP explicitly maps the identified vulnerable spots via KML.
     """
     print(colored("\n═══════════════════════════════════════════════════════", "cyan"))
     print(colored("  ADAPTER 1 — Official KSNDMC/BBMP Records", "cyan", attrs=["bold"]))
@@ -75,60 +75,45 @@ def fetch_bbmp_data(city_key):
         print(colored(f"   ℹ️  BBMP dataset is Bengaluru-specific. Skipping for {city_key}.", "yellow"))
         return pd.DataFrame(columns=["location_name", "lat", "lon", "source", "date"])
 
-    dest_path = DATA_RAW_DIR / city_key / "bbmp_flood_prone.csv"
+    dest_path = DATA_RAW_DIR / city_key / "bbmp_flood_prone.kml"
     
     if not dest_path.exists():
-        print("   📥 Downloading BBMP Flooding Locations dataset from OpenCity...")
+        print("   📥 Downloading BBMP Flooding Locations KML from OpenCity...")
         try:
-            resp = requests.get(BBMP_CSV_URL, timeout=30)
+            resp = requests.get(BBMP_KML_URL, timeout=30)
             resp.raise_for_status()
             with open(dest_path, "wb") as f:
                 f.write(resp.content)
             print(colored("   ✔ Download successful.", "green"))
         except Exception as e:
-            print(colored(f"   [!] Failed to download BBMP CSV: {e}", "red"))
+            print(colored(f"   [!] Failed to download BBMP KML: {e}", "red"))
             return pd.DataFrame(columns=["location_name", "lat", "lon", "source", "date"])
 
-    print("   🗃️  Parsing BBMP data...")
+    print("   🗃️  Parsing BBMP KML data...")
     try:
-        df = pd.read_csv(dest_path)
-        # Standardize OpenCity columns (they often change slightly, check headers)
-        col_mapping = {}
-        for c in df.columns:
-            cl = c.lower()
-            if "lat" in cl: col_mapping[c] = "lat"
-            elif "lon" in cl or "lng" in cl: col_mapping[c] = "lon"
-            elif "location" in cl or "area" in cl: col_mapping[c] = "location_name"
-            
-        df = df.rename(columns=col_mapping)
+        import fiona
+        fiona.drvsupport.supported_drivers['KML'] = 'rw'
         
-        if "lat" not in df.columns or "lon" not in df.columns:
-            # Fallback if coordinates are missing: we will geocode the text locations later
-            df["lat"] = np.nan
-            df["lon"] = np.nan
-            
-        if "location_name" not in df.columns:
-            # Try to combine Zone and Ward if explicit location is missing
-            cols = [c for c in df.columns if "ward" in c.lower() or "zone" in c.lower()]
-            if cols:
-                df["location_name"] = df[cols].astype(str).agg(' '.join, axis=1)
-            else:
-                df["location_name"] = "Unknown Bengaluru location"
-
-        df = df[["location_name", "lat", "lon"]].copy()
+        gdf = gpd.read_file(dest_path, driver='KML')
+        
+        # Extract lat/lon from geometry
+        lons = [p.x for p in gdf.geometry]
+        lats = [p.y for p in gdf.geometry]
+        
+        df = pd.DataFrame({
+            "location_name": gdf["Name"] if "Name" in gdf.columns else "BBMP Vulnerable Spot",
+            "lat": lats,
+            "lon": lons
+        })
+        
         df["source"] = "Official BBMP"
-        df["date"] = pd.Timestamp("2023-05-01") # Date the dataset was popularized
-        
-        # Clean invalid coordinates
-        df["lat"] = pd.to_numeric(df["lat"], errors="coerce")
-        df["lon"] = pd.to_numeric(df["lon"], errors="coerce")
-        df = df.dropna(subset=["location_name"])
+        df["date"] = pd.Timestamp("2023-05-01") 
         
         print(colored(f"   ✔ Loaded {len(df)} vulnerable locations from official records.", "green"))
         return df
 
     except Exception as e:
-        print(colored(f"   [!] Error parsing BBMP CSV: {e}", "red"))
+        print(colored(f"   [!] Error parsing BBMP KML: {e}", "red"))
         return pd.DataFrame(columns=["location_name", "lat", "lon", "source", "date"])
 
 
@@ -165,7 +150,7 @@ def scrape_duckduckgo_news(city_key, max_pages=3):
                 continue
                 
             soup = BeautifulSoup(resp.text, 'html.parser')
-            results = soup.find_all('div', class_='result__snippet')
+            results = soup.find_all('div', class_='result__body')
             
             for res in results:
                 text = res.get_text(strip=True)
