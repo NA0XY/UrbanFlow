@@ -477,8 +477,9 @@ def enrich_population(hex_gdf, city_key):
 
     raster_path = DATA_RAW_DIR / city_key / "worldpop_ind_2020.tif"
 
-    if raster_path.exists() and raster_path.stat().st_size < 1000000:
-        print(colored(f"   [!] Found invalid WorldPop file ({raster_path.stat().st_size} bytes). Deleting...", "yellow"))
+    if raster_path.exists() and raster_path.stat().st_size < 100_000_000:
+        print(colored(f"   [!] Found invalid WorldPop file ({raster_path.stat().st_size:,} bytes). "
+                       "File is likely corrupted or partial (expected ~1.7GB). Deleting...", "yellow"))
         raster_path.unlink()
 
     if not raster_path.exists():
@@ -486,6 +487,7 @@ def enrich_population(hex_gdf, city_key):
             download_worldpop(raster_path)
         except Exception as e:
             print(colored(f"   [!] WorldPop download failed: {e}. Setting pop_count = 0.", "yellow"))
+            print(colored(f"   [!] Check your internet connection or URL: {WORLDPOP_URL}", "cyan"))
             hex_gdf["pop_count"] = np.float32(0)
             return hex_gdf
 
@@ -508,16 +510,25 @@ def enrich_population(hex_gdf, city_key):
             else:
                 sample_xs, sample_ys = lons, lats
 
+            # Handle potential NaNs in transformed coordinates
+            mask = ~(np.isnan(sample_xs) | np.isnan(sample_ys))
+            if not mask.all():
+                 print(colored(f"   [!] Warning: {np.count_nonzero(~mask)} centroids projected to NaN. Skipping.", "yellow"))
+
             # Batch sample using rasterio — ultra-efficient
-            coords = list(zip(sample_xs, sample_ys))  # rasterio expects (x, y)
+            coords = list(zip(sample_xs[mask], sample_ys[mask]))  # rasterio expects (x, y)
             samples = list(src.sample(coords))
 
+            # Map samples back to pop_arr
+            valid_indices = np.where(mask)[0]
             for i, val in enumerate(samples):
                 v = val[0]
                 if v is not None and not np.isnan(v) and v > 0:
-                    pop_arr[i] = v
+                    pop_arr[valid_indices[i]] = v
     except Exception as e:
-        print(colored(f"   [!] Rasterio sampling failed: {e}.", "yellow"))
+        print(colored(f"   [!] Rasterio sampling failed: {e}.", "red", attrs=["bold"]))
+        print(colored(f"   [!] This often happens if the .tif is corrupted (e.g. 404 HTML saved as .tif).", "yellow"))
+        print(colored(f"   [!] Try deleting {raster_path} and re-running.", "cyan"))
 
     hex_gdf["pop_count"] = pop_arr
 

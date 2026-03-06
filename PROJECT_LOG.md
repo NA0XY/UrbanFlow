@@ -285,6 +285,12 @@
 - **OpenCity KSNDMC/BBMP Pivot:** BBMP retired the target CSV source for vulnerable hotspots. Rewrote geopandas extraction adapter to use `fiona` KML drivers directly against the active OpenCity datastore. Found that OpenCity dynamically restricts/blocks KML endpoint access as well. Hardcoded a resilient 18-location BBMP fallback lookup dictionary directly into the script to preserve pipeline integrity against persistent 404 upstream blocks.
 - **Distributed Compile Skip:** Added logic to `compile_distributed_weather.py` to auto-skip execution if the master `.parquet` file has already been successfully compiled, guarding against scenarios where users proactively clean up local shard cache blocks.
 ---
+## Step 24: Population Enrichment Robustness Fix
+- **Corruption Detection Upgrade:** Increased WorldPop TIFF size validation threshold from 1MB to 100MB. This proactively catches and deletes partial 53MB metadata/error responses from the WorldPop Hub, triggering a clean re-download.
+- **Enhanced Raster Diagnostics:** Integrated descriptive error logging into the `rasterio` sampling block. Instead of a generic "Read failed", the script now explicitly warns about potential file corruption and provides manual recovery instructions (deleting the file and re-running).
+- **Sampling Boundary Safety:** Added boolean masking to the coordinate sampling loop to gracefully handle `NaN` values resulting from CRS projections, preventing downstream crashes in the `rasterio` batch sample engine.
+- **Timestamp:** March 6, 2026
+---
 
 ## 🔮 5. Future Roadmap
 
