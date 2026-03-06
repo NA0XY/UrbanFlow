@@ -16,3 +16,10 @@ requests-cache
 retry-requests
 scipy
 tqdm
+pystac_client
+planetary_computer
+transformers
+torch
+beautifulsoup4
+dateparser
+fiona
