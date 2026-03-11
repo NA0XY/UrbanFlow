@@ -1,1 +1,429 @@
-# Main training script
+"""
+UrbanFlow ST-GNN Training Script  (Steps 55, 59-61)
+────────────────────────────────────────────────────
+Constructs PyG tensors, runs Expanding-Window temporal CV,
+and exports all artifacts.
+
+🏗 Compute requirement:  **GPU (NVIDIA T4 / V100 — 16 GB VRAM)**
+
+Usage
+-----
+    python model_training/train_gnn.py --city bengaluru --source openmeteo
+    python model_training/train_gnn.py --city bengaluru --source openmeteo --smoke
+"""
+
+import argparse
+import gc
+import json
+import os
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import CosineAnnealingLR
+import yaml
+
+# Ensure repo root is in sys.path
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "data_pipeline"))
+sys.path.insert(0, str(REPO_ROOT / "model_training"))
+
+from config_utils import get_data_dir
+from models import UrbanFlowSTGNN, UrbanFlowLoss
+
+# ──────────────── Reproducibility (Step 60) ────────────────
+
+def seed_everything(seed: int = 42):
+    """Lock all random sources for deterministic training."""
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
+# ──────────────── Data Loading (Step 55) ────────────────
+
+def load_graph(data_dir: Path, city: str):
+    """Load directed adjacency (edge_index) and edge weights (slope)."""
+    edge_path = data_dir / "processed" / city / f"{city}_surface_edges.parquet"
+    df_edges = pd.read_parquet(edge_path)
+
+    src = df_edges["source_idx"].values
+    dst = df_edges["target_idx"].values
+    edge_index = torch.tensor(np.stack([src, dst]), dtype=torch.long)
+
+    edge_attr = None
+    if "slope" in df_edges.columns:
+        edge_attr = torch.tensor(
+            df_edges["slope"].values, dtype=torch.float32
+        ).unsqueeze(-1)
+
+    return edge_index, edge_attr
+
+
+def load_static_features(data_dir: Path, city: str):
+    """Load the static feature matrix X_static (N, F_s)."""
+    import geopandas as gpd
+
+    path = data_dir / "raw" / city / f"{city}_hex_grid_enriched.geojson"
+    if not path.exists():
+        path = data_dir / "processed" / city / f"{city}_static_features.parquet"
+
+    if str(path).endswith(".geojson"):
+        gdf = gpd.read_file(path)
+    else:
+        gdf = pd.read_parquet(path)
+
+    # Select numeric feature columns (exclude geometry / hex_id)
+    feature_cols = [
+        c for c in gdf.columns
+        if c not in ("hex_id", "geometry", "is_core", "name")
+        and gdf[c].dtype in (np.float64, np.float32, np.int64, np.int32, float, int)
+    ]
+    hex_ids = gdf["hex_id"].tolist()
+    X_static = torch.tensor(
+        gdf[feature_cols].fillna(0).values, dtype=torch.float32
+    )
+    return X_static, hex_ids, feature_cols
+
+
+def load_hazard_labels(data_dir: Path, city: str, source: str):
+    """Load hazard labels from Phase 5 outputs."""
+    hazard_dir = data_dir / "hydrologic_components" / source
+    files = sorted(hazard_dir.glob("hazard_*.parquet"))
+    if not files:
+        raise FileNotFoundError(f"No hazard files in {hazard_dir}")
+
+    dfs = []
+    for f in files:
+        dfs.append(pd.read_parquet(f))
+    df = pd.concat(dfs, ignore_index=True)
+    df["timestamp"] = pd.to_datetime(df["timestamp"])
+    return df
+
+
+def load_dynamic_features(data_dir: Path, city: str):
+    """Load hourly weather matrix X_dynamic (timestamps, hex, features)."""
+    path = (data_dir / "processed" / city / "weather_high_res"
+            / f"{city}_hourly_weather_nodes.parquet")
+    df = pd.read_parquet(path)
+    df["timestamp"] = pd.to_datetime(df["timestamp"])
+    return df
+
+
+# ──────────────── Sliding Window Dataset ────────────────
+
+class FloodWindowDataset(torch.utils.data.Dataset):
+    """
+    Creates (X_dynamic_window, y_label) tuples for each timestamp
+    using a sliding window of `seq_len` hours.
+    """
+
+    def __init__(self, dynamic_tensor, label_tensor, seq_len=6):
+        """
+        dynamic_tensor : (T, N, D_dyn)
+        label_tensor   : (T, N)  – flood_label per hex per hour
+        """
+        self.dynamic = dynamic_tensor
+        self.labels  = label_tensor
+        self.seq_len = seq_len
+        # Valid start indices
+        self.valid_t = list(range(seq_len, dynamic_tensor.size(0)))
+
+    def __len__(self):
+        return len(self.valid_t)
+
+    def __getitem__(self, idx):
+        t = self.valid_t[idx]
+        x_window = self.dynamic[t - self.seq_len: t]  # (T, N, D)
+        y = self.labels[t]                              # (N,)
+        return x_window, y
+
+
+# ──────────────── Training Loop ────────────────
+
+def train_epoch(model, loader, criterion, optimizer, x_static,
+                edge_index, edge_attr, device):
+    model.train()
+    total_loss = 0.0
+    for x_dyn, y_flood in loader:
+        x_dyn   = x_dyn.to(device)    # (B, T, N, D)
+        y_flood = y_flood.to(device)  # (B, N)
+
+        B, T, N, D = x_dyn.shape
+
+        # Flatten batch into graph nodes: treat each batch element separately
+        losses = []
+        for b in range(B):
+            preds = model(
+                x_static.to(device),
+                x_dyn[b].permute(1, 0, 2),   # (N, T, D)
+                edge_index.to(device),
+                edge_attr.to(device) if edge_attr is not None else None,
+            )
+            targets = {
+                "flood_label":  y_flood[b],
+                "hazard_mm":    torch.zeros_like(y_flood[b]),  # placeholder
+                "risk_score":   torch.zeros_like(y_flood[b]),
+                "graph_total":  y_flood[b].sum().unsqueeze(0),
+            }
+            losses.append(criterion(preds, targets))
+
+        loss = torch.stack(losses).mean()
+        optimizer.zero_grad()
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        optimizer.step()
+        total_loss += loss.item()
+
+    return total_loss / max(len(loader), 1)
+
+
+@torch.no_grad()
+def eval_epoch(model, loader, criterion, x_static,
+               edge_index, edge_attr, device):
+    model.eval()
+    total_loss = 0.0
+    all_preds, all_labels = [], []
+    for x_dyn, y_flood in loader:
+        x_dyn   = x_dyn.to(device)
+        y_flood = y_flood.to(device)
+        B, T, N, D = x_dyn.shape
+        for b in range(B):
+            preds = model(
+                x_static.to(device),
+                x_dyn[b].permute(1, 0, 2),
+                edge_index.to(device),
+                edge_attr.to(device) if edge_attr is not None else None,
+            )
+            targets = {
+                "flood_label": y_flood[b],
+                "hazard_mm":   torch.zeros_like(y_flood[b]),
+                "risk_score":  torch.zeros_like(y_flood[b]),
+                "graph_total": y_flood[b].sum().unsqueeze(0),
+            }
+            total_loss += criterion(preds, targets).item()
+            all_preds.append(preds["flood_prob"].cpu())
+            all_labels.append(y_flood[b].cpu())
+
+    all_preds  = torch.cat(all_preds)
+    all_labels = torch.cat(all_labels)
+
+    # Metrics
+    pred_cls = (all_preds >= 0.5).float()
+    tp = ((pred_cls == 1) & (all_labels == 1)).sum().item()
+    fp = ((pred_cls == 1) & (all_labels == 0)).sum().item()
+    fn = ((pred_cls == 0) & (all_labels == 1)).sum().item()
+    precision = tp / (tp + fp + 1e-9)
+    recall    = tp / (tp + fn + 1e-9)
+    f1        = 2 * precision * recall / (precision + recall + 1e-9)
+
+    return {
+        "loss": total_loss / max(len(loader), 1),
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+    }
+
+
+# ──────────────── Expanding Window CV (Step 60) ────────────────
+
+def expanding_window_splits(years, val_window=2):
+    """
+    Yield (train_years, val_years) tuples.
+    E.g. train 2004-2012, val 2013-2014;
+         train 2004-2014, val 2015-2016 …
+    """
+    years = sorted(years)
+    min_train = 5  # at least 5 years of training data
+    for i in range(min_train, len(years) - val_window + 1, val_window):
+        train_yrs = years[:i]
+        val_yrs   = years[i: i + val_window]
+        yield train_yrs, val_yrs
+
+
+# ──────────────── Main ────────────────
+
+def main():
+    parser = argparse.ArgumentParser(description="UrbanFlow ST-GNN Training")
+    parser.add_argument("--city", required=True)
+    parser.add_argument("--source", default="openmeteo",
+                        choices=["openmeteo", "imerg"])
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--batch_size", type=int, default=16)
+    parser.add_argument("--seq_len", type=int, default=6)
+    parser.add_argument("--hidden", type=int, default=128)
+    parser.add_argument("--use_gat", action="store_true")
+    parser.add_argument("--smoke", action="store_true",
+                        help="Quick test with minimal data")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    seed_everything(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"🔧 Device: {device}")
+
+    city     = args.city.lower()
+    data_dir = get_data_dir()
+    run_id   = f"{city}_{args.source}_{uuid.uuid4().hex[:8]}"
+
+    # ── Load data ──
+    print("📂 Loading static features …")
+    X_static, hex_ids, feat_cols = load_static_features(data_dir, city)
+
+    print("📂 Loading graph edges …")
+    edge_index, edge_attr = load_graph(data_dir, city)
+
+    print("📂 Loading hazard labels …")
+    hazard_df = load_hazard_labels(data_dir, city, args.source)
+
+    print("📂 Loading dynamic weather …")
+    dynamic_df = load_dynamic_features(data_dir, city)
+
+    # ── Build tensors ──
+    print("🔨 Building tensor matrices …")
+    timestamps = sorted(hazard_df["timestamp"].unique())
+    if args.smoke:
+        timestamps = timestamps[:200]   # ~8 days
+        print(f"   🔥 Smoke mode: using first {len(timestamps)} timesteps only")
+
+    # Dynamic features → (T, N, D_dyn)
+    dyn_cols = [c for c in dynamic_df.columns
+                if c not in ("timestamp", "hex_id")]
+    dyn_pivot = {}
+    for col in dyn_cols:
+        mat = (dynamic_df.pivot(index="timestamp", columns="hex_id", values=col)
+               .reindex(index=timestamps, columns=hex_ids)
+               .fillna(0).values.astype(np.float32))
+        dyn_pivot[col] = mat
+
+    D_dyn = len(dyn_cols)
+    T = len(timestamps)
+    N = len(hex_ids)
+    dynamic_tensor = torch.zeros(T, N, D_dyn)
+    for i, col in enumerate(dyn_cols):
+        dynamic_tensor[:, :, i] = torch.from_numpy(dyn_pivot[col])
+
+    # Labels → (T, N)
+    label_mat = (hazard_df.pivot(index="timestamp", columns="hex_id",
+                                 values="flood_label")
+                 .reindex(index=timestamps, columns=hex_ids)
+                 .fillna(0).values.astype(np.float32))
+    label_tensor = torch.from_numpy(label_mat)
+
+    # ── Model ──
+    model = UrbanFlowSTGNN(
+        static_dim=X_static.size(1),
+        dynamic_dim=D_dyn,
+        hidden_dim=args.hidden,
+        seq_len=args.seq_len,
+        use_gat=args.use_gat,
+    ).to(device)
+
+    criterion = UrbanFlowLoss(pos_weight=20.0)
+    print(f"🧠 Model params: {sum(p.numel() for p in model.parameters()):,}")
+
+    # ── Expanding Window CV ──
+    ts_years = pd.DatetimeIndex(timestamps).year.unique().tolist()
+    splits = list(expanding_window_splits(ts_years))
+    print(f"📊 Expanding-window splits: {len(splits)} folds")
+
+    all_metrics = []
+    for fold_idx, (train_years, val_years) in enumerate(splits):
+        print(f"\n{'='*50}")
+        print(f"  FOLD {fold_idx+1}: Train {train_years[0]}-{train_years[-1]} "
+              f"→ Val {val_years[0]}-{val_years[-1]}")
+        print(f"{'='*50}")
+
+        # Split timestamps by year
+        ts_arr = pd.DatetimeIndex(timestamps)
+        train_mask = ts_arr.year.isin(train_years)
+        val_mask   = ts_arr.year.isin(val_years)
+
+        train_ds = FloodWindowDataset(
+            dynamic_tensor[train_mask], label_tensor[train_mask], args.seq_len
+        )
+        val_ds = FloodWindowDataset(
+            dynamic_tensor[val_mask], label_tensor[val_mask], args.seq_len
+        )
+
+        if len(train_ds) == 0 or len(val_ds) == 0:
+            print("  ⚠️ Insufficient data for this fold, skipping.")
+            continue
+
+        train_loader = torch.utils.data.DataLoader(
+            train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True
+        )
+        val_loader = torch.utils.data.DataLoader(
+            val_ds, batch_size=args.batch_size, shuffle=False
+        )
+
+        # Reset model + optimizer each fold
+        model.apply(lambda m: m.reset_parameters() if hasattr(m, "reset_parameters") else None)
+        optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+        scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs)
+
+        best_f1 = 0.0
+        for epoch in range(1, args.epochs + 1):
+            t0 = time.time()
+            train_loss = train_epoch(
+                model, train_loader, criterion, optimizer,
+                X_static, edge_index, edge_attr, device,
+            )
+            scheduler.step()
+
+            val_metrics = eval_epoch(
+                model, val_loader, criterion,
+                X_static, edge_index, edge_attr, device,
+            )
+            elapsed = time.time() - t0
+            print(f"  Epoch {epoch:3d} | "
+                  f"Train Loss {train_loss:.4f} | "
+                  f"Val Loss {val_metrics['loss']:.4f} | "
+                  f"F1 {val_metrics['f1']:.4f} | "
+                  f"{elapsed:.1f}s")
+
+            if val_metrics["f1"] > best_f1:
+                best_f1 = val_metrics["f1"]
+
+        val_metrics["fold"] = fold_idx + 1
+        val_metrics["train_years"] = f"{train_years[0]}-{train_years[-1]}"
+        val_metrics["val_years"]   = f"{val_years[0]}-{val_years[-1]}"
+        val_metrics["best_f1"]     = best_f1
+        all_metrics.append(val_metrics)
+
+    # ── Export Artifacts (Step 61) ──
+    print("\n💾 Exporting artifacts …")
+    exp_dir = data_dir / "experiments" / "model_outputs" / args.source / run_id
+    exp_dir.mkdir(parents=True, exist_ok=True)
+
+    # Model weights
+    torch.save(model.state_dict(), exp_dir / "model.pt")
+
+    # Metrics
+    with open(exp_dir / "metrics.json", "w") as f:
+        json.dump(all_metrics, f, indent=2, default=str)
+
+    # Config snapshot
+    cfg_snap = vars(args)
+    cfg_snap["run_id"]      = run_id
+    cfg_snap["feature_cols"] = feat_cols
+    cfg_snap["num_hexes"]   = N
+    cfg_snap["device"]      = str(device)
+    with open(exp_dir / "config_snapshot.yaml", "w") as f:
+        yaml.dump(cfg_snap, f)
+
+    print(f"✅ Artifacts saved to: {exp_dir}")
+    print("✅ Training complete.")
+
+
+if __name__ == "__main__":
+    main()
