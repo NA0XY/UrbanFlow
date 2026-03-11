@@ -6,3 +6,11 @@ node_modules/
 *.pt
 *.pth
 *.geojson
+
+# OSMnx / requests cache
+.cache.sqlite
+
+# Scratch / debug outputs (never commit these)
+ddg_out.json
+test_scrapers_out.txt
+*.bin

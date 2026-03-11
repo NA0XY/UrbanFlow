@@ -81,11 +81,20 @@ def load_static_features(data_dir: Path, city: str):
     else:
         gdf = pd.read_parquet(path)
 
-    # Select numeric feature columns (exclude geometry / hex_id)
+    # Encode soil_group (categorical A/B/C/D → ordinal 0-3) so it isn't
+    # silently dropped by the numeric dtype filter below.
+    if "soil_group" in gdf.columns:
+        _sg_map = {"A": 0, "B": 1, "C": 2, "D": 3}
+        gdf["soil_group_enc"] = (
+            gdf["soil_group"].map(_sg_map).fillna(-1).astype(np.int8)
+        )
+
+    # Select numeric feature columns (exclude geometry / hex_id / raw string cols)
+    _EXCLUDE = {"hex_id", "geometry", "is_core", "name", "soil_group"}
     feature_cols = [
         c for c in gdf.columns
-        if c not in ("hex_id", "geometry", "is_core", "name")
-        and gdf[c].dtype in (np.float64, np.float32, np.int64, np.int32, float, int)
+        if c not in _EXCLUDE
+        and pd.api.types.is_numeric_dtype(gdf[c])
     ]
     hex_ids = gdf["hex_id"].tolist()
     X_static = torch.tensor(
