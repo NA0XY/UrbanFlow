@@ -299,8 +299,67 @@
 - **Milestone:** Successfully active Empirical Validation Framework for cross-referencing model predictions.
 - **Timestamp:** March 6, 2026
 ---
+## Step 26: PathGuard & Environment Pre-Flight Utilities
+- **Role:** Lead Data Engineer (Harsh)
+- **New Files:** `utils/path_manager.py`, `utils/env_check.py`
+- **PathGuard:** Singleton class wrapping all file I/O to guarantee no script writes outside the allowed data root (`UrbanFlow_Data/`). Raises `PathGuardError` on escape attempts. Auto-detects Colab vs server vs local environments.
+- **Env Check:** Automated pre-flight checklist validating CUDA availability, RAM budget, critical library imports, and `smoke_mode` support. When `smoke_mode: true` is set in `cities.yaml`, all temporal loops are capped to January 2004 for rapid end-to-end pipeline testing.
+- **Timestamp:** March 11, 2026
+---
+## Step 27: SCS-CN Hydrologic Hazard Engine (Phase 5)
+- **Role:** Lead Data Engineer & Hydrologic Modeller (Harsh)
+- **Script:** `data_pipeline/hazard_engine.py`
+- **Context:** Translates raw meteorological rainfall and soil moisture into physically grounded standing-water hazards using the USDA Soil Conservation Service Curve Number (SCS-CN) method.
+- **Physics Pipeline (per-year, streaming):**
+    1. **Dynamic Retention (S):** Scales the static Curve Number using hourly soil moisture to model saturated-soil runoff amplification.
+    2. **Initial Abstraction (Ia):** `Ia = 0.2 × S` — rain intercepted by canopy, evaporation, and surface depressions.
+    3. **SCS-CN Runoff (Q):** Non-linear formula `Q = (P - Ia)² / (P - Ia + S)` when `P > Ia`, else 0.
+    4. **Residual Decay:** Standing water accumulation with municipal drain clearance: `W_t = clamp(λ × W_{t-1} + Q_t, 0, 500)`.
+    5. **Binary Labels:** 95th-percentile threshold generates weak flood training labels.
+- **Memory Safety:** Processes year-by-year with explicit `gc.collect()` between years.
+- **Timestamp:** March 11, 2026
+---
+## Step 28: ST-GNN Model Architecture (Phase 7)
+- **Role:** ML Architect (Harsh)
+- **Script:** `model_training/models.py`
+- **Architecture:** `UrbanFlowSTGNN` — a multi-headed Spatio-Temporal Graph Neural Network:
+    - **SpatialBlock:** 2-layer GCNConv (or GATv2Conv with slope-weighted edge attention), LayerNorm, ELU activation.
+    - **TemporalBlock:** 2-layer GRU with 6-hour sliding window capturing antecedent moisture accumulation.
+    - **Multi-Head Outputs:**
+        1. Classification Head (Sigmoid) → binary flood probability
+        2. Hazard Head (Linear) → standing water depth in mm
+        3. Risk Head (Linear) → human-impact score
+        4. Graph Head (Mean Pool) → city-wide flooded-hex count
+- **Custom Loss (`UrbanFlowLoss`):** Combined weighted BCE (pos_weight=20 to punish missed floods) + MSE (hazard regression) + MSE (risk) + 0.1×MAE (graph-level).
+- **Timestamp:** March 11, 2026
+---
+## Step 29: Training Pipeline & Expanding-Window CV
+- **Role:** ML Engineer (Harsh)
+- **Script:** `model_training/train_gnn.py`
+- **Tensor Construction:** Builds PyG data bundles from static features, directed adjacency, slope edge weights, and 21-year hourly dynamic weather.
+- **Expanding-Window Cross-Validation (Step 60):** Strictly temporal — no random K-fold to prevent future-to-past data leakage. Example folds: Train 2004-2012 → Val 2013-2014; Train 2004-2014 → Val 2015-2016.
+- **Reproducibility:** Explicit `torch.manual_seed()`, `numpy.random.seed()`, `cudnn.deterministic = True`.
+- **Artifact Export:** Model weights (`model.pt`), metrics (`metrics.json`), config snapshot (`config_snapshot.yaml`), all under `experiments/model_outputs/{source}/{run_id}/`. Never overwrites previous runs.
+- **Smoke Mode:** `--smoke` flag caps to 200 timesteps for quick shape/logic validation.
+- **Timestamp:** March 11, 2026
+---
+## Step 30: Experiment Suite & Master Notebook Rewrite
+- **Role:** Senior Data Engineer (Harsh)
+- **Experiment Script:** `experiments/run_experiments.py`
+    - **Source Comparison (Step 62):** Trains identical models on Open-Meteo vs IMERG labels.
+    - **Feature Ablation (Step 63):** GCN vs GATv2 spatial block comparison.
+    - **Hazard Sensitivity (Step 64):** Sweeps decay factor λ ∈ {0.60, 0.75, 0.85}; re-generates hazard labels and retrains.
+    - **Extreme Event Evaluation (Step 65):** 99th-percentile 24h rainfall recall on 2022-2025 holdout.
+- **Master Notebook Rewrite:** `UrbanFlow_Colab_Master.ipynb`
+    - **Drive-Only Storage:** Hard requirement — raises `RuntimeError` if Drive is not mounted.
+    - **Server Jupyter Support:** Works on Colab (native `drive.mount()`) and server Jupyter (rclone pre-mount).
+    - **Data Staging:** Cell 4 copies required data from Drive → fast local `/tmp/urbanflow_local/` before GPU training. Cell 6 syncs results back to Drive.
+    - **Compute Annotations:** Every task tagged 🟢 CPU-Light / 🟡 CPU-Heavy / 🔴 GPU.
+    - **Crash-Recovery:** `logs/run_state.json` tracks completed steps; resumes on disconnect.
+- **Timestamp:** March 11, 2026
+---
 ## 🔮 5. Future Roadmap
 
-*   **Phase 3 (Features):** Integration of Soil Imperviousness (Satellite Data) and Rainfall inputs.
-*   **Phase 4 (Training):** Implementing the Temporal Graph Convolutional Network (T-GCN) model.
-*   **Phase 5 (Deployment):** Serving the model via FastAPI for real-time inference.
+*   **IMERG Integration (Step 37):** Fetch NASA GPM IMERG satellite rainfall via Google Earth Engine API for dual-source experimentation.
+*   **Multi-City Transfer:** Extend pipeline to Mumbai, Chennai, Delhi, Hyderabad using the config-driven architecture.
+*   **Deployment:** Serve trained model via FastAPI for real-time inference with the React + Mapbox frontend.
