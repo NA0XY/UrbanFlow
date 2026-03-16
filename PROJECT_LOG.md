@@ -380,6 +380,12 @@
 - **Bug Fix:** Fixed `NameError: name 'sys' is not defined` in Colab environment check cells.
 - **Timestamp:** March 16, 2026
 ---
+## Step 34: GEE Subprocess Auth Fix
+- **Role:** Senior Data Engineer (Harsh)
+- **Problem:** `ee.Authenticate()` crashed when called from a background subprocess in Colab.
+- **Fix:** Refactored auth flow. Added an interactive GEE auth cell to the Master Extraction notebook to persist credentials. Updated `fetch_imerg_weather.py` to use a non-interactive `init_gee()` that leverages existing environment credentials.
+- **Timestamp:** March 16, 2026
+---
 ## 🔮 5. Future Roadmap
 
 *   **IMERG Integration (Step 37):** Fetch NASA GPM IMERG satellite rainfall via Google Earth Engine API for dual-source experimentation.

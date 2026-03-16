@@ -94,16 +94,15 @@ def init_gee() -> None:
             "earthengine-api not installed. Run: pip install earthengine-api"
         )
     try:
+        # In non-interactive environments (like subprocesses), Initialize() is enough
+        # provided the user has authenticated in the parent notebook/shell.
         ee.Initialize()
-    except Exception:
-        try:
-            ee.Authenticate()
-            ee.Initialize()
-        except Exception as exc:
-            raise RuntimeError(
-                f"GEE authentication failed: {exc}\n"
-                "Run `earthengine authenticate` in a terminal, then retry."
-            ) from exc
+    except Exception as exc:
+        raise RuntimeError(
+            f"GEE initialization failed: {exc}\n"
+            "If running in Colab, run 'ee.Authenticate()' in a notebook cell FIRST, "
+            "then restart the pipeline. Subprocesses cannot trigger interactive auth."
+        ) from exc
 
 
 def bbox_to_ee_geometry(bbox: dict) -> "ee.Geometry.Rectangle":
