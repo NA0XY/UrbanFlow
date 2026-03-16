@@ -93,7 +93,8 @@ def fetch_features_with_progress(bbox_tuple, tags, label):
 def load_config():
     """Load cities configuration."""
     with open(CONFIG_PATH, "r") as f:
-        return yaml.safe_load(f)["cities"]
+        cfg = yaml.safe_load(f)
+        return cfg.get("cities", cfg)
 
 def get_h3_for_point(point, hex_gdf):
     """
@@ -249,7 +250,12 @@ def map_urban_features(city_key):
     bbox = cities_config[city_key]["bbox"]
     hex_path = DATA_RAW_DIR / city_key / f"{city_key}_hex_grid.geojson"
     infra_edges_path = DATA_PROCESSED_DIR / city_key / f"{city_key}_infra_edges.parquet"
-    
+
+    # 1.5 Cache Check
+    if infra_edges_path.exists():
+        print(colored(f"   ↪ {infra_edges_path.name} already exists (CACHED). Skipping.", "green"))
+        return
+
     if not hex_path.exists():
         print(colored(f"Error: Hex grid not found. Run generate_hex_grid.py first.", "red"))
         sys.exit(1)

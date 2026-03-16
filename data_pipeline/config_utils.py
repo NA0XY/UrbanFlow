@@ -23,16 +23,28 @@ def get_base_dir():
 def get_data_dir():
     """
     Get the absolute path for data storage.
-    In Colab, routes heavy data writes directly to the mounted Google Drive.
-    Locally, writes to the project's internal data/ folder.
+    1. Check for DATA_ROOT environment variable (highest priority).
+    2. In Colab, routes heavy data writes directly to the mounted Google Drive.
+    3. Locally, writes to the project's internal data/ folder.
     """
+    # 1. Environment variable override
+    env_root = os.environ.get("DATA_ROOT")
+    if env_root:
+        p = Path(env_root)
+        if p.name == "data": return p
+        return p / "data"
+
     if is_colab():
-        # Ensure the drive is mounted and standard paths exist
+        # 2. Google Colab
         drive_path = Path("/content/drive/MyDrive/UrbanFlow_Data/data")
-        (drive_path / "raw").mkdir(parents=True, exist_ok=True)
-        (drive_path / "processed").mkdir(parents=True, exist_ok=True)
+        try:
+            (drive_path / "raw").mkdir(parents=True, exist_ok=True)
+            (drive_path / "processed").mkdir(parents=True, exist_ok=True)
+        except:
+            pass # Drive might not be mounted yet
         return drive_path
     else:
+        # 3. Local / Generic Server
         return get_base_dir() / "data"
 
 def get_weights_dir():

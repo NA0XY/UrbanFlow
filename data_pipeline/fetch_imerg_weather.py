@@ -55,6 +55,11 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config_utils import get_data_dir
 
+# Add utils to path for retry_utils and path_manager
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+from retry_utils import retry_with_backoff
+from path_manager import get_guard
+
 # ── GEE — import lazily so the module is importable without credentials ──
 try:
     import ee
@@ -110,6 +115,7 @@ def bbox_to_ee_geometry(bbox: dict) -> "ee.Geometry.Rectangle":
     )
 
 
+@retry_with_backoff(retries=3, backoff_in_seconds=5)
 def fetch_year_imerg(
     year:     int,
     geometry: "ee.Geometry",
@@ -278,14 +284,17 @@ def main() -> None:
         raise FileNotFoundError(f"cities.yaml not found at {cfg_path}")
     with open(cfg_path) as f:
         cfg = yaml.safe_load(f)
-    city_cfg = cfg.get(city)
+
+    cities_dict = cfg.get("cities", cfg)
+    city_cfg = cities_dict.get(city)
+
     if city_cfg is None:
         raise ValueError(f"City '{city}' not found in cities.yaml. "
-                         f"Available: {list(cfg.keys())}")
+                         f"Available: {list(cities_dict.keys())}")
     bbox = city_cfg["bbox"]
 
     # ── Output directory ──
-    out_dir = data_dir / "raw" / city / "rainfall_imerg"
+    out_dir = get_guard().resolve("raw", city, "rainfall_imerg")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # ── Determine year range ──

@@ -26,7 +26,8 @@ def load_config():
         dict: The cities configuration dictionary.
     """
     with open(CONFIG_PATH, "r") as f:
-        return yaml.safe_load(f)["cities"]
+        cfg = yaml.safe_load(f)
+        return cfg.get("cities", cfg)
 
 def build_surface_edges(city_key):
     """Build directed edges based on elevation data using Rasterio sampling.
@@ -40,7 +41,11 @@ def build_surface_edges(city_key):
     dem_path = DATA_RAW_DIR / city_key / "dem.tif"
     output_dir = DATA_PROCESSED_DIR / city_key
     output_path = output_dir / f"{city_key}_surface_edges.parquet"
-    
+
+    if output_path.exists():
+        print(colored(f"   ↪ {output_path.name} already exists (CACHED). Skipping.", "green"))
+        return
+
     print(colored(f"Building surface edges for {city_key} (Rasterio Method)...", "cyan"))
     
     # 0. Check Validation - Files Exist

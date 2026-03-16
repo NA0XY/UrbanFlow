@@ -17,7 +17,8 @@ DATA_PROCESSED_DIR = get_data_dir() / "processed"
 
 def load_config():
     with open(CONFIG_PATH, "r") as f:
-        return yaml.safe_load(f)["cities"]
+        cfg = yaml.safe_load(f)
+        return cfg.get("cities", cfg)
 
 def get_grid_points(bbox, resolution=0.01):
     lats = np.arange(bbox["south"], bbox["north"] + resolution, resolution)
@@ -37,10 +38,11 @@ def compile_workers(city_key):
          sys.exit(colored(f"Error: Weather directory '{weather_dir}' not found.", "red"))
 
     output_path = weather_dir / f"{city_key}_hourly_weather_nodes_raw.parquet"
+    final_output_path = weather_dir / f"{city_key}_hourly_weather_nodes.parquet"
 
-    # 0. Check if it's already been compiled
-    if output_path.exists():
-        print(colored(f"   ℹ️  Compiled weather node parquet already exists at {output_path.name}. Skipping...", "yellow"))
+    # 0. Check if it's already been compiled or fully processed
+    if output_path.exists() or final_output_path.exists():
+        print(colored(f"   ℹ️  Weather nodes already exist (raw or processed). Skipping...", "yellow"))
         return
 
     # Find all worker output files

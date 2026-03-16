@@ -289,6 +289,10 @@ def main():
     print(f"🗓  Years to process: {years[0]} → {years[-1]}  ({len(years)} years)")
 
     for y in years:
+        out_path = output_dir / f"hazard_{y}.parquet"
+        if out_path.exists():
+            print(f"  ↪ Year {y} already processed (CACHED). Skipping.")
+            continue
         process_year(weather_df, cn_lookup, y, output_dir,
                      source=args.source, decay=args.decay)
 

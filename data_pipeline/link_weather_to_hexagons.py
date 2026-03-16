@@ -28,16 +28,29 @@ DATA_PROCESSED_DIR = get_data_dir() / "processed"
 def load_config():
     """Load cities configuration."""
     with open(CONFIG_PATH, "r") as f:
-        return yaml.safe_load(f)["cities"]
+        cfg = yaml.safe_load(f)
+        return cfg.get("cities", cfg)
 
 def perform_spatial_link(city_key):
     print(colored(f"\n🌍 Init Spatial Hex-Link Weather Connector: {city_key.upper()}", "cyan", attrs=['bold']))
-    
+
     # 1. Config & Validation
     cities_config = load_config()
     if city_key not in cities_config:
          sys.exit(colored(f"Error: '{city_key}' not in configs.", "red"))
-         
+
+    weather_dir = DATA_PROCESSED_DIR / city_key / "weather_high_res"
+    if not weather_dir.exists():
+        weather_dir = DATA_PROCESSED_DIR / city_key
+
+    output_path_nodes = weather_dir / f"{city_key}_hourly_weather_nodes.parquet"
+    output_path_map = weather_dir / f"{city_key}_hex_weather_mapping.parquet"
+
+    # 1.5 Cache Check
+    if output_path_nodes.exists() and output_path_map.exists():
+        print(colored(f"   ↪ Output parquets already exist (CACHED). Skipping mapping.", "green"))
+        return
+
     hex_path = DATA_RAW_DIR / city_key / f"{city_key}_hex_grid.geojson"
     if not hex_path.exists():
          sys.exit(colored(f"Error: {city_key}_hex_grid.geojson not found! Run generate_hex_grid.py first.", "red"))

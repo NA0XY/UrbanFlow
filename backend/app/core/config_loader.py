@@ -6,4 +6,5 @@ CONFIG_PATH = Path(__file__).parent.parent.parent.parent / "configs" / "cities.y
 
 def load_cities_config():
     with open(CONFIG_PATH, "r") as f:
-        return yaml.safe_load(f)["cities"]
+        cfg = yaml.safe_load(f)
+        return cfg.get("cities", cfg)
