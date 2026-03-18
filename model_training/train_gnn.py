@@ -28,6 +28,7 @@ import torch.nn as nn
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 import yaml
+from tqdm.auto import tqdm
 
 # Ensure repo root is in sys.path
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -318,8 +319,10 @@ def main():
     splits = list(expanding_window_splits(ts_years))
     print(f"📊 Expanding-window splits: {len(splits)} folds")
 
+    pbar_split = tqdm(splits, desc="Overall CV Progress", unit="fold")
+
     all_metrics = []
-    for fold_idx, (train_years, val_years) in enumerate(splits):
+    for fold_idx, (train_years, val_years) in enumerate(pbar_split):
         print(f"\n{'='*50}")
         print(f"  FOLD {fold_idx+1}: Train {train_years[0]}-{train_years[-1]} "
               f"→ Val {val_years[0]}-{val_years[-1]}")
@@ -389,7 +392,8 @@ def main():
         scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs)
 
         best_f1 = 0.0
-        for epoch in range(1, args.epochs + 1):
+        pbar_epoch = tqdm(range(1, args.epochs + 1), desc=f"Fold {fold_idx+1}", unit="epoch", leave=False)
+        for epoch in pbar_epoch:
             t0 = time.time()
             train_loss = train_epoch(
                 model, train_loader, criterion, optimizer,
@@ -402,11 +406,11 @@ def main():
                 X_static, edge_index, edge_attr, device,
             )
             elapsed = time.time() - t0
-            print(f"  Epoch {epoch:3d} | "
-                  f"Train Loss {train_loss:.4f} | "
-                  f"Val Loss {val_metrics['loss']:.4f} | "
-                  f"F1 {val_metrics['f1']:.4f} | "
-                  f"{elapsed:.1f}s")
+
+            pbar_epoch.set_postfix({
+                "loss": f"{train_loss:.4f}",
+                "f1": f"{val_metrics['f1']:.4f}"
+            })
 
             if val_metrics["f1"] > best_f1:
                 best_f1 = val_metrics["f1"]

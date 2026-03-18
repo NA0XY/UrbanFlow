@@ -51,6 +51,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import yaml
 
+from tqdm.auto import tqdm
+
 # ── repo-local imports ──
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config_utils import get_data_dir
@@ -217,7 +219,9 @@ def fetch_year_imerg(
 
     print(f"    ↓  Batching {year} into {len(windows)} windows × {len(hex_chunks)} hex chunks (Parallel)")
 
-    for win_start in windows:
+    pbar_win = tqdm(windows, desc=f"       📅 Year {year}", unit="window", leave=True)
+
+    for win_start in pbar_win:
         win_end = win_start + pd.Timedelta(days=WINDOW_DAYS)
         # Don't overshoot the year boundary
         if win_end.year > year:
@@ -227,14 +231,13 @@ def fetch_year_imerg(
         next_date_str = win_end.strftime("%Y-%m-%d")
         win_id = win_start.strftime("%m%d")
 
+        pbar_win.set_postfix({"start": date_str})
+
         # Window summary file path (aggregates all chunks for this temporal period)
         win_cache_path = temp_dir / f"imerg_{year}_{win_id}.parquet"
 
         if win_cache_path.exists():
-            print(f"       📅 {date_str} (7d): cached", flush=True)
             continue
-
-        print(f"       📅 {date_str} (7d): ", end="", flush=True)
 
         def fetch_single_chunk(chunk_idx):
             start_idx, end_idx = hex_chunks[chunk_idx]
@@ -268,7 +271,6 @@ def fetch_year_imerg(
                     result = future.result()
                     if result:
                         current_win_chunks.append(result)
-                    print(".", end="", flush=True)
                 except Exception as e:
                     print(f"\n       x(chunk {futures[future]} failed: {e})", flush=True)
                     error_occurred = True
@@ -277,7 +279,6 @@ def fetch_year_imerg(
                     break
 
         if error_occurred:
-            print(" halted", flush=True)
             raise RuntimeError(f"Fetch failed for window starting {date_str}")
 
         if current_win_chunks:

@@ -34,7 +34,9 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
+from tqdm.auto import tqdm
 
 # ── repo-local imports ──
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -155,8 +157,10 @@ def process_year(
         pa.field("residual_water_mm", pa.float32()),
     ])
 
-    for month in all_months:
-        print(f"       📅 Month {month:02d}: ", end="", flush=True)
+    pbar_month = tqdm(all_months, desc=f"       🗓  {year}", unit="month", leave=False)
+
+    for month in pbar_month:
+        pbar_month.set_postfix({"month": f"{month:02d}"})
 
         # 1. Load only this month's weather via PyArrow filtering
         start_ts = pd.Timestamp(f"{year}-{month:02d}-01", tz="UTC")
