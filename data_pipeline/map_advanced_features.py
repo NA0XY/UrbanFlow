@@ -72,11 +72,14 @@ def load_config():
 
 def extract_centroids(hex_gdf):
     """Return arrays of (lat, lon) for every hexagon centroid."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        centroids = hex_gdf.geometry.centroid
-    lats = np.array([pt.y for pt in centroids], dtype=np.float64)
-    lons = np.array([pt.x for pt in centroids], dtype=np.float64)
+    # Project to a planar CRS (Web Mercator) to calculate accurate centroids
+    # and avoid UserWarning about geographic CRS.
+    gdf_planar = hex_gdf.to_crs("EPSG:3857")
+    centroids_planar = gdf_planar.geometry.centroid
+    centroids_4326 = centroids_planar.to_crs("EPSG:4326")
+
+    lats = np.array([pt.y for pt in centroids_4326], dtype=np.float64)
+    lons = np.array([pt.x for pt in centroids_4326], dtype=np.float64)
     return lats, lons
 
 
