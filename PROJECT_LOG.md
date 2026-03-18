@@ -386,6 +386,16 @@
 - **Fix:** Refactored auth flow. Added an interactive GEE auth cell to the Master Extraction notebook to persist credentials. Updated `fetch_imerg_weather.py` to use a non-interactive `init_gee()` that leverages existing environment credentials.
 - **Timestamp:** March 16, 2026
 ---
+## Step 35: GEE Batching & Pipeline Memory Hardening
+- **Role:** Senior Data Engineer (Harsh)
+- **GEE Batching (Step 37):** Refactored `fetch_imerg_weather.py` to use monthly temporal loops and spatial hexagon chunks (2,000 hexes). This resolved "User memory limit exceeded" and "Computation timed out" errors in Google Earth Engine.
+- **IMERG V07 Update:** Switched from deprecated V06 to NASA GPM IMERG V07 and updated the calibrated precipitation band mapping.
+- **Hazard Engine (Step 43) Memory Fix:** Implemented a memory-safe subsampling method for calculating the 95th-percentile flood threshold in `hazard_engine.py`, preventing OOM crashes on multi-year, high-resolution datasets.
+- **CRS Accuracy:** Standardized centroid calculation by projecting to EPSG:3857 before computing centers in all spatial scripts, suppressing inaccurate geographic CRS warnings.
+- **Conflict Resolution:** Repaired corrupted git merge markers in `link_weather_to_hexagons.py` and optimized it for chunked Parquet processing.
+- **Notebook Fix:** Updated `UrbanFlow_Extraction_Colab.ipynb` to correctly pass the GEE `PROJECT_ID` to background subprocesses.
+- **Timestamp:** March 18, 2026
+---
 ## 🔮 5. Future Roadmap
 
 *   **IMERG Integration (Step 37):** Fetch NASA GPM IMERG satellite rainfall via Google Earth Engine API for dual-source experimentation.
