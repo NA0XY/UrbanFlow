@@ -93,7 +93,8 @@ def compute_runoff(precip: np.ndarray, s_dyn: np.ndarray) -> np.ndarray:
 
 
 def compute_residual(runoff: np.ndarray,
-                     decay: float = DEFAULT_DECAY_LAMBDA) -> np.ndarray:
+                     prev_state: np.ndarray = None,
+                     decay: float = DEFAULT_DECAY_LAMBDA) -> tuple[np.ndarray, np.ndarray]:
     """
     Standing-water accumulation with decay (vectorised over hexes, sequential over time).
 
@@ -102,90 +103,151 @@ def compute_residual(runoff: np.ndarray,
     Parameters
     ----------
     runoff : (T, N) array – runoff_mm per timestep × hex
+    prev_state : (N,) array – standing water mm from previous chunk
     decay  : float – fraction of water retained from previous hour
 
     Returns
     -------
     residual : (T, N) array – standing water mm
+    final_state : (N,) array – last row of residual
     """
     T, N = runoff.shape
     residual = np.zeros_like(runoff)
-    prev = np.zeros(N, dtype=np.float32)
+
+    if prev_state is not None:
+        prev = prev_state.astype(np.float32)
+    else:
+        prev = np.zeros(N, dtype=np.float32)
+
     for t in range(T):
         prev = np.clip(decay * prev + runoff[t], 0.0, MAX_RESIDUAL_MM)
         residual[t] = prev
-    return residual
+    return residual, prev
 
 
 # ──────────────── Per-year processor ────────────────
 
 def process_year(
-    weather_df: pd.DataFrame,
+    weather_path: Path,
     cn_lookup: pd.Series,
     year: int,
     output_dir: Path,
     source: str,
     decay: float = DEFAULT_DECAY_LAMBDA,
 ):
-    """Process a single calendar year to produce hazard labels.
-
-    This function intentionally operates on a single year to keep
-    peak RAM under ~4 GB on Colab.
+    """Process a single calendar year to produce hazard labels
+    by chunking into months to keep RAM low.
     """
-    print(f"  ⚡ Processing {year} … ", end="", flush=True)
+    print(f"  ⚡ Processing {year} … ")
 
-    df = weather_df[weather_df["timestamp"].dt.year == year].copy()
-    if df.empty:
-        print("no data, skipping.")
+    # Create temp directory for monthly shards
+    temp_dir = output_dir / f".temp_{year}"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+
+    prev_state = None
+    all_months = range(1, 13)
+
+    # Parquet schema for hazard results
+    hazard_schema = pa.schema([
+        pa.field("timestamp", pa.timestamp("us", tz="UTC")),
+        pa.field("hex_id", pa.string()),
+        pa.field("runoff_mm", pa.float32()),
+        pa.field("residual_water_mm", pa.float32()),
+    ])
+
+    for month in all_months:
+        print(f"       📅 Month {month:02d}: ", end="", flush=True)
+
+        # 1. Load only this month's weather via PyArrow filtering
+        start_ts = pd.Timestamp(f"{year}-{month:02d}-01", tz="UTC")
+        if month == 12:
+            end_ts = pd.Timestamp(f"{year+1}-01-01", tz="UTC")
+        else:
+            end_ts = pd.Timestamp(f"{year}-{month+1:02d}-01", tz="UTC")
+
+        try:
+            table = pq.read_table(
+                weather_path,
+                filters=[("timestamp", ">=", start_ts), ("timestamp", "<", end_ts)]
+            )
+            df = table.to_pandas()
+            del table
+        except Exception as e:
+            print(f"skipped (error reading: {e})", flush=True)
+            continue
+
+        if df.empty:
+            print("no data, skipped.", flush=True)
+            del df
+            continue
+
+        # 2. Pivot: rows = timestamp, cols = hex_id
+        ts_index = sorted(df["timestamp"].unique())
+        hex_ids  = sorted(df["hex_id"].unique())
+
+        precip_mat = (
+            df.pivot(index="timestamp", columns="hex_id", values="precipitation_mm")
+            .reindex(index=ts_index, columns=hex_ids)
+            .fillna(0.0)
+            .values
+            .astype(np.float32)
+        )
+
+        sm_col = "soil_moisture_0_to_7cm" if "soil_moisture_0_to_7cm" in df.columns else "soil_moisture"
+        sm_mat = (
+            df.pivot(index="timestamp", columns="hex_id", values=sm_col)
+            .reindex(index=ts_index, columns=hex_ids)
+            .fillna(method="ffill", limit=6)
+            .fillna(0.0)
+            .values
+            .astype(np.float32)
+        )
+
+        # 3. CN vector aligned to hex_ids
+        cn_vec = cn_lookup.reindex(hex_ids).fillna(80).values.astype(np.float32)
+
+        # 4. Physics
+        S = compute_dynamic_retention(cn_vec[np.newaxis, :], sm_mat)
+        Q = compute_runoff(precip_mat, S)
+        W, prev_state = compute_residual(Q, prev_state=prev_state, decay=decay)
+
+        # 5. Flatten to long-form and cache shard
+        out = pd.DataFrame({
+            "timestamp": np.repeat(ts_index, len(hex_ids)),
+            "hex_id": np.tile(hex_ids, len(ts_index)),
+            "runoff_mm": Q.ravel(),
+            "residual_water_mm": W.ravel(),
+        })
+
+        month_path = temp_dir / f"hazard_{year}_{month:02d}.parquet"
+        out.to_parquet(month_path, index=False, engine="pyarrow")
+        print(f"done ({len(out):,} rows)", flush=True)
+
+        # 6. Aggressive cleanup
+        del df, precip_mat, sm_mat, S, Q, W, out
+        gc.collect()
+
+    # 7. Final Stream-Merge for the year
+    out_path = output_dir / f"hazard_{year}.parquet"
+    monthly_files = sorted(temp_dir.glob(f"hazard_{year}_*.parquet"))
+
+    if not monthly_files:
+        print(f"  ⚠️  No hazard data produced for {year}.")
         return
 
-    # Pivot: rows = timestamp, cols = hex_id
-    ts_index = sorted(df["timestamp"].unique())
-    hex_ids  = sorted(df["hex_id"].unique())
+    print(f"    📦 Merging {len(monthly_files)} months into {out_path.name} … ", end="")
+    writer = None
+    for f in monthly_files:
+        table = pq.read_table(f)
+        if writer is None:
+            writer = pq.ParquetWriter(out_path, table.schema, compression="snappy")
+        writer.write_table(table)
+        f.unlink()  # delete shard after write
 
-    # Build aligned matrices  (T × N)
-    precip_mat = (
-        df.pivot(index="timestamp", columns="hex_id", values="precipitation_mm")
-        .reindex(index=ts_index, columns=hex_ids)
-        .fillna(0.0)
-        .values
-        .astype(np.float32)
-    )
-
-    sm_col = "soil_moisture_0_to_7cm" if "soil_moisture_0_to_7cm" in df.columns else "soil_moisture"
-    sm_mat = (
-        df.pivot(index="timestamp", columns="hex_id", values=sm_col)
-        .reindex(index=ts_index, columns=hex_ids)
-        .fillna(method="ffill", limit=6)  # forward-fill up to 6 h
-        .fillna(0.0)
-        .values
-        .astype(np.float32)
-    )
-
-    # CN vector aligned to hex_ids
-    cn_vec = cn_lookup.reindex(hex_ids).fillna(80).values.astype(np.float32)
-
-    # Physics
-    S   = compute_dynamic_retention(cn_vec[np.newaxis, :], sm_mat)   # (T, N)
-    Q   = compute_runoff(precip_mat, S)                               # (T, N)
-    W   = compute_residual(Q, decay=decay)                            # (T, N)
-
-    # Flatten back to long-form
-    out = pd.DataFrame({
-        "timestamp": np.repeat(ts_index, len(hex_ids)),
-        "hex_id": np.tile(hex_ids, len(ts_index)),
-        "runoff_mm": Q.ravel(),
-        "residual_water_mm": W.ravel(),
-    })
-
-    # Save before labelling (labels are dataset-global, computed in Step 48)
-    out_path = output_dir / f"hazard_{year}.parquet"
-    out.to_parquet(out_path, index=False, engine="pyarrow")
-    print(f"saved → {out_path.name}  ({len(out):,} rows)")
-
-    # Free memory explicitly
-    del df, precip_mat, sm_mat, S, Q, W, out
-    gc.collect()
+    if writer:
+        writer.close()
+    temp_dir.rmdir()
+    print("done.")
 
 
 # ──────────────── Label generation (Step 48) ────────────────
@@ -294,16 +356,19 @@ def main():
     cn_lookup = static_df.set_index("hex_id")["curve_number"]
 
     # ── Load weather ──
-    print(f"📂 Loading weather matrix: {weather_path.name}")
-    weather_df = pd.read_parquet(weather_path)
-    weather_df["timestamp"] = pd.to_datetime(weather_df["timestamp"])
+    print(f"📂 Scanning weather matrix: {weather_path.name}")
+    import pyarrow.compute as pc
+    # Use PyArrow to get unique years without loading the entire file
+    ts_table = pq.read_table(weather_path, columns=["timestamp"])
+    years = sorted(pc.year(ts_table["timestamp"]).unique().to_pylist())
+    del ts_table
+    gc.collect()
 
     # ── Output dir ──
     output_dir = data_dir / "hydrologic_components" / args.source
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # ── Year-by-year processing ──
-    years = sorted(weather_df["timestamp"].dt.year.unique())
     print(f"🗓  Years to process: {years[0]} → {years[-1]}  ({len(years)} years)")
 
     for y in years:
@@ -311,7 +376,7 @@ def main():
         if out_path.exists():
             print(f"  ↪ Year {y} already processed (CACHED). Skipping.")
             continue
-        process_year(weather_df, cn_lookup, y, output_dir,
+        process_year(weather_path, cn_lookup, y, output_dir,
                      source=args.source, decay=args.decay)
 
     # ── Generate flood labels (Step 48) ──

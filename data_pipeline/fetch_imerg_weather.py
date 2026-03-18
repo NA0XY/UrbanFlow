@@ -189,16 +189,20 @@ def fetch_year_imerg(
     geometry: "ee.Geometry",
     hex_centroids: np.ndarray,   # shape (N, 2) — [lon, lat]
     hex_ids:       List[str],
-) -> pd.DataFrame:
+    temp_dir:      Path,
+) -> None:
     """
     Fetch one calendar year of IMERG 30-min data from GEE by batching
-    temporally (monthly) and spatially (hex chunks) to avoid GEE timeouts.
+    temporally (daily) and spatially (hex chunks). Saves daily shards
+    to temp_dir for later merging.
     """
-    all_records = []
-
     # Batch settings
     HEX_BATCH_SIZE = 2000
-    months = range(1, 13)
+
+    # Generate daily range
+    start_dt = pd.Timestamp(f"{year}-01-01")
+    end_dt   = pd.Timestamp(f"{year+1}-01-01")
+    days = pd.date_range(start=start_dt, end=end_dt, freq="D", inclusive="left")
 
     # Calculate hex chunks
     num_hex = len(hex_ids)
@@ -207,64 +211,67 @@ def fetch_year_imerg(
         for i in range(0, num_hex, HEX_BATCH_SIZE)
     ]
 
-    print(f"    ↓  Batching {year} into {len(months)} months × {len(hex_chunks)} hex chunks")
+    print(f"    ↓  Batching {year} into {len(days)} days × {len(hex_chunks)} hex chunks")
 
-    for month in months:
-        start_date = f"{year}-{month:02d}-01"
-        if month == 12:
-            end_date = f"{year + 1}-01-01"
-        else:
-            end_date = f"{year}-{month + 1:02d}-01"
+    for day in days:
+        date_str = day.strftime("%Y-%m-%d")
+        next_date_str = (day + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
 
-        print(f"       📅 Month {month:02d}: ", end="", flush=True)
+        cache_path = temp_dir / f"imerg_{year}_{day.month:02d}_{day.day:02d}.parquet"
+        if cache_path.exists():
+            print(f"       📅 {date_str}: cached", flush=True)
+            continue
 
-        month_dfs = []
+        print(f"       📅 {date_str}: ", end="", flush=True)
+
+        day_dfs = []
         for i, (start_idx, end_idx) in enumerate(hex_chunks):
             chunk_centroids = hex_centroids[start_idx:end_idx]
             chunk_ids       = hex_ids[start_idx:end_idx]
 
             try:
                 df_chunk = fetch_imerg_batch(
-                    start_date, end_date, geometry,
+                    date_str, next_date_str, geometry,
                     chunk_centroids, chunk_ids
                 )
                 if not df_chunk.empty:
-                    month_dfs.append(df_chunk)
+                    day_dfs.append(df_chunk)
                 print(".", end="", flush=True)
             except Exception as e:
-                print(f"x(chunk {i} failed: {e})", end="", flush=True)
+                print(f"\n       x(chunk {i} failed: {e})", flush=True)
                 raise
 
-        if month_dfs:
-            # Concatenate chunks for the month
-            m_df = pd.concat(month_dfs, ignore_index=True)
+        if day_dfs:
+            # Concatenate chunks for the day
+            d_df = pd.concat(day_dfs, ignore_index=True)
 
             # Convert and Aggregate to Hourly IMMEDIATELY to save memory
-            m_df["timestamp"] = pd.to_datetime(m_df["timestamp_ms"], unit="ms", utc=True)
-            m_df["precipitation_mm"] = (
-                m_df["precipitation_mm"].clip(lower=0.0).astype(np.float32) * 0.5
+            d_df["timestamp"] = pd.to_datetime(d_df["timestamp_ms"], unit="ms", utc=True)
+            d_df["precipitation_mm"] = (
+                d_df["precipitation_mm"].clip(lower=0.0).astype(np.float32) * 0.5
             )
-            m_df["timestamp"] = m_df["timestamp"].dt.floor("H")
+            d_df["timestamp"] = d_df["timestamp"].dt.floor("H")
 
-            m_df = (
-                m_df.groupby(["timestamp", "hex_id"], as_index=False)["precipitation_mm"]
+            d_df = (
+                d_df.groupby(["timestamp", "hex_id"], as_index=False)["precipitation_mm"]
                 .sum()
             )
-            m_df["precipitation_mm"] = m_df["precipitation_mm"].astype(np.float32)
+            d_df["precipitation_mm"] = d_df["precipitation_mm"].astype(np.float32)
+            d_df["timestamp"] = d_df["timestamp"].dt.tz_convert("UTC")
 
-            all_records.append(m_df)
-            del m_df, month_dfs
+            # Write daily cache
+            table = pa.Table.from_pandas(d_df, schema=PARQUET_SCHEMA, preserve_index=False)
+            pq.write_table(table, cache_path, compression="snappy")
+
+            del d_df, day_dfs
             gc.collect()
+        else:
+            # Create empty placeholder if no data for the day
+            empty_df = pd.DataFrame(columns=["timestamp", "hex_id", "precipitation_mm"])
+            table = pa.Table.from_pandas(empty_df, schema=PARQUET_SCHEMA, preserve_index=False)
+            pq.write_table(table, cache_path, compression="snappy")
 
         print(" done", flush=True)
-
-    if not all_records:
-        return pd.DataFrame(columns=["timestamp", "hex_id", "precipitation_mm"])
-
-    df = pd.concat(all_records, ignore_index=True)
-    df["timestamp"] = df["timestamp"].dt.tz_convert("UTC")
-
-    return df[["timestamp", "hex_id", "precipitation_mm"]]
 
 
 # ──────────────── Hex centroid loader ────────────────
@@ -306,18 +313,48 @@ def load_hex_centroids(data_dir: Path, city: str) -> Tuple[np.ndarray, List[str]
 
 # ──────────────── Per-year persistence ────────────────
 
-def save_year_parquet(df: pd.DataFrame, out_dir: Path, year: int) -> Path:
-    """Write a year shard to parquet, schema-enforced."""
-    if df.empty:
-        print(f"    ⚠️  No data for {year} — skipping write.")
+def merge_daily_to_year(temp_dir: Path, out_dir: Path, year: int) -> Path:
+    """
+    Stream-merge daily shards into a single year-partitioned parquet.
+    """
+    out_path = out_dir / f"imerg_{year}.parquet"
+    daily_files = sorted(temp_dir.glob(f"imerg_{year}_*.parquet"))
+
+    if not daily_files:
+        print(f"    ⚠️  No daily shards for {year} — skipping write.")
         return None
 
-    # Enforce schema
-    table = pa.Table.from_pandas(df, schema=PARQUET_SCHEMA, preserve_index=False)
-    out_path = out_dir / f"imerg_{year}.parquet"
-    pq.write_table(table, out_path, compression="snappy")
-    print(f"    ✅ Saved {out_path.name}  ({len(df):,} rows)")
-    return out_path
+    print(f"    📦 Merging {len(daily_files)} daily shards into {out_path.name} …")
+
+    # Use ParquetWriter for memory-efficient streaming merge
+    writer = None
+    total_rows = 0
+
+    try:
+        for f in daily_files:
+            table = pq.read_table(f)
+            if writer is None:
+                writer = pq.ParquetWriter(out_path, PARQUET_SCHEMA, compression="snappy")
+            writer.write_table(table)
+            total_rows += table.num_rows
+
+        if writer:
+            writer.close()
+
+        # Cleanup daily shards after successful merge
+        for f in daily_files:
+            f.unlink()
+
+        print(f"    ✅ Saved {out_path.name}  ({total_rows:,} rows)")
+        return out_path
+
+    except Exception as e:
+        if writer:
+            writer.close()
+        if out_path.exists():
+            out_path.unlink()
+        print(f"    ❌ Merge failed for {year}: {e}")
+        raise
 
 
 # ──────────────── Main ────────────────
@@ -357,6 +394,10 @@ def main() -> None:
     out_dir = get_guard().resolve("raw", city, "rainfall_imerg")
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # ── Temp directory for daily shards ──
+    temp_dir = out_dir / ".temp"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+
     # ── Determine year range ──
     if args.smoke:
         years = [PLAN_START_YEAR]
@@ -388,13 +429,20 @@ def main() -> None:
     for year in years:
         print(f"\n  📅 Year {year}")
         try:
-            df = fetch_year_imerg(year, geometry, hex_centroids, hex_ids)
-            save_year_parquet(df, out_dir, year)
+            fetch_year_imerg(year, geometry, hex_centroids, hex_ids, temp_dir)
+            merge_daily_to_year(temp_dir, out_dir, year)
         except Exception as exc:
             print(f"  ❌ Year {year} failed: {exc}")
             print("     Continuing to next year …")
         finally:
             gc.collect()
+
+    # ── Cleanup temp dir if empty ──
+    try:
+        if temp_dir.exists() and not any(temp_dir.iterdir()):
+            temp_dir.rmdir()
+    except:
+        pass
 
     print("\n✅ IMERG fetch complete.")
     print(f"   Output directory: {out_dir}")
