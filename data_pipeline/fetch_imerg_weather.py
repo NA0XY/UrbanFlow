@@ -118,29 +118,19 @@ def bbox_to_ee_geometry(bbox: dict) -> "ee.Geometry.Rectangle":
 
 
 @retry_with_backoff(retries=3, backoff_in_seconds=5)
-def fetch_year_imerg(
-    year:     int,
-    geometry: "ee.Geometry",
-    hex_centroids: np.ndarray,   # shape (N, 2) — [lon, lat]
+def fetch_imerg_batch(
+    start_date: str,
+    end_date:   str,
+    geometry:   "ee.Geometry",
+    hex_centroids: np.ndarray,
     hex_ids:       List[str],
 ) -> pd.DataFrame:
     """
-    Fetch one calendar year of IMERG 30-min data from GEE and return a
-    tidy DataFrame with columns [timestamp, hex_id, precipitation_mm].
-
-    Strategy:
-      1. Filter the IMERG collection to [year-01-01, year+1-01-01).
-      2. For each 30-min image, sample the collection at the hex centroids
-         using a FeatureCollection (GEE handles the spatial query server-side).
-      3. Download the result as a list of dicts via .getInfo().
-      4. Aggregate 30-min values to hourly (sum of two 30-min slots).
+    Low-level GEE fetch for a specific time window and hexagon subset.
     """
-    start = f"{year}-01-01"
-    end   = f"{year + 1}-01-01"
-
     col = (
         ee.ImageCollection(IMERG_COLLECTION)
-        .filterDate(start, end)
+        .filterDate(start_date, end_date)
         .filterBounds(geometry)
         .select(IMERG_BAND)
     )
@@ -167,13 +157,11 @@ def fetch_year_imerg(
 
     sampled_col = col.map(sample_image).flatten()
 
-    # Download — may be large, GEE has a 5000-feature limit per getInfo call
-    # so we use pagination via limit/offset iteration.
+    # Download via pagination
     records = []
     offset  = 0
     PAGE    = 5000
 
-    print(f"    ↓  Streaming {year} from GEE … ", end="", flush=True)
     while True:
         page = sampled_col.toList(PAGE, offset).getInfo()
         if not page:
@@ -188,30 +176,92 @@ def fetch_year_imerg(
         offset += PAGE
         if len(page) < PAGE:
             break
-        time.sleep(0.2)  # be polite to the GEE backend
-
-    print(f"{len(records):,} samples", flush=True)
+        time.sleep(0.1)
 
     if not records:
+        return pd.DataFrame(columns=["timestamp_ms", "hex_id", "precipitation_mm"])
+
+    return pd.DataFrame(records)
+
+
+def fetch_year_imerg(
+    year:     int,
+    geometry: "ee.Geometry",
+    hex_centroids: np.ndarray,   # shape (N, 2) — [lon, lat]
+    hex_ids:       List[str],
+) -> pd.DataFrame:
+    """
+    Fetch one calendar year of IMERG 30-min data from GEE by batching
+    temporally (monthly) and spatially (hex chunks) to avoid GEE timeouts.
+    """
+    all_records = []
+
+    # Batch settings
+    HEX_BATCH_SIZE = 2000
+    months = range(1, 13)
+
+    # Calculate hex chunks
+    num_hex = len(hex_ids)
+    hex_chunks = [
+        (i, min(i + HEX_BATCH_SIZE, num_hex))
+        for i in range(0, num_hex, HEX_BATCH_SIZE)
+    ]
+
+    print(f"    ↓  Batching {year} into {len(months)} months × {len(hex_chunks)} hex chunks")
+
+    for month in months:
+        start_date = f"{year}-{month:02d}-01"
+        if month == 12:
+            end_date = f"{year + 1}-01-01"
+        else:
+            end_date = f"{year}-{month + 1:02d}-01"
+
+        print(f"       📅 Month {month:02d}: ", end="", flush=True)
+
+        month_dfs = []
+        for i, (start_idx, end_idx) in enumerate(hex_chunks):
+            chunk_centroids = hex_centroids[start_idx:end_idx]
+            chunk_ids       = hex_ids[start_idx:end_idx]
+
+            try:
+                df_chunk = fetch_imerg_batch(
+                    start_date, end_date, geometry,
+                    chunk_centroids, chunk_ids
+                )
+                if not df_chunk.empty:
+                    month_dfs.append(df_chunk)
+                print(".", end="", flush=True)
+            except Exception as e:
+                print(f"x(chunk {i} failed: {e})", end="", flush=True)
+                raise
+
+        if month_dfs:
+            # Concatenate chunks for the month
+            m_df = pd.concat(month_dfs, ignore_index=True)
+
+            # Convert and Aggregate to Hourly IMMEDIATELY to save memory
+            m_df["timestamp"] = pd.to_datetime(m_df["timestamp_ms"], unit="ms", utc=True)
+            m_df["precipitation_mm"] = (
+                m_df["precipitation_mm"].clip(lower=0.0).astype(np.float32) * 0.5
+            )
+            m_df["timestamp"] = m_df["timestamp"].dt.floor("H")
+
+            m_df = (
+                m_df.groupby(["timestamp", "hex_id"], as_index=False)["precipitation_mm"]
+                .sum()
+            )
+            m_df["precipitation_mm"] = m_df["precipitation_mm"].astype(np.float32)
+
+            all_records.append(m_df)
+            del m_df, month_dfs
+            gc.collect()
+
+        print(" done", flush=True)
+
+    if not all_records:
         return pd.DataFrame(columns=["timestamp", "hex_id", "precipitation_mm"])
 
-    df = pd.DataFrame(records)
-
-    # Convert timestamp (ms since epoch) → UTC datetime
-    df["timestamp"] = pd.to_datetime(df["timestamp_ms"], unit="ms", utc=True)
-
-    # IMERG rate is mm/hr; each slot is 30 min → actual depth = rate × 0.5
-    df["precipitation_mm"] = (
-        df["precipitation_mm"].clip(lower=0.0).astype(np.float32) * 0.5
-    )
-
-    # Aggregate 30-min → hourly by summing two consecutive slots
-    df["timestamp"] = df["timestamp"].dt.floor("H")
-    df = (
-        df.groupby(["timestamp", "hex_id"], as_index=False)["precipitation_mm"]
-        .sum()
-    )
-    df["precipitation_mm"] = df["precipitation_mm"].astype(np.float32)
+    df = pd.concat(all_records, ignore_index=True)
     df["timestamp"] = df["timestamp"].dt.tz_convert("UTC")
 
     return df[["timestamp", "hex_id", "precipitation_mm"]]
