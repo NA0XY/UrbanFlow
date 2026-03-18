@@ -131,6 +131,7 @@ def fetch_imerg_batch(
 ) -> pd.DataFrame:
     """
     Low-level GEE fetch for a specific time window and hexagon subset.
+    Aggregates to HOURLY on the server to save memory.
     """
     col = (
         ee.ImageCollection(IMERG_COLLECTION)
@@ -139,7 +140,33 @@ def fetch_imerg_batch(
         .select(IMERG_BAND)
     )
 
-    # Build a FeatureCollection of sample points (centroid per hex)
+    # 1. Server-side Hourly Aggregation
+    # IMERG is 30-min. We group by 'YYYY-MM-DD-HH'
+    def aggregate_hourly(img):
+        # Round down to the hour
+        date = img.date()
+        hour_start = ee.Date.fromYMD(
+            date.get('year'), date.get('month'), date.get('day')
+        ).advance(date.get('hour'), 'hour')
+        return img.set('hour_millis', hour_start.millis())
+
+    col_with_hours = col.map(aggregate_hourly)
+    unique_hours = col_with_hours.aggregate_array('hour_millis').distinct()
+
+    def sum_hour(h_ms):
+        h_ms = ee.Number(h_ms)
+        # Sum the two 30-min images for this hour
+        # Band is mm/hr, so sum(30min_val) * 0.5hr = mm/hr for the hour
+        hour_sum = (
+            col_with_hours.filter(ee.Filter.eq('hour_millis', h_ms))
+            .mean() # use mean() because IMERG is mm/hr rate;
+                    # rate is constant over the interval
+        )
+        return hour_sum.set('timestamp_ms', h_ms)
+
+    hourly_col = ee.ImageCollection(unique_hours.map(sum_hour))
+
+    # 2. Build a FeatureCollection of sample points
     features = [
         ee.Feature(
             ee.Geometry.Point([float(lon), float(lat)]),
@@ -149,38 +176,42 @@ def fetch_imerg_batch(
     ]
     fc = ee.FeatureCollection(features)
 
-    # Map over the ImageCollection: for each image, sample at all centroids.
-    def sample_image(img: "ee.Image") -> "ee.FeatureCollection":
-        ts_ms = img.date().millis()
-        sampled = img.sampleRegions(
+    # 3. Sample the hourly images
+    def sample_image(img):
+        ts_ms = img.get("timestamp_ms")
+        return img.sampleRegions(
             collection=fc,
-            scale=11000,          # IMERG native ~11km
+            scale=11000,
             geometries=False,
         ).map(lambda f: f.set("timestamp_ms", ts_ms))
-        return sampled
 
-    sampled_col = col.map(sample_image).flatten()
+    sampled_col = hourly_col.map(sample_image).flatten()
 
-    # Download via pagination
+    # 4. Download via pagination
     records = []
     offset  = 0
     PAGE    = 5000
 
     while True:
-        page = sampled_col.toList(PAGE, offset).getInfo()
-        if not page:
+        try:
+            page = sampled_col.toList(PAGE, offset).getInfo()
+            if not page:
+                break
+            for feat in page:
+                props = feat.get("properties", {})
+                records.append({
+                    "timestamp_ms":    props.get("timestamp_ms"),
+                    "hex_id":          props.get("hex_id"),
+                    "precipitation_mm": props.get(IMERG_BAND, 0.0),
+                })
+            offset += PAGE
+            if len(page) < PAGE:
+                break
+        except Exception as e:
+            if "memory limit" in str(e).lower() or "timeout" in str(e).lower():
+                raise # trigger retry with backoff
+            print(f"Error in pagination: {e}")
             break
-        for feat in page:
-            props = feat.get("properties", {})
-            records.append({
-                "timestamp_ms":    props.get("timestamp_ms"),
-                "hex_id":          props.get("hex_id"),
-                "precipitation_mm": props.get(IMERG_BAND, 0.0),
-            })
-        offset += PAGE
-        if len(page) < PAGE:
-            break
-        time.sleep(0.1)
 
     if not records:
         return pd.DataFrame(columns=["timestamp_ms", "hex_id", "precipitation_mm"])
@@ -282,26 +313,18 @@ def fetch_year_imerg(
             raise RuntimeError(f"Fetch failed for window starting {date_str}")
 
         if current_win_chunks:
-            # Sort chunks to maintain order (optional but clean)
+            # Sort chunks to maintain order
             current_win_chunks.sort()
 
-            # Concatenate chunks for the 3-day window
+            # Concatenate chunks for the window
             dfs = [pd.read_parquet(p) for p in current_win_chunks]
             w_df = pd.concat(dfs, ignore_index=True)
 
-            # Convert and Aggregate to Hourly
+            # Data is ALREADY Hourly from server
             w_df["timestamp"] = pd.to_datetime(w_df["timestamp_ms"], unit="ms", utc=True)
-            w_df["precipitation_mm"] = (
-                w_df["precipitation_mm"].clip(lower=0.0).astype(np.float32) * 0.5
-            )
-            w_df["timestamp"] = w_df["timestamp"].dt.floor("H")
-
-            w_df = (
-                w_df.groupby(["timestamp", "hex_id"], as_index=False)["precipitation_mm"]
-                .sum()
-            )
-            w_df["precipitation_mm"] = w_df["precipitation_mm"].astype(np.float32)
-            w_df["timestamp"] = w_df["timestamp"].dt.tz_convert("UTC")
+            w_df["precipitation_mm"] = w_df["precipitation_mm"].clip(lower=0.0).astype(np.float32)
+            w_df.drop(columns=["timestamp_ms"], inplace=True)
+            w_df = w_df[["timestamp", "hex_id", "precipitation_mm"]]
 
             # Write window cache
             table = pa.Table.from_pandas(w_df, schema=PARQUET_SCHEMA, preserve_index=False)
