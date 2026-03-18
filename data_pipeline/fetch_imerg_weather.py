@@ -85,6 +85,8 @@ PARQUET_SCHEMA = pa.schema([
     pa.field("precipitation_mm", pa.float32()),
 ])
 
+import concurrent.futures
+
 # ──────────────── GEE helpers ────────────────
 
 def init_gee(project_id: str = None) -> None:
@@ -193,16 +195,18 @@ def fetch_year_imerg(
 ) -> None:
     """
     Fetch one calendar year of IMERG 30-min data from GEE by batching
-    temporally (daily) and spatially (smaller hex chunks).
-    Saves individual chunks to temp_dir for maximum resilience.
+    temporally (7-day windows) and spatially (500-hex chunks).
+    Uses ThreadPoolExecutor for parallel fetch speedup.
     """
-    # Batch settings - reduced to 500 to avoid hangs
+    # Batch settings - 500 hexes is stable for GEE getInfo()
     HEX_BATCH_SIZE = 500
+    MAX_WORKERS    = 10   # Parallel GEE requests
+    WINDOW_DAYS    = 7    # Weekly batches
 
-    # Generate daily range
+    # Generate range for fewer API round-trips
     start_dt = pd.Timestamp(f"{year}-01-01")
     end_dt   = pd.Timestamp(f"{year+1}-01-01")
-    days = pd.date_range(start=start_dt, end=end_dt, freq="D", inclusive="left")
+    windows = pd.date_range(start=start_dt, end=end_dt, freq=f"{WINDOW_DAYS}D", inclusive="left")
 
     # Calculate hex chunks
     num_hex = len(hex_ids)
@@ -211,92 +215,109 @@ def fetch_year_imerg(
         for i in range(0, num_hex, HEX_BATCH_SIZE)
     ]
 
-    print(f"    ↓  Batching {year} into {len(days)} days × {len(hex_chunks)} hex chunks")
+    print(f"    ↓  Batching {year} into {len(windows)} windows × {len(hex_chunks)} hex chunks (Parallel)")
 
-    for day in days:
-        date_str = day.strftime("%Y-%m-%d")
-        next_date_str = (day + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    for win_start in windows:
+        win_end = win_start + pd.Timedelta(days=WINDOW_DAYS)
+        # Don't overshoot the year boundary
+        if win_end.year > year:
+            win_end = pd.Timestamp(f"{year+1}-01-01")
 
-        # Daily summary file path
-        day_cache_path = temp_dir / f"imerg_{year}_{day.month:02d}_{day.day:02d}.parquet"
+        date_str = win_start.strftime("%Y-%m-%d")
+        next_date_str = win_end.strftime("%Y-%m-%d")
+        win_id = win_start.strftime("%m%d")
 
-        if day_cache_path.exists():
-            print(f"       📅 {date_str}: cached", flush=True)
+        # Window summary file path (aggregates all chunks for this temporal period)
+        win_cache_path = temp_dir / f"imerg_{year}_{win_id}.parquet"
+
+        if win_cache_path.exists():
+            print(f"       📅 {date_str} (7d): cached", flush=True)
             continue
 
-        print(f"       📅 {date_str}: ", end="", flush=True)
+        print(f"       📅 {date_str} (7d): ", end="", flush=True)
 
-        day_chunks_ready = True
-        current_day_chunks = []
-
-        for i, (start_idx, end_idx) in enumerate(hex_chunks):
-            chunk_cache_path = temp_dir / f"imerg_{year}_{day.month:02d}_{day.day:02d}_chunk_{i:02d}.parquet"
+        def fetch_single_chunk(chunk_idx):
+            start_idx, end_idx = hex_chunks[chunk_idx]
+            chunk_cache_path = temp_dir / f"imerg_{year}_{win_id}_chunk_{chunk_idx:02d}.parquet"
 
             if chunk_cache_path.exists():
-                current_day_chunks.append(chunk_cache_path)
-                print("c", end="", flush=True)
-                continue
+                return chunk_cache_path
 
             chunk_centroids = hex_centroids[start_idx:end_idx]
             chunk_ids       = hex_ids[start_idx:end_idx]
 
-            try:
-                df_chunk = fetch_imerg_batch(
-                    date_str, next_date_str, geometry,
-                    chunk_centroids, chunk_ids
-                )
+            df_chunk = fetch_imerg_batch(
+                date_str, next_date_str, geometry,
+                chunk_centroids, chunk_ids
+            )
 
-                if not df_chunk.empty:
-                    # Write chunk cache immediately
-                    table = pa.Table.from_pandas(df_chunk, preserve_index=False)
-                    pq.write_table(table, chunk_cache_path, compression="snappy")
-                    current_day_chunks.append(chunk_cache_path)
+            if not df_chunk.empty:
+                table = pa.Table.from_pandas(df_chunk, preserve_index=False)
+                pq.write_table(table, chunk_cache_path, compression="snappy")
+                return chunk_cache_path
+            return None
 
-                print(".", end="", flush=True)
-            except Exception as e:
-                print(f"\n       x(chunk {i} failed: {e})", flush=True)
-                day_chunks_ready = False
-                break
+        # Execute hex chunks in PARALLEL for this 3-day window
+        current_win_chunks = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            futures = {executor.submit(fetch_single_chunk, i): i for i in range(len(hex_chunks))}
 
-        # If all chunks for the day are done, merge them into the daily file
-        if day_chunks_ready and current_day_chunks:
-            dfs = [pd.read_parquet(p) for p in current_day_chunks]
-            d_df = pd.concat(dfs, ignore_index=True)
+            error_occurred = False
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    result = future.result()
+                    if result:
+                        current_win_chunks.append(result)
+                    print(".", end="", flush=True)
+                except Exception as e:
+                    print(f"\n       x(chunk {futures[future]} failed: {e})", flush=True)
+                    error_occurred = True
+                    # Cancel remaining futures if possible
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    break
+
+        if error_occurred:
+            print(" halted", flush=True)
+            raise RuntimeError(f"Fetch failed for window starting {date_str}")
+
+        if current_win_chunks:
+            # Sort chunks to maintain order (optional but clean)
+            current_win_chunks.sort()
+
+            # Concatenate chunks for the 3-day window
+            dfs = [pd.read_parquet(p) for p in current_win_chunks]
+            w_df = pd.concat(dfs, ignore_index=True)
 
             # Convert and Aggregate to Hourly
-            d_df["timestamp"] = pd.to_datetime(d_df["timestamp_ms"], unit="ms", utc=True)
-            d_df["precipitation_mm"] = (
-                d_df["precipitation_mm"].clip(lower=0.0).astype(np.float32) * 0.5
+            w_df["timestamp"] = pd.to_datetime(w_df["timestamp_ms"], unit="ms", utc=True)
+            w_df["precipitation_mm"] = (
+                w_df["precipitation_mm"].clip(lower=0.0).astype(np.float32) * 0.5
             )
-            d_df["timestamp"] = d_df["timestamp"].dt.floor("H")
+            w_df["timestamp"] = w_df["timestamp"].dt.floor("H")
 
-            d_df = (
-                d_df.groupby(["timestamp", "hex_id"], as_index=False)["precipitation_mm"]
+            w_df = (
+                w_df.groupby(["timestamp", "hex_id"], as_index=False)["precipitation_mm"]
                 .sum()
             )
-            d_df["precipitation_mm"] = d_df["precipitation_mm"].astype(np.float32)
-            d_df["timestamp"] = d_df["timestamp"].dt.tz_convert("UTC")
+            w_df["precipitation_mm"] = w_df["precipitation_mm"].astype(np.float32)
+            w_df["timestamp"] = w_df["timestamp"].dt.tz_convert("UTC")
 
-            # Write daily cache
-            table = pa.Table.from_pandas(d_df, schema=PARQUET_SCHEMA, preserve_index=False)
-            pq.write_table(table, day_cache_path, compression="snappy")
+            # Write window cache
+            table = pa.Table.from_pandas(w_df, schema=PARQUET_SCHEMA, preserve_index=False)
+            pq.write_table(table, win_cache_path, compression="snappy")
 
             # Cleanup chunk shards
-            for p in current_day_chunks:
+            for p in current_win_chunks:
                 p.unlink()
 
-            del d_df, dfs
+            del w_df, dfs
             gc.collect()
             print(" done", flush=True)
-        elif not day_chunks_ready:
-            print(" halted", flush=True)
-            # We don't raise here so it can try the next day if applicable,
-            # but usually the year loop will catch the failure.
         else:
-            # Handle empty day
+            # Handle empty window
             empty_df = pd.DataFrame(columns=["timestamp", "hex_id", "precipitation_mm"])
             table = pa.Table.from_pandas(empty_df, schema=PARQUET_SCHEMA, preserve_index=False)
-            pq.write_table(table, day_cache_path, compression="snappy")
+            pq.write_table(table, win_cache_path, compression="snappy")
             print(" empty", flush=True)
 
 
@@ -339,25 +360,25 @@ def load_hex_centroids(data_dir: Path, city: str) -> Tuple[np.ndarray, List[str]
 
 # ──────────────── Per-year persistence ────────────────
 
-def merge_daily_to_year(temp_dir: Path, out_dir: Path, year: int) -> Path:
+def merge_windows_to_year(temp_dir: Path, out_dir: Path, year: int) -> Path:
     """
-    Stream-merge daily shards into a single year-partitioned parquet.
+    Stream-merge 3-day window shards into a single year-partitioned parquet.
     """
     out_path = out_dir / f"imerg_{year}.parquet"
-    daily_files = sorted(temp_dir.glob(f"imerg_{year}_*.parquet"))
+    window_files = sorted(temp_dir.glob(f"imerg_{year}_*.parquet"))
 
-    if not daily_files:
-        print(f"    ⚠️  No daily shards for {year} — skipping write.")
+    if not window_files:
+        print(f"    ⚠️  No window shards for {year} — skipping write.")
         return None
 
-    print(f"    📦 Merging {len(daily_files)} daily shards into {out_path.name} …")
+    print(f"    📦 Merging {len(window_files)} shards into {out_path.name} …")
 
     # Use ParquetWriter for memory-efficient streaming merge
     writer = None
     total_rows = 0
 
     try:
-        for f in daily_files:
+        for f in window_files:
             table = pq.read_table(f)
             if writer is None:
                 writer = pq.ParquetWriter(out_path, PARQUET_SCHEMA, compression="snappy")
@@ -367,8 +388,8 @@ def merge_daily_to_year(temp_dir: Path, out_dir: Path, year: int) -> Path:
         if writer:
             writer.close()
 
-        # Cleanup daily shards after successful merge
-        for f in daily_files:
+        # Cleanup shards after successful merge
+        for f in window_files:
             f.unlink()
 
         print(f"    ✅ Saved {out_path.name}  ({total_rows:,} rows)")
@@ -456,7 +477,7 @@ def main() -> None:
         print(f"\n  📅 Year {year}")
         try:
             fetch_year_imerg(year, geometry, hex_centroids, hex_ids, temp_dir)
-            merge_daily_to_year(temp_dir, out_dir, year)
+            merge_windows_to_year(temp_dir, out_dir, year)
         except Exception as exc:
             print(f"  ❌ Year {year} failed: {exc}")
             print("     Continuing to next year …")
