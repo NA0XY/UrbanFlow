@@ -70,8 +70,8 @@ except ImportError:
 
 # ──────────────── Constants ────────────────
 
-IMERG_COLLECTION = "NASA/GPM_L3/IMERG_V06"  # 30-min, mm/hr
-IMERG_BAND       = "precipitationCal"         # calibrated surface precip rate
+IMERG_COLLECTION = "NASA/GPM_L3/IMERG_V07"  # 30-min, mm/hr (V07 replaces V06)
+IMERG_BAND       = "precipitation"           # calibrated surface precip rate
 
 # IMERG start of archive (30-min product)
 IMERG_START_YEAR = 2000
@@ -289,10 +289,16 @@ def load_hex_centroids(data_dir: Path, city: str) -> Tuple[np.ndarray, List[str]
         )
 
     gdf = gpd.read_file(path)
-    gdf = gdf.to_crs("EPSG:4326")
+
+    # Project to a planar CRS (Web Mercator) to calculate accurate centroids
+    # and avoid UserWarning about geographic CRS.
+    gdf_planar = gdf.to_crs("EPSG:3857")
+    centroids_planar = gdf_planar.geometry.centroid
+    centroids_4326 = centroids_planar.to_crs("EPSG:4326")
+
     centroids = np.column_stack([
-        gdf.geometry.centroid.x.values,   # lon
-        gdf.geometry.centroid.y.values,   # lat
+        centroids_4326.x.values,   # lon
+        centroids_4326.y.values,   # lat
     ])
     hex_ids = gdf["hex_id"].tolist()
     return centroids, hex_ids
