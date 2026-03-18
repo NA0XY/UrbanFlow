@@ -400,7 +400,8 @@
 - **Role:** Lead Data Engineer (Harsh)
 - **Context:** Large-scale metropolis extractions (15.5k hexagons × 21 years) triggered persistent OOM errors in GEE (Step 37) and local RAM (Step 43).
 - **IMERG Fetch Refactor (Step 37):**
-    - **Parallel Multi-Window Fetch:** Implemented `concurrent.futures.ThreadPoolExecutor` to fire 10 simultaneous GEE requests. Increased batch window to **7 days (Weekly)** to drastically reduce API round-trip overhead.
+    - **Parallel Multi-Window Fetch:** Implemented `concurrent.futures.ThreadPoolExecutor` to fire **5 simultaneous GEE requests** (throttled from 10 to avoid "Too many concurrent aggregations" errors).
+    - **Weekly Window:** Increased batch window to **7 days (Weekly)** to drastically reduce API round-trip overhead.
     - **Sub-Daily Chunking:** Maintained spatial batching at **500 hexagons** to stay within GEE server memory limits while fetching larger temporal blocks.
     - **Performance:** This combination yields a **15x-20x speedup** compared to the original serial implementation.
     - **Resumable Cache:** Granular chunk-level `.temp/` parquet shards enable fault-tolerant resumes.

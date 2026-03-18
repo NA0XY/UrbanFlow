@@ -200,7 +200,7 @@ def fetch_year_imerg(
     """
     # Batch settings - 500 hexes is stable for GEE getInfo()
     HEX_BATCH_SIZE = 500
-    MAX_WORKERS    = 10   # Parallel GEE requests
+    MAX_WORKERS    = 5    # Reduced from 10 to avoid "Too many concurrent aggregations"
     WINDOW_DAYS    = 7    # Weekly batches
 
     # Generate range for fewer API round-trips
