@@ -87,7 +87,7 @@ PARQUET_SCHEMA = pa.schema([
 
 # ──────────────── GEE helpers ────────────────
 
-def init_gee() -> None:
+def init_gee(project_id: str = None) -> None:
     """Initialise Earth Engine. Raises RuntimeError if auth fails."""
     if not _GEE_AVAILABLE:
         raise RuntimeError(
@@ -96,7 +96,10 @@ def init_gee() -> None:
     try:
         # In non-interactive environments (like subprocesses), Initialize() is enough
         # provided the user has authenticated in the parent notebook/shell.
-        ee.Initialize()
+        if project_id:
+            ee.Initialize(project=project_id)
+        else:
+            ee.Initialize()
     except Exception as exc:
         raise RuntimeError(
             f"GEE initialization failed: {exc}\n"
@@ -272,6 +275,8 @@ def main() -> None:
                         help="Process a single year only (default: all 2004-2025)")
     parser.add_argument("--smoke", action="store_true",
                         help="Smoke-mode: process 2004 only")
+    parser.add_argument("--project", default=None,
+                        help="Google Cloud Project ID for Earth Engine")
     args = parser.parse_args()
 
     city = args.city.lower()
@@ -313,7 +318,7 @@ def main() -> None:
 
     # ── Initialise GEE ──
     print("🌍 Initialising Google Earth Engine …")
-    init_gee()
+    init_gee(args.project)
 
     geometry = bbox_to_ee_geometry(bbox)
 
