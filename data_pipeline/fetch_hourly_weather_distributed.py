@@ -13,6 +13,7 @@ from retry_requests import retry
 from termcolor import colored
 import geopandas as gpd
 import requests
+from tqdm.auto import tqdm
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from scipy.spatial import cKDTree
@@ -114,7 +115,7 @@ def fetch_point_history(openmeteo, lat, lon, start_date, end_date, cache_file):
          
     total_chunks = len(date_chunks) - 1
     point_frames = []
-    
+
     # Background heartbeat for Colab Activity Tracking
     stop_heartbeat = False
     def heartbeat():
@@ -122,18 +123,21 @@ def fetch_point_history(openmeteo, lat, lon, start_date, end_date, cache_file):
         while not stop_heartbeat:
             time.sleep(1)
             elapsed += 1
-            if elapsed > 0 and elapsed % 30 == 0 and not stop_heartbeat:
-                print(colored(f"        ... still downloading 21-yr history ({elapsed}s elapsed) ...", "magenta"))
+            if elapsed > 0 and elapsed % 60 == 0 and not stop_heartbeat:
+                print(colored(f"        (downloading history: {elapsed}s elapsed)", "magenta"))
                 sys.stdout.flush()
-                
+
     t = threading.Thread(target=heartbeat)
     t.start()
-    
+
     try:
-        for i in range(total_chunks):
+        pbar_chunk = tqdm(range(total_chunks), desc=f"   📥 ({lat:.3f}, {lon:.3f})", unit="chunk", leave=False)
+        for i in pbar_chunk:
             c_start = date_chunks[i].strftime('%Y-%m-%d')
             c_end = (date_chunks[i+1] - pd.Timedelta(days=1)).strftime('%Y-%m-%d') if i < total_chunks - 1 else date_chunks[i+1].strftime('%Y-%m-%d')
-            
+
+            pbar_chunk.set_postfix({"period": f"{date_chunks[i].year}-{date_chunks[i+1].year}"})
+
             chunk_success = False
             while not chunk_success:
                 df_chunk = fetch_chunk(openmeteo, lat, lon, c_start, c_end)
@@ -235,14 +239,16 @@ def execute_spatial_weather_engine(city_key, start_date, end_date, worker_id, to
     print(colored("\n📥 Commencing Distributed Historical Extraction (21 Years per Node)...", "cyan"))
     all_weather_dfs = []
     valid_nodes_info = []
-    
-    for relative_idx, (lat, lon) in enumerate(my_grid_points):
+
+    pbar_node = tqdm(my_grid_points, desc=f"🖥️  Worker {worker_id}", unit="node")
+
+    for relative_idx, (lat, lon) in enumerate(pbar_node):
         global_idx = start_idx + relative_idx
-        print(colored(f"\nWorker {worker_id} Node {relative_idx+1}/{len(my_grid_points)} [Global Node {global_idx+1}]: ({lat:.4f}, {lon:.4f})", "magenta"))
-        
+        pbar_node.set_postfix({"node": global_idx + 1, "coord": f"{lat:.3f},{lon:.3f}"})
+
         # Save cache directly to the new isolated Drive path
         cache_file = cache_dir / f"node_{global_idx}_{lat:.4f}_{lon:.4f}.parquet"
-        
+
         df = fetch_point_history(openmeteo, lat, lon, start_date, end_date, cache_file)
         if df is not None:
             df['weather_node_id'] = np.int32(global_idx)
