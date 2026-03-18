@@ -193,11 +193,11 @@ def fetch_year_imerg(
 ) -> None:
     """
     Fetch one calendar year of IMERG 30-min data from GEE by batching
-    temporally (daily) and spatially (hex chunks). Saves daily shards
-    to temp_dir for later merging.
+    temporally (daily) and spatially (smaller hex chunks).
+    Saves individual chunks to temp_dir for maximum resilience.
     """
-    # Batch settings
-    HEX_BATCH_SIZE = 2000
+    # Batch settings - reduced to 500 to avoid hangs
+    HEX_BATCH_SIZE = 500
 
     # Generate daily range
     start_dt = pd.Timestamp(f"{year}-01-01")
@@ -217,15 +217,26 @@ def fetch_year_imerg(
         date_str = day.strftime("%Y-%m-%d")
         next_date_str = (day + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
 
-        cache_path = temp_dir / f"imerg_{year}_{day.month:02d}_{day.day:02d}.parquet"
-        if cache_path.exists():
+        # Daily summary file path
+        day_cache_path = temp_dir / f"imerg_{year}_{day.month:02d}_{day.day:02d}.parquet"
+
+        if day_cache_path.exists():
             print(f"       📅 {date_str}: cached", flush=True)
             continue
 
         print(f"       📅 {date_str}: ", end="", flush=True)
 
-        day_dfs = []
+        day_chunks_ready = True
+        current_day_chunks = []
+
         for i, (start_idx, end_idx) in enumerate(hex_chunks):
+            chunk_cache_path = temp_dir / f"imerg_{year}_{day.month:02d}_{day.day:02d}_chunk_{i:02d}.parquet"
+
+            if chunk_cache_path.exists():
+                current_day_chunks.append(chunk_cache_path)
+                print("c", end="", flush=True)
+                continue
+
             chunk_centroids = hex_centroids[start_idx:end_idx]
             chunk_ids       = hex_ids[start_idx:end_idx]
 
@@ -234,18 +245,25 @@ def fetch_year_imerg(
                     date_str, next_date_str, geometry,
                     chunk_centroids, chunk_ids
                 )
+
                 if not df_chunk.empty:
-                    day_dfs.append(df_chunk)
+                    # Write chunk cache immediately
+                    table = pa.Table.from_pandas(df_chunk, preserve_index=False)
+                    pq.write_table(table, chunk_cache_path, compression="snappy")
+                    current_day_chunks.append(chunk_cache_path)
+
                 print(".", end="", flush=True)
             except Exception as e:
                 print(f"\n       x(chunk {i} failed: {e})", flush=True)
-                raise
+                day_chunks_ready = False
+                break
 
-        if day_dfs:
-            # Concatenate chunks for the day
-            d_df = pd.concat(day_dfs, ignore_index=True)
+        # If all chunks for the day are done, merge them into the daily file
+        if day_chunks_ready and current_day_chunks:
+            dfs = [pd.read_parquet(p) for p in current_day_chunks]
+            d_df = pd.concat(dfs, ignore_index=True)
 
-            # Convert and Aggregate to Hourly IMMEDIATELY to save memory
+            # Convert and Aggregate to Hourly
             d_df["timestamp"] = pd.to_datetime(d_df["timestamp_ms"], unit="ms", utc=True)
             d_df["precipitation_mm"] = (
                 d_df["precipitation_mm"].clip(lower=0.0).astype(np.float32) * 0.5
@@ -261,17 +279,25 @@ def fetch_year_imerg(
 
             # Write daily cache
             table = pa.Table.from_pandas(d_df, schema=PARQUET_SCHEMA, preserve_index=False)
-            pq.write_table(table, cache_path, compression="snappy")
+            pq.write_table(table, day_cache_path, compression="snappy")
 
-            del d_df, day_dfs
+            # Cleanup chunk shards
+            for p in current_day_chunks:
+                p.unlink()
+
+            del d_df, dfs
             gc.collect()
+            print(" done", flush=True)
+        elif not day_chunks_ready:
+            print(" halted", flush=True)
+            # We don't raise here so it can try the next day if applicable,
+            # but usually the year loop will catch the failure.
         else:
-            # Create empty placeholder if no data for the day
+            # Handle empty day
             empty_df = pd.DataFrame(columns=["timestamp", "hex_id", "precipitation_mm"])
             table = pa.Table.from_pandas(empty_df, schema=PARQUET_SCHEMA, preserve_index=False)
-            pq.write_table(table, cache_path, compression="snappy")
-
-        print(" done", flush=True)
+            pq.write_table(table, day_cache_path, compression="snappy")
+            print(" empty", flush=True)
 
 
 # ──────────────── Hex centroid loader ────────────────
