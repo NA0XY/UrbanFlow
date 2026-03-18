@@ -199,14 +199,26 @@ def generate_labels(output_dir: Path):
         return
 
     # First pass: collect residual_water statistics
-    print("  📊 Computing 95th-percentile flood threshold …")
+    print("  📊 Computing 95th-percentile flood threshold (memory-safe) …")
     all_residual = []
+    total_samples_collected = 0
+    MAX_SAMPLES = 10_000_000  # Cap at 10M samples for percentile estimation
+
     for f in files:
+        # We only need the residual column to compute the global threshold
         chunk = pq.read_table(f, columns=["residual_water_mm"]).to_pandas()
         # Only positive values matter for percentile
-        pos = chunk["residual_water_mm"][chunk["residual_water_mm"] > 0]
+        pos = chunk["residual_water_mm"][chunk["residual_water_mm"] > 0].values.astype(np.float32)
+
         if len(pos) > 0:
-            all_residual.append(pos.values)
+            # If we already have enough samples, we subsample this year to keep total under cap
+            if total_samples_collected > MAX_SAMPLES:
+                # We already have enough data for a very stable P95 estimate
+                pass
+            else:
+                all_residual.append(pos)
+                total_samples_collected += len(pos)
+
         del chunk
         gc.collect()
 
@@ -215,6 +227,12 @@ def generate_labels(output_dir: Path):
         return
 
     combined = np.concatenate(all_residual)
+
+    # If we still have too much data after concatenation, sample it down
+    if len(combined) > MAX_SAMPLES:
+        print(f"     (Subsampling {len(combined):,} -> {MAX_SAMPLES:,} for P95 estimation)")
+        combined = np.random.choice(combined, size=MAX_SAMPLES, replace=False)
+
     threshold = float(np.percentile(combined, FLOOD_PERCENTILE * 100))
     print(f"  🎯 Flood threshold (P{int(FLOOD_PERCENTILE*100)}): {threshold:.2f} mm")
     del combined, all_residual
@@ -289,6 +307,10 @@ def main():
     print(f"🗓  Years to process: {years[0]} → {years[-1]}  ({len(years)} years)")
 
     for y in years:
+        out_path = output_dir / f"hazard_{y}.parquet"
+        if out_path.exists():
+            print(f"  ↪ Year {y} already processed (CACHED). Skipping.")
+            continue
         process_year(weather_df, cn_lookup, y, output_dir,
                      source=args.source, decay=args.decay)
 

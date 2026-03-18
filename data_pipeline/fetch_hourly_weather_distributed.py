@@ -29,7 +29,8 @@ DATA_PROCESSED_DIR = get_data_dir() / "processed"
 def load_config():
     """Load cities configuration."""
     with open(CONFIG_PATH, "r") as f:
-        return yaml.safe_load(f)["cities"]
+        cfg = yaml.safe_load(f)
+        return cfg.get("cities", cfg)
 
 def get_grid_points(bbox, resolution=0.01):
     """

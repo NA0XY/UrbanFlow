@@ -10,11 +10,8 @@ folium
 rasterio
 pyarrow
 scipy
+psutil
 termcolor
-openmeteo-requests
-requests-cache
-retry-requests
-scipy
 tqdm
 pystac_client
 planetary_computer
@@ -23,3 +20,4 @@ torch
 beautifulsoup4
 dateparser
 fiona
+captum

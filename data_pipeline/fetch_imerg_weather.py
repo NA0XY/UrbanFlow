@@ -55,6 +55,11 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config_utils import get_data_dir
 
+# Add utils to path for retry_utils and path_manager
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+from retry_utils import retry_with_backoff
+from path_manager import get_guard
+
 # ── GEE — import lazily so the module is importable without credentials ──
 try:
     import ee
@@ -65,8 +70,8 @@ except ImportError:
 
 # ──────────────── Constants ────────────────
 
-IMERG_COLLECTION = "NASA/GPM_L3/IMERG_V06"  # 30-min, mm/hr
-IMERG_BAND       = "precipitationCal"         # calibrated surface precip rate
+IMERG_COLLECTION = "NASA/GPM_L3/IMERG_V07"  # 30-min, mm/hr (V07 replaces V06)
+IMERG_BAND       = "precipitation"           # calibrated surface precip rate
 
 # IMERG start of archive (30-min product)
 IMERG_START_YEAR = 2000
@@ -82,23 +87,25 @@ PARQUET_SCHEMA = pa.schema([
 
 # ──────────────── GEE helpers ────────────────
 
-def init_gee() -> None:
+def init_gee(project_id: str = None) -> None:
     """Initialise Earth Engine. Raises RuntimeError if auth fails."""
     if not _GEE_AVAILABLE:
         raise RuntimeError(
             "earthengine-api not installed. Run: pip install earthengine-api"
         )
     try:
-        ee.Initialize()
-    except Exception:
-        try:
-            ee.Authenticate()
+        # In non-interactive environments (like subprocesses), Initialize() is enough
+        # provided the user has authenticated in the parent notebook/shell.
+        if project_id:
+            ee.Initialize(project=project_id)
+        else:
             ee.Initialize()
-        except Exception as exc:
-            raise RuntimeError(
-                f"GEE authentication failed: {exc}\n"
-                "Run `earthengine authenticate` in a terminal, then retry."
-            ) from exc
+    except Exception as exc:
+        raise RuntimeError(
+            f"GEE initialization failed: {exc}\n"
+            "If running in Colab, run 'ee.Authenticate()' in a notebook cell FIRST, "
+            "then restart the pipeline. Subprocesses cannot trigger interactive auth."
+        ) from exc
 
 
 def bbox_to_ee_geometry(bbox: dict) -> "ee.Geometry.Rectangle":
@@ -110,29 +117,20 @@ def bbox_to_ee_geometry(bbox: dict) -> "ee.Geometry.Rectangle":
     )
 
 
-def fetch_year_imerg(
-    year:     int,
-    geometry: "ee.Geometry",
-    hex_centroids: np.ndarray,   # shape (N, 2) — [lon, lat]
+@retry_with_backoff(retries=3, backoff_in_seconds=5)
+def fetch_imerg_batch(
+    start_date: str,
+    end_date:   str,
+    geometry:   "ee.Geometry",
+    hex_centroids: np.ndarray,
     hex_ids:       List[str],
 ) -> pd.DataFrame:
     """
-    Fetch one calendar year of IMERG 30-min data from GEE and return a
-    tidy DataFrame with columns [timestamp, hex_id, precipitation_mm].
-
-    Strategy:
-      1. Filter the IMERG collection to [year-01-01, year+1-01-01).
-      2. For each 30-min image, sample the collection at the hex centroids
-         using a FeatureCollection (GEE handles the spatial query server-side).
-      3. Download the result as a list of dicts via .getInfo().
-      4. Aggregate 30-min values to hourly (sum of two 30-min slots).
+    Low-level GEE fetch for a specific time window and hexagon subset.
     """
-    start = f"{year}-01-01"
-    end   = f"{year + 1}-01-01"
-
     col = (
         ee.ImageCollection(IMERG_COLLECTION)
-        .filterDate(start, end)
+        .filterDate(start_date, end_date)
         .filterBounds(geometry)
         .select(IMERG_BAND)
     )
@@ -159,13 +157,11 @@ def fetch_year_imerg(
 
     sampled_col = col.map(sample_image).flatten()
 
-    # Download — may be large, GEE has a 5000-feature limit per getInfo call
-    # so we use pagination via limit/offset iteration.
+    # Download via pagination
     records = []
     offset  = 0
     PAGE    = 5000
 
-    print(f"    ↓  Streaming {year} from GEE … ", end="", flush=True)
     while True:
         page = sampled_col.toList(PAGE, offset).getInfo()
         if not page:
@@ -180,30 +176,92 @@ def fetch_year_imerg(
         offset += PAGE
         if len(page) < PAGE:
             break
-        time.sleep(0.2)  # be polite to the GEE backend
-
-    print(f"{len(records):,} samples", flush=True)
+        time.sleep(0.1)
 
     if not records:
+        return pd.DataFrame(columns=["timestamp_ms", "hex_id", "precipitation_mm"])
+
+    return pd.DataFrame(records)
+
+
+def fetch_year_imerg(
+    year:     int,
+    geometry: "ee.Geometry",
+    hex_centroids: np.ndarray,   # shape (N, 2) — [lon, lat]
+    hex_ids:       List[str],
+) -> pd.DataFrame:
+    """
+    Fetch one calendar year of IMERG 30-min data from GEE by batching
+    temporally (monthly) and spatially (hex chunks) to avoid GEE timeouts.
+    """
+    all_records = []
+
+    # Batch settings
+    HEX_BATCH_SIZE = 2000
+    months = range(1, 13)
+
+    # Calculate hex chunks
+    num_hex = len(hex_ids)
+    hex_chunks = [
+        (i, min(i + HEX_BATCH_SIZE, num_hex))
+        for i in range(0, num_hex, HEX_BATCH_SIZE)
+    ]
+
+    print(f"    ↓  Batching {year} into {len(months)} months × {len(hex_chunks)} hex chunks")
+
+    for month in months:
+        start_date = f"{year}-{month:02d}-01"
+        if month == 12:
+            end_date = f"{year + 1}-01-01"
+        else:
+            end_date = f"{year}-{month + 1:02d}-01"
+
+        print(f"       📅 Month {month:02d}: ", end="", flush=True)
+
+        month_dfs = []
+        for i, (start_idx, end_idx) in enumerate(hex_chunks):
+            chunk_centroids = hex_centroids[start_idx:end_idx]
+            chunk_ids       = hex_ids[start_idx:end_idx]
+
+            try:
+                df_chunk = fetch_imerg_batch(
+                    start_date, end_date, geometry,
+                    chunk_centroids, chunk_ids
+                )
+                if not df_chunk.empty:
+                    month_dfs.append(df_chunk)
+                print(".", end="", flush=True)
+            except Exception as e:
+                print(f"x(chunk {i} failed: {e})", end="", flush=True)
+                raise
+
+        if month_dfs:
+            # Concatenate chunks for the month
+            m_df = pd.concat(month_dfs, ignore_index=True)
+
+            # Convert and Aggregate to Hourly IMMEDIATELY to save memory
+            m_df["timestamp"] = pd.to_datetime(m_df["timestamp_ms"], unit="ms", utc=True)
+            m_df["precipitation_mm"] = (
+                m_df["precipitation_mm"].clip(lower=0.0).astype(np.float32) * 0.5
+            )
+            m_df["timestamp"] = m_df["timestamp"].dt.floor("H")
+
+            m_df = (
+                m_df.groupby(["timestamp", "hex_id"], as_index=False)["precipitation_mm"]
+                .sum()
+            )
+            m_df["precipitation_mm"] = m_df["precipitation_mm"].astype(np.float32)
+
+            all_records.append(m_df)
+            del m_df, month_dfs
+            gc.collect()
+
+        print(" done", flush=True)
+
+    if not all_records:
         return pd.DataFrame(columns=["timestamp", "hex_id", "precipitation_mm"])
 
-    df = pd.DataFrame(records)
-
-    # Convert timestamp (ms since epoch) → UTC datetime
-    df["timestamp"] = pd.to_datetime(df["timestamp_ms"], unit="ms", utc=True)
-
-    # IMERG rate is mm/hr; each slot is 30 min → actual depth = rate × 0.5
-    df["precipitation_mm"] = (
-        df["precipitation_mm"].clip(lower=0.0).astype(np.float32) * 0.5
-    )
-
-    # Aggregate 30-min → hourly by summing two consecutive slots
-    df["timestamp"] = df["timestamp"].dt.floor("H")
-    df = (
-        df.groupby(["timestamp", "hex_id"], as_index=False)["precipitation_mm"]
-        .sum()
-    )
-    df["precipitation_mm"] = df["precipitation_mm"].astype(np.float32)
+    df = pd.concat(all_records, ignore_index=True)
     df["timestamp"] = df["timestamp"].dt.tz_convert("UTC")
 
     return df[["timestamp", "hex_id", "precipitation_mm"]]
@@ -231,10 +289,16 @@ def load_hex_centroids(data_dir: Path, city: str) -> Tuple[np.ndarray, List[str]
         )
 
     gdf = gpd.read_file(path)
-    gdf = gdf.to_crs("EPSG:4326")
+
+    # Project to a planar CRS (Web Mercator) to calculate accurate centroids
+    # and avoid UserWarning about geographic CRS.
+    gdf_planar = gdf.to_crs("EPSG:3857")
+    centroids_planar = gdf_planar.geometry.centroid
+    centroids_4326 = centroids_planar.to_crs("EPSG:4326")
+
     centroids = np.column_stack([
-        gdf.geometry.centroid.x.values,   # lon
-        gdf.geometry.centroid.y.values,   # lat
+        centroids_4326.x.values,   # lon
+        centroids_4326.y.values,   # lat
     ])
     hex_ids = gdf["hex_id"].tolist()
     return centroids, hex_ids
@@ -267,6 +331,8 @@ def main() -> None:
                         help="Process a single year only (default: all 2004-2025)")
     parser.add_argument("--smoke", action="store_true",
                         help="Smoke-mode: process 2004 only")
+    parser.add_argument("--project", default=None,
+                        help="Google Cloud Project ID for Earth Engine")
     args = parser.parse_args()
 
     city = args.city.lower()
@@ -278,14 +344,17 @@ def main() -> None:
         raise FileNotFoundError(f"cities.yaml not found at {cfg_path}")
     with open(cfg_path) as f:
         cfg = yaml.safe_load(f)
-    city_cfg = cfg.get(city)
+
+    cities_dict = cfg.get("cities", cfg)
+    city_cfg = cities_dict.get(city)
+
     if city_cfg is None:
         raise ValueError(f"City '{city}' not found in cities.yaml. "
-                         f"Available: {list(cfg.keys())}")
+                         f"Available: {list(cities_dict.keys())}")
     bbox = city_cfg["bbox"]
 
     # ── Output directory ──
-    out_dir = data_dir / "raw" / city / "rainfall_imerg"
+    out_dir = get_guard().resolve("raw", city, "rainfall_imerg")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # ── Determine year range ──
@@ -305,7 +374,7 @@ def main() -> None:
 
     # ── Initialise GEE ──
     print("🌍 Initialising Google Earth Engine …")
-    init_gee()
+    init_gee(args.project)
 
     geometry = bbox_to_ee_geometry(bbox)
 

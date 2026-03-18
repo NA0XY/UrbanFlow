@@ -19,7 +19,8 @@ DATA_RAW_DIR = get_data_dir() / "raw"
 def load_config():
     """Load cities configuration."""
     with open(CONFIG_PATH, "r") as f:
-        return yaml.safe_load(f)["cities"]
+        cfg = yaml.safe_load(f)
+        return cfg.get("cities", cfg)
 
 def fetch_boundary(city_name):
     """Fetch city boundary from OSM."""
@@ -145,7 +146,11 @@ def generate_hex_grid(city_key, city_config):
     output_dir = DATA_RAW_DIR / city_key
     os.makedirs(output_dir, exist_ok=True)
     output_path = output_dir / f"{city_key}_hex_grid.geojson"
-    
+
+    if output_path.exists():
+        print(f"   ↪ {output_path.name} already exists (CACHED). Skipping generation.")
+        return
+
     print(f"Saving to {output_path}...")
     gdf_hex.to_file(output_path, driver="GeoJSON")
     print("Done!")

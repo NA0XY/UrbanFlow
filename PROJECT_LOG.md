@@ -358,6 +358,44 @@
     - **Crash-Recovery:** `logs/run_state.json` tracks completed steps; resumes on disconnect.
 - **Timestamp:** March 11, 2026
 ---
+## Step 31: Model Interpretability & Uncertainty (Phase 7.5)
+- **Role:** ML Architect (Harsh)
+- **Feature:** Uncertainty Quantification (UQ) via Monte Carlo Dropout.
+- **Implementation:** Updated `InferenceService` to support multiple forward passes with dropout active (`model.train()`). Returns mean flood probability and a standard deviation "Uncertainty Score" per hexagon.
+- **Feature:** Explainable AI (XAI) via Integrated Gradients.
+- **Implementation:** Integrated `captum` library into `InferenceService`. Uses a model forward wrapper to calculate feature attributions, identifying which specific hourly rainfall patterns contributed most to a predicted flood.
+- **Timestamp:** March 16, 2026
+---
+## Step 32: Data Pipeline Reliability & GEE Fixes
+- **Role:** Senior Data Engineer (Harsh)
+- **Reliability:** Created `utils/retry_utils.py` providing an exponential backoff decorator with jitter. Applied to SoilGrids, Sentinel-2 (STAC), and IMERG (GEE) fetchers to handle transient 429/500 API errors.
+- **GEE Fix:** Resolved `ValueError` in `fetch_imerg_weather.py` by correctly traversing the `cities:` key in `cities.yaml`.
+- **Idempotency:** Hardened `compile_distributed_weather.py` to skip processing if the final master parquet already exists, preventing crashes during pipeline restarts where intermediate shards were deleted.
+- **Timestamp:** March 16, 2026
+---
+## Step 33: Notebook Specialization & Selective Fetching
+- **Role:** Senior Data Engineer (Harsh)
+- **Architecture:** Split monolithic notebook into `UrbanFlow_Extraction_Colab.ipynb` (Phases 1-6) and `UrbanFlow_Training_Server.ipynb` (Phases 7-8).
+- **Selective Fetching:** Implemented `rclone copy` logic in the Training notebook to pull only required model inputs (enriched grid, edges, weather, hazards) from Drive. Eliminates the need for slow FUSE mounts on remote Jupyter servers.
+- **Bug Fix:** Fixed `NameError: name 'sys' is not defined` in Colab environment check cells.
+- **Timestamp:** March 16, 2026
+---
+## Step 34: GEE Subprocess Auth Fix
+- **Role:** Senior Data Engineer (Harsh)
+- **Problem:** `ee.Authenticate()` crashed when called from a background subprocess in Colab.
+- **Fix:** Refactored auth flow. Added an interactive GEE auth cell to the Master Extraction notebook to persist credentials. Updated `fetch_imerg_weather.py` to use a non-interactive `init_gee()` that leverages existing environment credentials.
+- **Timestamp:** March 16, 2026
+---
+## Step 35: GEE Batching & Pipeline Memory Hardening
+- **Role:** Senior Data Engineer (Harsh)
+- **GEE Batching (Step 37):** Refactored `fetch_imerg_weather.py` to use monthly temporal loops and spatial hexagon chunks (2,000 hexes). This resolved "User memory limit exceeded" and "Computation timed out" errors in Google Earth Engine.
+- **IMERG V07 Update:** Switched from deprecated V06 to NASA GPM IMERG V07 and updated the calibrated precipitation band mapping.
+- **Hazard Engine (Step 43) Memory Fix:** Implemented a memory-safe subsampling method for calculating the 95th-percentile flood threshold in `hazard_engine.py`, preventing OOM crashes on multi-year, high-resolution datasets.
+- **CRS Accuracy:** Standardized centroid calculation by projecting to EPSG:3857 before computing centers in all spatial scripts, suppressing inaccurate geographic CRS warnings.
+- **Conflict Resolution:** Repaired corrupted git merge markers in `link_weather_to_hexagons.py` and optimized it for chunked Parquet processing.
+- **Notebook Fix:** Updated `UrbanFlow_Extraction_Colab.ipynb` to correctly pass the GEE `PROJECT_ID` to background subprocesses.
+- **Timestamp:** March 18, 2026
+---
 ## 🔮 5. Future Roadmap
 
 *   **IMERG Integration (Step 37):** Fetch NASA GPM IMERG satellite rainfall via Google Earth Engine API for dual-source experimentation.

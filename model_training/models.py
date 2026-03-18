@@ -141,6 +141,7 @@ class UrbanFlowSTGNN(nn.Module):
         self.head_hazard = nn.Sequential(
             nn.Linear(hidden_dim, 64),
             nn.ELU(),
+            nn.Dropout(dropout),
             nn.Linear(64, 1),
         )
 
@@ -149,6 +150,7 @@ class UrbanFlowSTGNN(nn.Module):
         self.head_risk = nn.Sequential(
             nn.Linear(hidden_dim, 64),
             nn.ELU(),
+            nn.Dropout(dropout),
             nn.Linear(64, 1),
         )
 

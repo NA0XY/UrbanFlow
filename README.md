@@ -82,6 +82,7 @@ Geospatial-Urban-Flood-Analytics/
 │   ├── map_urban_features.py      # Phase 2.5: OSM land-use, infra edges
 │   ├── fetch_hourly_spatial_weather.py   # Phase 2.6: 2.5km weather grid
 │   ├── fetch_hourly_weather_distributed.py # Phase 2.6: 1km distributed scraper
+│   ├── fetch_imerg_weather.py     # Phase 2.6: NASA GPM IMERG via Earth Engine
 │   ├── compile_distributed_weather.py    # Phase 2.6: Merge worker shards
 │   ├── link_weather_to_hexagons.py       # Phase 2.6: KDTree hex mapping
 │   ├── map_advanced_features.py   # Phase 3: Soil/Satellite/Population/Infra
@@ -125,7 +126,7 @@ Geospatial-Urban-Flood-Analytics/
 | **Parquet + PyArrow** | Columnar storage, streaming writes |
 | **Google Drive + rclone** | Permanent dataset storage |
 | **Open-Meteo API** | 21 years of hourly weather (free tier) |
-| **Google Earth Engine** | IMERG satellite rainfall (planned) |
+| **Google Earth Engine** | IMERG satellite rainfall (integrated) |
 
 ### External Data Sources
 | Source | Data |
@@ -152,13 +153,17 @@ pip install -r requirements.txt
 
 ### 2. Run on Google Colab / Server Jupyter
 
-Open `UrbanFlow_Colab_Master.ipynb`.  
-The notebook auto-detects the environment:
+The master notebook has been split for specialized environments:
+
+- **Data Extraction**: `UrbanFlow_Extraction_Colab.ipynb` (optimized for Colab).
+- **Model Training**: `UrbanFlow_Training_Server.ipynb` (optimized for GPU servers with `rclone` support).
+
+The notebooks auto-detect the environment:
 
 | Environment | Drive Mount Method |
 |-------------|-------------------|
 | Google Colab | `google.colab.drive.mount()` |
-| Server Jupyter | `rclone` pre-mount or `DATA_ROOT` env var |
+| Server Jupyter | Selective `rclone copy` fetch to `/tmp/` |
 
 > ⚠️ **Google Drive is required.** The notebook raises `RuntimeError` if no Drive mount is detected.
 

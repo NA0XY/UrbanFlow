@@ -51,6 +51,10 @@ except ImportError:
 # Import the environment-aware path manager
 from config_utils import get_config_path, get_data_dir
 
+# Add utils to path for retry_utils
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+from retry_utils import retry_with_backoff
+
 # ────────────────────────── global paths ──────────────────────────
 CONFIG_PATH = get_config_path()
 DATA_DIR    = get_data_dir()
@@ -62,16 +66,20 @@ DATA_PROCESSED_DIR = DATA_DIR / "processed"
 
 def load_config():
     with open(CONFIG_PATH, "r") as f:
-        return yaml.safe_load(f)["cities"]
+        cfg = yaml.safe_load(f)
+        return cfg.get("cities", cfg)
 
 
 def extract_centroids(hex_gdf):
     """Return arrays of (lat, lon) for every hexagon centroid."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        centroids = hex_gdf.geometry.centroid
-    lats = np.array([pt.y for pt in centroids], dtype=np.float64)
-    lons = np.array([pt.x for pt in centroids], dtype=np.float64)
+    # Project to a planar CRS (Web Mercator) to calculate accurate centroids
+    # and avoid UserWarning about geographic CRS.
+    gdf_planar = hex_gdf.to_crs("EPSG:3857")
+    centroids_planar = gdf_planar.geometry.centroid
+    centroids_4326 = centroids_planar.to_crs("EPSG:4326")
+
+    lats = np.array([pt.y for pt in centroids_4326], dtype=np.float64)
+    lons = np.array([pt.x for pt in centroids_4326], dtype=np.float64)
     return lats, lons
 
 
@@ -118,6 +126,7 @@ def lookup_curve_number(soil_group, impervious_score):
     return CN_TABLE.get(soil_group, CN_TABLE[2])[idx]
 
 
+@retry_with_backoff(retries=5, backoff_in_seconds=2)
 def fetch_soil_for_point(lat, lon, session):
     """Query SoilGrids REST API for sand/clay/silt at a single point."""
     params = {
@@ -299,15 +308,19 @@ def enrich_satellite(hex_gdf, bbox):
     print("   🛰️  Querying Planetary Computer for Sentinel-2 L2A scenes...")
     sys.stdout.flush()
 
-    search = catalog.search(
-        collections=["sentinel-2-l2a"],
-        bbox=search_bbox,
-        datetime="2024-01-01/2025-12-31",
-        query={"eo:cloud_cover": {"lt": 15}},
-        sortby=[{"field": "datetime", "direction": "desc"}],
-        max_items=5,
-    )
-    items = list(search.items())
+    @retry_with_backoff(retries=3, backoff_in_seconds=2)
+    def _search_stac():
+        search = catalog.search(
+            collections=["sentinel-2-l2a"],
+            bbox=search_bbox,
+            datetime="2024-01-01/2025-12-31",
+            query={"eo:cloud_cover": {"lt": 15}},
+            sortby=[{"field": "datetime", "direction": "desc"}],
+            max_items=5,
+        )
+        return list(search.items())
+
+    items = _search_stac()
 
     if not items:
         print(colored("   [!] No cloud-free Sentinel-2 scenes found. Skipping.", "yellow"))
@@ -355,13 +368,21 @@ def enrich_satellite(hex_gdf, bbox):
             print(f"   📥 Reading {name.upper()} band ({key})...")
             sys.stdout.flush()
 
-            try:
-                with rasterio.open(href) as src:
+            @retry_with_backoff(retries=3, backoff_in_seconds=2)
+            def _read_band(url):
+                with rasterio.open(url) as src:
                     # Read the first band as float32 to allow NaN and division
-                    band_data[name] = src.read(1).astype(np.float32)
-                    band_transform[name] = src.transform
-                    if target_crs is None:
-                        target_crs = src.crs
+                    data = src.read(1).astype(np.float32)
+                    transform = src.transform
+                    crs = src.crs
+                return data, transform, crs
+
+            try:
+                b_data, b_transform, b_crs = _read_band(href)
+                band_data[name] = b_data
+                band_transform[name] = b_transform
+                if target_crs is None:
+                    target_crs = b_crs
             except Exception as e:
                 print(colored(f"   [!] Failed to read raster: {e}", "yellow"))
                 valid_assets = False
@@ -442,6 +463,7 @@ WORLDPOP_URL = (
 )
 
 
+@retry_with_backoff(retries=3, backoff_in_seconds=5)
 def download_worldpop(dest_path):
     """Stream-download the WorldPop India raster (~1.7 GB)."""
     print(colored(f"   📥 Downloading WorldPop India 2020 raster (~1.7 GB)...", "yellow"))

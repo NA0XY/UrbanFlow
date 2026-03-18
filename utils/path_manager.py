@@ -28,7 +28,8 @@ class PathGuard:
         if allowed_root is not None:
             self._root = Path(allowed_root).resolve()
         elif self._is_cloud():
-            self._root = Path("/content/drive/MyDrive/UrbanFlow_Data").resolve()
+            # In Colab/Jupyter, we target the 'data' subfolder for consistency with config_utils
+            self._root = Path("/content/drive/MyDrive/UrbanFlow_Data/data").resolve()
         else:
             # Local dev – fall back to the repo's own data/ folder
             self._root = (Path(__file__).resolve().parent.parent / "data").resolve()
