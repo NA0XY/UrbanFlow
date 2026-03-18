@@ -119,7 +119,7 @@ def bbox_to_ee_geometry(bbox: dict) -> "ee.Geometry.Rectangle":
     )
 
 
-@retry_with_backoff(retries=3, backoff_in_seconds=5)
+@retry_with_backoff(retries=5, backoff_in_seconds=5)
 def fetch_imerg_batch(
     start_date: str,
     end_date:   str,
