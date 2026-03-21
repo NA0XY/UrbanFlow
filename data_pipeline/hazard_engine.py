@@ -243,22 +243,36 @@ def process_year(
         ts_index = sorted(df["timestamp"].unique())
         hex_ids  = sorted(df["hex_id"].unique())
 
+        precip_df = df[["timestamp", "hex_id", "precipitation_mm"]].copy()
+        precip_df["precipitation_mm"] = pd.to_numeric(
+            precip_df["precipitation_mm"], errors="coerce"
+        )
         precip_mat = (
-            df.pivot(index="timestamp", columns="hex_id", values="precipitation_mm")
+            precip_df.pivot_table(
+                index="timestamp",
+                columns="hex_id",
+                values="precipitation_mm",
+                aggfunc="first",
+            )
             .reindex(index=ts_index, columns=hex_ids)
             .fillna(0.0)
-            .values
-            .astype(np.float32)
+            .to_numpy(dtype=np.float32)
         )
 
         sm_col = "soil_moisture_0_to_7cm" if "soil_moisture_0_to_7cm" in df.columns else "soil_moisture"
+        sm_df = df[["timestamp", "hex_id", sm_col]].copy()
+        sm_df[sm_col] = pd.to_numeric(sm_df[sm_col], errors="coerce")
         sm_mat = (
-            df.pivot(index="timestamp", columns="hex_id", values=sm_col)
+            sm_df.pivot_table(
+                index="timestamp",
+                columns="hex_id",
+                values=sm_col,
+                aggfunc="first",
+            )
             .reindex(index=ts_index, columns=hex_ids)
-            .fillna(method="ffill", limit=6)
+            .ffill(limit=6)
             .fillna(0.0)
-            .values
-            .astype(np.float32)
+            .to_numpy(dtype=np.float32)
         )
 
         # 3. CN vector aligned to hex_ids
@@ -282,7 +296,7 @@ def process_year(
         print(f"done ({len(out):,} rows)", flush=True)
 
         # 6. Aggressive cleanup
-        del df, precip_mat, sm_mat, S, Q, W, out
+        del df, precip_df, sm_df, precip_mat, sm_mat, S, Q, W, out
         gc.collect()
 
     # 7. Final Stream-Merge for the year

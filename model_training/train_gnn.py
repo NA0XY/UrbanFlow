@@ -172,6 +172,9 @@ def load_dynamic_features(data_dir: Path, city: str, years: list[int] = None):
         df.dropna(subset=["timestamp"], inplace=True)
 
     df["timestamp"] = pd.to_datetime(df["timestamp"])
+    value_cols = [c for c in df.columns if c not in ("timestamp", "hex_id")]
+    if value_cols:
+        df[value_cols] = df[value_cols].apply(pd.to_numeric, errors="coerce")
     return df
 
 
@@ -375,16 +378,32 @@ def main():
         dynamic_tensor = torch.zeros(T, N, D_dyn)
 
         for i, col in enumerate(dyn_cols):
-            mat = (dynamic_df.pivot(index="timestamp", columns="hex_id", values=col)
-                   .reindex(index=timestamps, columns=hex_ids)
-                   .fillna(0).values.astype(np.float32))
+            mat = (
+                dynamic_df.pivot_table(
+                    index="timestamp",
+                    columns="hex_id",
+                    values=col,
+                    aggfunc="first",
+                )
+                .reindex(index=timestamps, columns=hex_ids)
+                .fillna(0)
+                .to_numpy(dtype=np.float32)
+            )
             dynamic_tensor[:, :, i] = torch.from_numpy(mat)
             del mat
 
         # Labels → (T, N)
-        label_mat = (hazard_df.pivot(index="timestamp", columns="hex_id", values="flood_label")
-                     .reindex(index=timestamps, columns=hex_ids)
-                     .fillna(0).values.astype(np.float32))
+        label_mat = (
+            hazard_df.pivot_table(
+                index="timestamp",
+                columns="hex_id",
+                values="flood_label",
+                aggfunc="first",
+            )
+            .reindex(index=timestamps, columns=hex_ids)
+            .fillna(0)
+            .to_numpy(dtype=np.float32)
+        )
         label_tensor = torch.from_numpy(label_mat)
 
         del hazard_df, dynamic_df, label_mat
