@@ -106,7 +106,7 @@ def load_static_features(data_dir: Path, city: str):
 
 def load_hazard_labels(data_dir: Path, city: str, source: str, years: list[int] = None):
     """Load hazard labels from Phase 5 outputs for specific years."""
-    hazard_dir = data_dir / "hydrologic_components" / source
+    hazard_dir = data_dir / "hydrologic_components" / city / source
     if years is None:
         files = sorted(hazard_dir.glob("hazard_*.parquet"))
     else:
@@ -124,13 +124,31 @@ def load_hazard_labels(data_dir: Path, city: str, source: str, years: list[int] 
     return df
 
 
+def _normalize_weather_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Restore parquet index levels like timestamp/weather_node_id as columns."""
+    if "timestamp" in df.columns:
+        return df
+
+    if isinstance(df.index, pd.MultiIndex):
+        index_names = [name for name in df.index.names if name is not None]
+        if "timestamp" in index_names or "weather_node_id" in index_names:
+            return df.reset_index()
+
+    if df.index.name in {"timestamp", "weather_node_id"}:
+        return df.reset_index()
+
+    return df
+
+
 def load_dynamic_features(data_dir: Path, city: str, years: list[int] = None):
     """Load hourly weather matrix X_dynamic for specific years."""
     path = (data_dir / "processed" / city / "weather_high_res"
             / f"{city}_hourly_weather_nodes.parquet")
+    mapping_path = (data_dir / "processed" / city / "weather_high_res"
+                    / f"{city}_hex_weather_mapping.parquet")
 
     if years is None:
-        df = pd.read_parquet(path)
+        df = _normalize_weather_frame(pd.read_parquet(path))
     else:
         # Use PyArrow filtering to load only requested years
         import pyarrow.parquet as pq
@@ -141,8 +159,17 @@ def load_dynamic_features(data_dir: Path, city: str, years: list[int] = None):
             path,
             filters=[("timestamp", ">=", start_ts), ("timestamp", "<", end_ts)]
         )
-        df = table.to_pandas()
+        df = _normalize_weather_frame(table.to_pandas())
         del table
+
+    if "hex_id" not in df.columns:
+        mapping_df = pd.read_parquet(
+            mapping_path,
+            columns=["hex_id", "weather_node_id"],
+        ).drop_duplicates(subset=["hex_id"])
+        df = mapping_df.merge(df, on="weather_node_id", how="left", copy=False)
+        df.drop(columns=["weather_node_id"], inplace=True, errors="ignore")
+        df.dropna(subset=["timestamp"], inplace=True)
 
     df["timestamp"] = pd.to_datetime(df["timestamp"])
     return df

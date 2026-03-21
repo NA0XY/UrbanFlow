@@ -17,7 +17,7 @@ Inputs
 
 Outputs
 -------
-- data/hydrologic_components/{source}/hazard_{YYYY}.parquet
+- data/hydrologic_components/{city}/{source}/hazard_{YYYY}.parquet
       cols: timestamp, hex_id, runoff_mm, residual_water_mm, flood_label
 
 Usage
@@ -127,10 +127,69 @@ def compute_residual(runoff: np.ndarray,
     return residual, prev
 
 
+def _normalize_weather_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Restore parquet index levels like timestamp/weather_node_id as columns."""
+    if "timestamp" in df.columns:
+        return df
+
+    if isinstance(df.index, pd.MultiIndex):
+        index_names = [name for name in df.index.names if name is not None]
+        if "timestamp" in index_names or "weather_node_id" in index_names:
+            return df.reset_index()
+
+    if df.index.name in {"timestamp", "weather_node_id"}:
+        return df.reset_index()
+
+    return df
+
+
+def _load_hex_weather_slice(
+    weather_path: Path,
+    mapping_path: Path,
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp,
+) -> pd.DataFrame:
+    """
+    Load a monthly weather slice and project node-level rows onto hexagons.
+    Supports parquet files where timestamp/weather_node_id were stored as index levels.
+    """
+    table = pq.read_table(
+        weather_path,
+        filters=[("timestamp", ">=", start_ts), ("timestamp", "<", end_ts)],
+    )
+    df = _normalize_weather_frame(table.to_pandas())
+    del table
+
+    if df.empty:
+        return df
+
+    if "timestamp" not in df.columns:
+        raise KeyError("timestamp")
+
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+
+    if "hex_id" in df.columns:
+        return df
+
+    if "weather_node_id" not in df.columns:
+        raise KeyError("weather_node_id")
+
+    mapping_df = pd.read_parquet(
+        mapping_path,
+        columns=["hex_id", "weather_node_id"],
+    ).drop_duplicates(subset=["hex_id"])
+
+    merged = mapping_df.merge(df, on="weather_node_id", how="left", copy=False)
+    merged.drop(columns=["weather_node_id"], inplace=True, errors="ignore")
+    merged.dropna(subset=["timestamp"], inplace=True)
+    return merged
+
+
 # ──────────────── Per-year processor ────────────────
 
 def process_year(
     weather_path: Path,
+    mapping_path: Path,
     cn_lookup: pd.Series,
     year: int,
     output_dir: Path,
@@ -170,12 +229,7 @@ def process_year(
             end_ts = pd.Timestamp(f"{year}-{month+1:02d}-01", tz="UTC")
 
         try:
-            table = pq.read_table(
-                weather_path,
-                filters=[("timestamp", ">=", start_ts), ("timestamp", "<", end_ts)]
-            )
-            df = table.to_pandas()
-            del table
+            df = _load_hex_weather_slice(weather_path, mapping_path, start_ts, end_ts)
         except Exception as e:
             print(f"skipped (error reading: {e})", flush=True)
             continue
@@ -336,12 +390,16 @@ def main():
         data_dir / "processed" / city / "weather_high_res"
         / f"{city}_hourly_weather_nodes.parquet"
     )
+    mapping_path = (
+        data_dir / "processed" / city / "weather_high_res"
+        / f"{city}_hex_weather_mapping.parquet"
+    )
     # Static features – try enriched grid first, fall back to static parquet
     static_path = data_dir / "processed" / city / f"{city}_static_features.parquet"
     if not static_path.exists():
         static_path = data_dir / "raw" / city / f"{city}_hex_grid_enriched.geojson"
 
-    for p in [weather_path, static_path]:
+    for p in [weather_path, mapping_path, static_path]:
         if not p.exists():
             print(f"❌ Required input missing: {p}")
             sys.exit(1)
@@ -369,7 +427,7 @@ def main():
     gc.collect()
 
     # ── Output dir ──
-    output_dir = data_dir / "hydrologic_components" / args.source
+    output_dir = data_dir / "hydrologic_components" / city / args.source
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # ── Year-by-year processing ──
@@ -380,7 +438,7 @@ def main():
         if out_path.exists():
             print(f"  ↪ Year {y} already processed (CACHED). Skipping.")
             continue
-        process_year(weather_path, cn_lookup, y, output_dir,
+        process_year(weather_path, mapping_path, cn_lookup, y, output_dir,
                      source=args.source, decay=args.decay)
 
     # ── Generate flood labels (Step 48) ──
