@@ -127,6 +127,30 @@ def compute_residual(runoff: np.ndarray,
     return residual, prev
 
 
+def forward_fill_nan_limit(matrix: np.ndarray, limit: int) -> np.ndarray:
+    """Forward-fill NaNs down each column up to a fixed gap length."""
+    filled = matrix.astype(np.float32, copy=True)
+    last_seen = np.full(filled.shape[1], np.nan, dtype=np.float32)
+    gap_len = np.zeros(filled.shape[1], dtype=np.int32)
+
+    for row_idx in range(filled.shape[0]):
+        row = filled[row_idx]
+        valid = ~np.isnan(row)
+
+        if valid.any():
+            last_seen[valid] = row[valid]
+            gap_len[valid] = 0
+
+        missing = ~valid
+        fillable = missing & ~np.isnan(last_seen) & (gap_len < limit)
+        if fillable.any():
+            row[fillable] = last_seen[fillable]
+
+        gap_len[missing] += 1
+
+    return filled
+
+
 def _normalize_weather_frame(df: pd.DataFrame) -> pd.DataFrame:
     """Restore parquet index levels like timestamp/weather_node_id as columns."""
     if "timestamp" in df.columns:
@@ -262,7 +286,7 @@ def process_year(
         sm_col = "soil_moisture_0_to_7cm" if "soil_moisture_0_to_7cm" in df.columns else "soil_moisture"
         sm_df = df[["timestamp", "hex_id", sm_col]].copy()
         sm_df[sm_col] = pd.to_numeric(sm_df[sm_col], errors="coerce")
-        sm_mat = (
+        sm_pivot = (
             sm_df.pivot_table(
                 index="timestamp",
                 columns="hex_id",
@@ -270,10 +294,9 @@ def process_year(
                 aggfunc="first",
             )
             .reindex(index=ts_index, columns=hex_ids)
-            .ffill(limit=6)
-            .fillna(0.0)
-            .to_numpy(dtype=np.float32)
         )
+        sm_mat = forward_fill_nan_limit(sm_pivot.to_numpy(dtype=np.float32), limit=6)
+        np.nan_to_num(sm_mat, copy=False, nan=0.0)
 
         # 3. CN vector aligned to hex_ids
         cn_vec = cn_lookup.reindex(hex_ids).fillna(80).values.astype(np.float32)
@@ -296,7 +319,7 @@ def process_year(
         print(f"done ({len(out):,} rows)", flush=True)
 
         # 6. Aggressive cleanup
-        del df, precip_df, sm_df, precip_mat, sm_mat, S, Q, W, out
+        del df, precip_df, sm_df, sm_pivot, precip_mat, sm_mat, S, Q, W, out
         gc.collect()
 
     # 7. Final Stream-Merge for the year
