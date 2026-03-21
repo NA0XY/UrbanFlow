@@ -483,12 +483,53 @@ def generate_labels(output_dir: Path):
 
     # Second pass: label & overwrite
     for f in files:
-        df = pd.read_parquet(f)
-        df["flood_label"] = (df["residual_water_mm"] >= threshold).astype(int)
-        df.to_parquet(f, index=False, engine="pyarrow")
-        flood_hours = df["flood_label"].sum()
+        pf = pq.ParquetFile(f)
+        base_fields = [
+            field for field in pf.schema_arrow
+            if field.name != "flood_label"
+        ]
+        output_schema = pa.schema(base_fields + [pa.field("flood_label", pa.int8())])
+        temp_path = f.with_name(f"{f.stem}.tmp.parquet")
+        if temp_path.exists():
+            temp_path.unlink()
+        writer = None
+        flood_hours = 0
+
+        try:
+            for batch in pf.iter_batches(batch_size=500_000):
+                df_batch = pa.Table.from_batches([batch]).to_pandas()
+                labels = (
+                    df_batch["residual_water_mm"].to_numpy(dtype=np.float32) >= threshold
+                ).astype(np.int8)
+                df_batch["flood_label"] = labels
+                flood_hours += int(labels.sum())
+
+                table = pa.Table.from_pandas(
+                    df_batch,
+                    schema=output_schema,
+                    preserve_index=False,
+                )
+                if writer is None:
+                    writer = pq.ParquetWriter(temp_path, output_schema, compression="snappy")
+                writer.write_table(table)
+
+                del df_batch, labels, table
+                gc.collect()
+        except Exception:
+            if temp_path.exists():
+                temp_path.unlink()
+            raise
+        finally:
+            if writer:
+                writer.close()
+
+        if writer is None:
+            print(f"    {f.name}: 0 flood-hours labelled")
+            gc.collect()
+            continue
+
+        temp_path.replace(f)
         print(f"    {f.name}: {flood_hours:,} flood-hours labelled")
-        del df
         gc.collect()
 
 
