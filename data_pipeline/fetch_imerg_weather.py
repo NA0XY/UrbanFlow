@@ -40,6 +40,7 @@ Usage
 
 import argparse
 import gc
+import http.client
 import sys
 import time
 from pathlib import Path
@@ -79,6 +80,7 @@ IMERG_BAND       = "precipitation"           # calibrated surface precip rate
 IMERG_START_YEAR = 2000
 PLAN_START_YEAR  = 2004
 PLAN_END_YEAR    = 2025
+GEE_HTTP_TIMEOUT_SECONDS = 600
 
 # PyArrow schema — must mirror Open-Meteo parquet schema
 PARQUET_SCHEMA = pa.schema([
@@ -91,25 +93,91 @@ import concurrent.futures
 
 # ──────────────── GEE helpers ────────────────
 
+def _patch_google_auth_httplib2_timeout_warning() -> None:
+    """
+    google-auth-httplib2 warns on every credential refresh whenever a per-request
+    timeout is supplied, even if the underlying transport already has one.
+    Earth Engine goes through this path, so drop the redundant kwarg locally.
+    """
+    try:
+        import google_auth_httplib2
+        import httplib2
+        from google.auth import exceptions as google_auth_exceptions
+    except ImportError:
+        return
+
+    if getattr(google_auth_httplib2.Request, "_urbanflow_timeout_patch", False):
+        return
+
+    def _request_without_timeout_warning(
+        self,
+        url,
+        method="GET",
+        body=None,
+        headers=None,
+        timeout=None,
+        **kwargs,
+    ):
+        if timeout is not None and getattr(self.http, "timeout", None) is None:
+            try:
+                self.http.timeout = timeout
+            except Exception:
+                pass
+
+        try:
+            response, data = self.http.request(
+                url,
+                method=method,
+                body=body,
+                headers=headers,
+                **kwargs,
+            )
+            return google_auth_httplib2._Response(response, data)
+        except (httplib2.HttpLib2Error, http.client.HTTPException) as exc:
+            raise google_auth_exceptions.TransportError(exc)
+
+    google_auth_httplib2.Request.__call__ = _request_without_timeout_warning
+    google_auth_httplib2.Request._urbanflow_timeout_patch = True
+
+
 def init_gee(project_id: str = None) -> None:
     """Initialise Earth Engine. Raises RuntimeError if auth fails."""
     if not _GEE_AVAILABLE:
         raise RuntimeError(
             "earthengine-api not installed. Run: pip install earthengine-api"
         )
+
+    _patch_google_auth_httplib2_timeout_warning()
+
+    init_kwargs = {}
+    if project_id:
+        init_kwargs["project"] = project_id
+
+    try:
+        import httplib2
+        init_kwargs["http_transport"] = httplib2.Http(
+            timeout=GEE_HTTP_TIMEOUT_SECONDS
+        )
+    except ImportError:
+        pass
+
     try:
         # In non-interactive environments (like subprocesses), Initialize() is enough
         # provided the user has authenticated in the parent notebook/shell.
-        if project_id:
-            ee.Initialize(project=project_id)
-        else:
-            ee.Initialize()
+        ee.Initialize(**init_kwargs)
+    except TypeError:
+        # Older/newer client combinations may not accept http_transport.
+        init_kwargs.pop("http_transport", None)
+        ee.Initialize(**init_kwargs)
     except Exception as exc:
         raise RuntimeError(
             f"GEE initialization failed: {exc}\n"
             "If running in Colab, run 'ee.Authenticate()' in a notebook cell FIRST, "
             "then restart the pipeline. Subprocesses cannot trigger interactive auth."
         ) from exc
+
+    if hasattr(ee, "data") and hasattr(ee.data, "setDeadline"):
+        ee.data.setDeadline(GEE_HTTP_TIMEOUT_SECONDS * 1000)
 
 
 def bbox_to_ee_geometry(bbox: dict) -> "ee.Geometry.Rectangle":
@@ -155,14 +223,14 @@ def fetch_imerg_batch(
 
     def sum_hour(h_ms):
         h_ms = ee.Number(h_ms)
-        # Sum the two 30-min images for this hour
-        # Band is mm/hr, so sum(30min_val) * 0.5hr = mm/hr for the hour
-        hour_sum = (
+        # IMERG 'precipitation' band is a RATE (mm/hr).
+        # To get the total accumulation for a 1-hour window, we take the mean
+        # of the two 30-min rates. Numerically, (Rate1 + Rate2) / 2 * 1hr = Total mm.
+        hour_avg = (
             col_with_hours.filter(ee.Filter.eq('hour_millis', h_ms))
-            .mean() # use mean() because IMERG is mm/hr rate;
-                    # rate is constant over the interval
+            .mean()
         )
-        return hour_sum.set('timestamp_ms', h_ms)
+        return hour_avg.set('timestamp_ms', h_ms)
 
     hourly_col = ee.ImageCollection(unique_hours.map(sum_hour))
 
