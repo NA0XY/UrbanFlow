@@ -161,11 +161,22 @@ def iso_utc_now() -> str:
     return pd.Timestamp.utcnow().isoformat()
 
 
-def append_runtime_record(log_path: Path, record: dict) -> None:
-    """Append a JSONL runtime record to disk."""
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(log_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=True) + "\n")
+def make_run_id() -> str:
+    """Return a filesystem-safe runtime log identifier."""
+    return pd.Timestamp.utcnow().strftime("%Y%m%dT%H%M%S%fZ")
+
+
+def append_runtime_record(log_paths: Path | list[Path] | tuple[Path, ...], record: dict) -> None:
+    """Append a JSONL runtime record to one or more log files."""
+    if isinstance(log_paths, Path):
+        targets = [log_paths]
+    else:
+        targets = list(log_paths)
+
+    for log_path in targets:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=True) + "\n")
 
 
 def _normalize_weather_frame(df: pd.DataFrame) -> pd.DataFrame:
@@ -640,15 +651,20 @@ def main():
     output_dir = data_dir / "hydrologic_components" / city / args.source
     output_dir.mkdir(parents=True, exist_ok=True)
     runtime_log_path = output_dir / "hazard_runtime_log.jsonl"
+    runtime_log_dir = output_dir / "hazard_runtime_logs"
+    run_id = make_run_id()
+    run_log_path = runtime_log_dir / f"hazard_runtime_{run_id}.jsonl"
+    runtime_log_paths = [runtime_log_path, run_log_path]
     run_started_at = iso_utc_now()
     run_started = time.perf_counter()
 
     # ── Year-by-year processing ──
     print(f"🗓  Years to process: {years[0]} → {years[-1]}  ({len(years)} years)")
-    append_runtime_record(runtime_log_path, {
+    append_runtime_record(runtime_log_paths, {
         "kind": "run_start",
         "city": city,
         "source": args.source,
+        "run_id": run_id,
         "workers": max(1, args.workers),
         "started_at": run_started_at,
     })
@@ -658,10 +674,11 @@ def main():
         out_path = output_dir / f"hazard_{y}.parquet"
         if out_path.exists():
             print(f"  ↪ Year {y} already processed (CACHED). Skipping.")
-            append_runtime_record(runtime_log_path, {
+            append_runtime_record(runtime_log_paths, {
                 "kind": "year",
                 "city": city,
                 "source": args.source,
+                "run_id": run_id,
                 "year": y,
                 "status": "cached",
                 "rows_written": 0,
@@ -704,7 +721,8 @@ def main():
                 record = future.result()
                 record["city"] = city
                 record["source"] = args.source
-                append_runtime_record(runtime_log_path, record)
+                record["run_id"] = run_id
+                append_runtime_record(runtime_log_paths, record)
                 year = record["year"]
                 status = record["status"]
                 if status == "completed":
@@ -734,7 +752,8 @@ def main():
             )
             record["city"] = city
             record["source"] = args.source
-            append_runtime_record(runtime_log_path, record)
+            record["run_id"] = run_id
+            append_runtime_record(runtime_log_paths, record)
             if record["status"] == "failed":
                 failures.append(record)
                 print(
@@ -744,10 +763,11 @@ def main():
                 break
 
     if failures:
-        append_runtime_record(runtime_log_path, {
+        append_runtime_record(runtime_log_paths, {
             "kind": "run_end",
             "city": city,
             "source": args.source,
+            "run_id": run_id,
             "workers": effective_workers,
             "status": "failed",
             "started_at": run_started_at,
@@ -756,6 +776,7 @@ def main():
             "failed_years": [f["year"] for f in failures],
         })
         print(f"\n❌ Hazard Engine aborted. Runtime log: {runtime_log_path}")
+        print(f"📓 Run-specific log saved to: {run_log_path}")
         sys.exit(1)
 
     # ── Generate flood labels (Step 48) ──
@@ -763,19 +784,21 @@ def main():
     label_started_at = iso_utc_now()
     label_started = time.perf_counter()
     generate_labels(output_dir)
-    append_runtime_record(runtime_log_path, {
+    append_runtime_record(runtime_log_paths, {
         "kind": "label_generation",
         "city": city,
         "source": args.source,
+        "run_id": run_id,
         "status": "completed",
         "started_at": label_started_at,
         "finished_at": iso_utc_now(),
         "duration_seconds": round(time.perf_counter() - label_started, 3),
     })
-    append_runtime_record(runtime_log_path, {
+    append_runtime_record(runtime_log_paths, {
         "kind": "run_end",
         "city": city,
         "source": args.source,
+        "run_id": run_id,
         "workers": effective_workers,
         "status": "completed",
         "started_at": run_started_at,
@@ -785,6 +808,7 @@ def main():
 
     print("\n✅ Hazard Engine complete.")
     print(f"📓 Runtime log saved to: {runtime_log_path}")
+    print(f"📓 Run-specific log saved to: {run_log_path}")
 
 
 if __name__ == "__main__":
