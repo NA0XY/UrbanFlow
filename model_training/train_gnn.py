@@ -28,6 +28,7 @@ import torch.nn as nn
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 import yaml
+from tqdm.auto import tqdm
 
 # Ensure repo root is in sys.path
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -103,10 +104,15 @@ def load_static_features(data_dir: Path, city: str):
     return X_static, hex_ids, feature_cols
 
 
-def load_hazard_labels(data_dir: Path, city: str, source: str):
-    """Load hazard labels from Phase 5 outputs."""
-    hazard_dir = data_dir / "hydrologic_components" / source
-    files = sorted(hazard_dir.glob("hazard_*.parquet"))
+def load_hazard_labels(data_dir: Path, city: str, source: str, years: list[int] = None):
+    """Load hazard labels from Phase 5 outputs for specific years."""
+    hazard_dir = data_dir / "hydrologic_components" / city / source
+    if years is None:
+        files = sorted(hazard_dir.glob("hazard_*.parquet"))
+    else:
+        files = [hazard_dir / f"hazard_{y}.parquet" for y in years]
+        files = [f for f in files if f.exists()]
+
     if not files:
         raise FileNotFoundError(f"No hazard files in {hazard_dir}")
 
@@ -118,12 +124,57 @@ def load_hazard_labels(data_dir: Path, city: str, source: str):
     return df
 
 
-def load_dynamic_features(data_dir: Path, city: str):
-    """Load hourly weather matrix X_dynamic (timestamps, hex, features)."""
+def _normalize_weather_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Restore parquet index levels like timestamp/weather_node_id as columns."""
+    if "timestamp" in df.columns:
+        return df
+
+    if isinstance(df.index, pd.MultiIndex):
+        index_names = [name for name in df.index.names if name is not None]
+        if "timestamp" in index_names or "weather_node_id" in index_names:
+            return df.reset_index()
+
+    if df.index.name in {"timestamp", "weather_node_id"}:
+        return df.reset_index()
+
+    return df
+
+
+def load_dynamic_features(data_dir: Path, city: str, years: list[int] = None):
+    """Load hourly weather matrix X_dynamic for specific years."""
     path = (data_dir / "processed" / city / "weather_high_res"
             / f"{city}_hourly_weather_nodes.parquet")
-    df = pd.read_parquet(path)
+    mapping_path = (data_dir / "processed" / city / "weather_high_res"
+                    / f"{city}_hex_weather_mapping.parquet")
+
+    if years is None:
+        df = _normalize_weather_frame(pd.read_parquet(path))
+    else:
+        # Use PyArrow filtering to load only requested years
+        import pyarrow.parquet as pq
+        start_ts = pd.Timestamp(f"{min(years)}-01-01", tz="UTC")
+        end_ts = pd.Timestamp(f"{max(years)+1}-01-01", tz="UTC")
+
+        table = pq.read_table(
+            path,
+            filters=[("timestamp", ">=", start_ts), ("timestamp", "<", end_ts)]
+        )
+        df = _normalize_weather_frame(table.to_pandas())
+        del table
+
+    if "hex_id" not in df.columns:
+        mapping_df = pd.read_parquet(
+            mapping_path,
+            columns=["hex_id", "weather_node_id"],
+        ).drop_duplicates(subset=["hex_id"])
+        df = mapping_df.merge(df, on="weather_node_id", how="left", copy=False)
+        df.drop(columns=["weather_node_id"], inplace=True, errors="ignore")
+        df.dropna(subset=["timestamp"], inplace=True)
+
     df["timestamp"] = pd.to_datetime(df["timestamp"])
+    value_cols = [c for c in df.columns if c not in ("timestamp", "hex_id")]
+    if value_cols:
+        df[value_cols] = df[value_cols].apply(pd.to_numeric, errors="coerce")
     return df
 
 
@@ -284,75 +335,81 @@ def main():
     data_dir = get_data_dir()
     run_id   = f"{city}_{args.source}_{uuid.uuid4().hex[:8]}"
 
-    # ── Load data ──
-    print("📂 Loading static features …")
-    X_static, hex_ids, feat_cols = load_static_features(data_dir, city)
+    # ── Resolve years ──
+    weather_path = (data_dir / "processed" / city / "weather_high_res"
+                    / f"{city}_hourly_weather_nodes.parquet")
+    import pyarrow.parquet as pq
+    import pyarrow.compute as pc
+    ts_table = pq.read_table(weather_path, columns=["timestamp"])
+    ts_years = sorted(pc.year(ts_table["timestamp"]).unique().to_pylist())
+    del ts_table
+    gc.collect()
 
-    print("📂 Loading graph edges …")
-    edge_index, edge_attr = load_graph(data_dir, city)
-
-    print("📂 Loading hazard labels …")
-    hazard_df = load_hazard_labels(data_dir, city, args.source)
-
-    print("📂 Loading dynamic weather …")
-    dynamic_df = load_dynamic_features(data_dir, city)
-
-    # ── Build tensors ──
-    print("🔨 Building tensor matrices …")
-    timestamps = sorted(hazard_df["timestamp"].unique())
-    if args.smoke:
-        timestamps = timestamps[:200]   # ~8 days
-        print(f"   🔥 Smoke mode: using first {len(timestamps)} timesteps only")
-
-    # Dynamic features → (T, N, D_dyn)
-    dyn_cols = [c for c in dynamic_df.columns
-                if c not in ("timestamp", "hex_id")]
-    dyn_pivot = {}
-    for col in dyn_cols:
-        mat = (dynamic_df.pivot(index="timestamp", columns="hex_id", values=col)
-               .reindex(index=timestamps, columns=hex_ids)
-               .fillna(0).values.astype(np.float32))
-        dyn_pivot[col] = mat
-
-    D_dyn = len(dyn_cols)
-    T = len(timestamps)
-    N = len(hex_ids)
-    dynamic_tensor = torch.zeros(T, N, D_dyn)
-    for i, col in enumerate(dyn_cols):
-        dynamic_tensor[:, :, i] = torch.from_numpy(dyn_pivot[col])
-
-    # Labels → (T, N)
-    label_mat = (hazard_df.pivot(index="timestamp", columns="hex_id",
-                                 values="flood_label")
-                 .reindex(index=timestamps, columns=hex_ids)
-                 .fillna(0).values.astype(np.float32))
-    label_tensor = torch.from_numpy(label_mat)
-
-    # ── Model ──
-    model = UrbanFlowSTGNN(
-        static_dim=X_static.size(1),
-        dynamic_dim=D_dyn,
-        hidden_dim=args.hidden,
-        seq_len=args.seq_len,
-        use_gat=args.use_gat,
-    ).to(device)
-
-    criterion = UrbanFlowLoss(pos_weight=20.0)
-    print(f"🧠 Model params: {sum(p.numel() for p in model.parameters()):,}")
-
-    # ── Expanding Window CV ──
-    ts_years = pd.DatetimeIndex(timestamps).year.unique().tolist()
+    # ── Expanding Window CV (Step 60) ──
     splits = list(expanding_window_splits(ts_years))
     print(f"📊 Expanding-window splits: {len(splits)} folds")
 
+    pbar_split = tqdm(splits, desc="Overall CV Progress", unit="fold")
+
     all_metrics = []
-    for fold_idx, (train_years, val_years) in enumerate(splits):
+    for fold_idx, (train_years, val_years) in enumerate(pbar_split):
         print(f"\n{'='*50}")
         print(f"  FOLD {fold_idx+1}: Train {train_years[0]}-{train_years[-1]} "
               f"→ Val {val_years[0]}-{val_years[-1]}")
         print(f"{'='*50}")
 
-        # Split timestamps by year
+        # ── Load data for THIS fold only ──
+        fold_years = list(train_years) + list(val_years)
+        print(f"📂 Loading data for years: {fold_years}")
+
+        hazard_df = load_hazard_labels(data_dir, city, args.source, years=fold_years)
+        dynamic_df = load_dynamic_features(data_dir, city, years=fold_years)
+
+        # ── Build fold-specific tensors ──
+        print("🔨 Building fold tensors …")
+        timestamps = sorted(hazard_df["timestamp"].unique())
+        if args.smoke:
+            timestamps = timestamps[:200]
+            print(f"   🔥 Smoke mode: using first {len(timestamps)} timesteps")
+
+        # Dynamic features → (T, N, D_dyn)
+        dyn_cols = [c for c in dynamic_df.columns if c not in ("timestamp", "hex_id")]
+        D_dyn, T, N = len(dyn_cols), len(timestamps), len(hex_ids)
+        dynamic_tensor = torch.zeros(T, N, D_dyn)
+
+        for i, col in enumerate(dyn_cols):
+            mat = (
+                dynamic_df.pivot_table(
+                    index="timestamp",
+                    columns="hex_id",
+                    values=col,
+                    aggfunc="first",
+                )
+                .reindex(index=timestamps, columns=hex_ids)
+                .fillna(0)
+                .to_numpy(dtype=np.float32)
+            )
+            dynamic_tensor[:, :, i] = torch.from_numpy(mat)
+            del mat
+
+        # Labels → (T, N)
+        label_mat = (
+            hazard_df.pivot_table(
+                index="timestamp",
+                columns="hex_id",
+                values="flood_label",
+                aggfunc="first",
+            )
+            .reindex(index=timestamps, columns=hex_ids)
+            .fillna(0)
+            .to_numpy(dtype=np.float32)
+        )
+        label_tensor = torch.from_numpy(label_mat)
+
+        del hazard_df, dynamic_df, label_mat
+        gc.collect()
+
+        # ── Split masks ──
         ts_arr = pd.DatetimeIndex(timestamps)
         train_mask = ts_arr.year.isin(train_years)
         val_mask   = ts_arr.year.isin(val_years)
@@ -381,7 +438,8 @@ def main():
         scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs)
 
         best_f1 = 0.0
-        for epoch in range(1, args.epochs + 1):
+        pbar_epoch = tqdm(range(1, args.epochs + 1), desc=f"Fold {fold_idx+1}", unit="epoch", leave=False)
+        for epoch in pbar_epoch:
             t0 = time.time()
             train_loss = train_epoch(
                 model, train_loader, criterion, optimizer,
@@ -394,11 +452,11 @@ def main():
                 X_static, edge_index, edge_attr, device,
             )
             elapsed = time.time() - t0
-            print(f"  Epoch {epoch:3d} | "
-                  f"Train Loss {train_loss:.4f} | "
-                  f"Val Loss {val_metrics['loss']:.4f} | "
-                  f"F1 {val_metrics['f1']:.4f} | "
-                  f"{elapsed:.1f}s")
+
+            pbar_epoch.set_postfix({
+                "loss": f"{train_loss:.4f}",
+                "f1": f"{val_metrics['f1']:.4f}"
+            })
 
             if val_metrics["f1"] > best_f1:
                 best_f1 = val_metrics["f1"]
@@ -408,6 +466,12 @@ def main():
         val_metrics["val_years"]   = f"{val_years[0]}-{val_years[-1]}"
         val_metrics["best_f1"]     = best_f1
         all_metrics.append(val_metrics)
+
+        # ── Cleanup fold memory ──
+        del train_ds, val_ds, train_loader, val_loader, dynamic_tensor, label_tensor
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        gc.collect()
 
     # ── Export Artifacts (Step 61) ──
     print("\n💾 Exporting artifacts …")

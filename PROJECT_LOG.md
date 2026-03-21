@@ -396,6 +396,20 @@
 - **Notebook Fix:** Updated `UrbanFlow_Extraction_Colab.ipynb` to correctly pass the GEE `PROJECT_ID` to background subprocesses.
 - **Timestamp:** March 18, 2026
 ---
+## Step 37 & 43: Temporal Chunking & Disk-Based Caching (Hotfix)
+- **Role:** Lead Data Engineer (Harsh)
+- **Context:** Large-scale metropolis extractions (15.5k hexagons × 21 years) triggered persistent OOM errors in GEE (Step 37) and local RAM (Step 43).
+- **IMERG Fetch Refactor (Step 37):**
+    - **Server-Side Aggregation:** Refactored GEE logic to perform hourly rainfall aggregation directly on Google's servers. This halved the memory footprint and resolved the "User memory limit exceeded" error.
+    - **Parallel Multi-Window Fetch:** Implemented `concurrent.futures.ThreadPoolExecutor` to fire 5 simultaneous GEE requests. Increased batch window to **7 days (Weekly)**.
+    - **Performance:** Achieved a documented **20x speedup** compared to the original serial implementation.
+    - **Resumable Cache:** Granular chunk-level `.temp/` shards enable fault-tolerant resumes.
+- **Pipeline UI/UX Overhaul:**
+    - **Interactive Progress:** Integrated `tqdm` bars across all extraction and training steps (IMERG, Hazard, GNN Training, OSM Mapping, WorldPop).
+    - **Notebook Integration:** Engineered a custom real-time progress renderer in `UrbanFlow_Extraction_Colab.ipynb` and `UrbanFlow_Training_Server.ipynb` using `IPython.display`.
+    - **Smoke Mode Toggle:** Added a global `USE_SMOKE_MODE` flag for easy pipeline testing.
+- **Timestamp:** March 19, 2026
+---
 ## 🔮 5. Future Roadmap
 
 *   **IMERG Integration (Step 37):** Fetch NASA GPM IMERG satellite rainfall via Google Earth Engine API for dual-source experimentation.

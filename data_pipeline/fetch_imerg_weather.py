@@ -40,6 +40,7 @@ Usage
 
 import argparse
 import gc
+import http.client
 import sys
 import time
 from pathlib import Path
@@ -50,6 +51,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import yaml
+
+from tqdm.auto import tqdm
 
 # ── repo-local imports ──
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -77,6 +80,7 @@ IMERG_BAND       = "precipitation"           # calibrated surface precip rate
 IMERG_START_YEAR = 2000
 PLAN_START_YEAR  = 2004
 PLAN_END_YEAR    = 2025
+GEE_HTTP_TIMEOUT_SECONDS = 600
 
 # PyArrow schema — must mirror Open-Meteo parquet schema
 PARQUET_SCHEMA = pa.schema([
@@ -85,7 +89,56 @@ PARQUET_SCHEMA = pa.schema([
     pa.field("precipitation_mm", pa.float32()),
 ])
 
+import concurrent.futures
+
 # ──────────────── GEE helpers ────────────────
+
+def _patch_google_auth_httplib2_timeout_warning() -> None:
+    """
+    google-auth-httplib2 warns on every credential refresh whenever a per-request
+    timeout is supplied, even if the underlying transport already has one.
+    Earth Engine goes through this path, so drop the redundant kwarg locally.
+    """
+    try:
+        import google_auth_httplib2
+        import httplib2
+        from google.auth import exceptions as google_auth_exceptions
+    except ImportError:
+        return
+
+    if getattr(google_auth_httplib2.Request, "_urbanflow_timeout_patch", False):
+        return
+
+    def _request_without_timeout_warning(
+        self,
+        url,
+        method="GET",
+        body=None,
+        headers=None,
+        timeout=None,
+        **kwargs,
+    ):
+        if timeout is not None and getattr(self.http, "timeout", None) is None:
+            try:
+                self.http.timeout = timeout
+            except Exception:
+                pass
+
+        try:
+            response, data = self.http.request(
+                url,
+                method=method,
+                body=body,
+                headers=headers,
+                **kwargs,
+            )
+            return google_auth_httplib2._Response(response, data)
+        except (httplib2.HttpLib2Error, http.client.HTTPException) as exc:
+            raise google_auth_exceptions.TransportError(exc)
+
+    google_auth_httplib2.Request.__call__ = _request_without_timeout_warning
+    google_auth_httplib2.Request._urbanflow_timeout_patch = True
+
 
 def init_gee(project_id: str = None) -> None:
     """Initialise Earth Engine. Raises RuntimeError if auth fails."""
@@ -93,19 +146,38 @@ def init_gee(project_id: str = None) -> None:
         raise RuntimeError(
             "earthengine-api not installed. Run: pip install earthengine-api"
         )
+
+    _patch_google_auth_httplib2_timeout_warning()
+
+    init_kwargs = {}
+    if project_id:
+        init_kwargs["project"] = project_id
+
+    try:
+        import httplib2
+        init_kwargs["http_transport"] = httplib2.Http(
+            timeout=GEE_HTTP_TIMEOUT_SECONDS
+        )
+    except ImportError:
+        pass
+
     try:
         # In non-interactive environments (like subprocesses), Initialize() is enough
         # provided the user has authenticated in the parent notebook/shell.
-        if project_id:
-            ee.Initialize(project=project_id)
-        else:
-            ee.Initialize()
+        ee.Initialize(**init_kwargs)
+    except TypeError:
+        # Older/newer client combinations may not accept http_transport.
+        init_kwargs.pop("http_transport", None)
+        ee.Initialize(**init_kwargs)
     except Exception as exc:
         raise RuntimeError(
             f"GEE initialization failed: {exc}\n"
             "If running in Colab, run 'ee.Authenticate()' in a notebook cell FIRST, "
             "then restart the pipeline. Subprocesses cannot trigger interactive auth."
         ) from exc
+
+    if hasattr(ee, "data") and hasattr(ee.data, "setDeadline"):
+        ee.data.setDeadline(GEE_HTTP_TIMEOUT_SECONDS * 1000)
 
 
 def bbox_to_ee_geometry(bbox: dict) -> "ee.Geometry.Rectangle":
@@ -117,7 +189,7 @@ def bbox_to_ee_geometry(bbox: dict) -> "ee.Geometry.Rectangle":
     )
 
 
-@retry_with_backoff(retries=3, backoff_in_seconds=5)
+@retry_with_backoff(retries=5, backoff_in_seconds=5)
 def fetch_imerg_batch(
     start_date: str,
     end_date:   str,
@@ -127,6 +199,7 @@ def fetch_imerg_batch(
 ) -> pd.DataFrame:
     """
     Low-level GEE fetch for a specific time window and hexagon subset.
+    Aggregates to HOURLY on the server to save memory.
     """
     col = (
         ee.ImageCollection(IMERG_COLLECTION)
@@ -135,7 +208,33 @@ def fetch_imerg_batch(
         .select(IMERG_BAND)
     )
 
-    # Build a FeatureCollection of sample points (centroid per hex)
+    # 1. Server-side Hourly Aggregation
+    # IMERG is 30-min. We group by 'YYYY-MM-DD-HH'
+    def aggregate_hourly(img):
+        # Round down to the hour
+        date = img.date()
+        hour_start = ee.Date.fromYMD(
+            date.get('year'), date.get('month'), date.get('day')
+        ).advance(date.get('hour'), 'hour')
+        return img.set('hour_millis', hour_start.millis())
+
+    col_with_hours = col.map(aggregate_hourly)
+    unique_hours = col_with_hours.aggregate_array('hour_millis').distinct()
+
+    def sum_hour(h_ms):
+        h_ms = ee.Number(h_ms)
+        # IMERG 'precipitation' band is a RATE (mm/hr).
+        # To get the total accumulation for a 1-hour window, we take the mean
+        # of the two 30-min rates. Numerically, (Rate1 + Rate2) / 2 * 1hr = Total mm.
+        hour_avg = (
+            col_with_hours.filter(ee.Filter.eq('hour_millis', h_ms))
+            .mean()
+        )
+        return hour_avg.set('timestamp_ms', h_ms)
+
+    hourly_col = ee.ImageCollection(unique_hours.map(sum_hour))
+
+    # 2. Build a FeatureCollection of sample points
     features = [
         ee.Feature(
             ee.Geometry.Point([float(lon), float(lat)]),
@@ -145,38 +244,42 @@ def fetch_imerg_batch(
     ]
     fc = ee.FeatureCollection(features)
 
-    # Map over the ImageCollection: for each image, sample at all centroids.
-    def sample_image(img: "ee.Image") -> "ee.FeatureCollection":
-        ts_ms = img.date().millis()
-        sampled = img.sampleRegions(
+    # 3. Sample the hourly images
+    def sample_image(img):
+        ts_ms = img.get("timestamp_ms")
+        return img.sampleRegions(
             collection=fc,
-            scale=11000,          # IMERG native ~11km
+            scale=11000,
             geometries=False,
         ).map(lambda f: f.set("timestamp_ms", ts_ms))
-        return sampled
 
-    sampled_col = col.map(sample_image).flatten()
+    sampled_col = hourly_col.map(sample_image).flatten()
 
-    # Download via pagination
+    # 4. Download via pagination
     records = []
     offset  = 0
     PAGE    = 5000
 
     while True:
-        page = sampled_col.toList(PAGE, offset).getInfo()
-        if not page:
+        try:
+            page = sampled_col.toList(PAGE, offset).getInfo()
+            if not page:
+                break
+            for feat in page:
+                props = feat.get("properties", {})
+                records.append({
+                    "timestamp_ms":    props.get("timestamp_ms"),
+                    "hex_id":          props.get("hex_id"),
+                    "precipitation_mm": props.get(IMERG_BAND, 0.0),
+                })
+            offset += PAGE
+            if len(page) < PAGE:
+                break
+        except Exception as e:
+            if "memory limit" in str(e).lower() or "timeout" in str(e).lower():
+                raise # trigger retry with backoff
+            print(f"Error in pagination: {e}")
             break
-        for feat in page:
-            props = feat.get("properties", {})
-            records.append({
-                "timestamp_ms":    props.get("timestamp_ms"),
-                "hex_id":          props.get("hex_id"),
-                "precipitation_mm": props.get(IMERG_BAND, 0.0),
-            })
-        offset += PAGE
-        if len(page) < PAGE:
-            break
-        time.sleep(0.1)
 
     if not records:
         return pd.DataFrame(columns=["timestamp_ms", "hex_id", "precipitation_mm"])
@@ -193,16 +296,18 @@ def fetch_year_imerg(
 ) -> None:
     """
     Fetch one calendar year of IMERG 30-min data from GEE by batching
-    temporally (daily) and spatially (hex chunks). Saves daily shards
-    to temp_dir for later merging.
+    temporally (7-day windows) and spatially (500-hex chunks).
+    Uses ThreadPoolExecutor for parallel fetch speedup.
     """
-    # Batch settings
-    HEX_BATCH_SIZE = 2000
+    # Batch settings - 500 hexes is stable for GEE getInfo()
+    HEX_BATCH_SIZE = 500
+    MAX_WORKERS    = 5    # Reduced from 10 to avoid "Too many concurrent aggregations"
+    WINDOW_DAYS    = 7    # Weekly batches
 
-    # Generate daily range
+    # Generate range for fewer API round-trips
     start_dt = pd.Timestamp(f"{year}-01-01")
     end_dt   = pd.Timestamp(f"{year+1}-01-01")
-    days = pd.date_range(start=start_dt, end=end_dt, freq="D", inclusive="left")
+    windows = pd.date_range(start=start_dt, end=end_dt, freq=f"{WINDOW_DAYS}D", inclusive="left")
 
     # Calculate hex chunks
     num_hex = len(hex_ids)
@@ -211,67 +316,101 @@ def fetch_year_imerg(
         for i in range(0, num_hex, HEX_BATCH_SIZE)
     ]
 
-    print(f"    ↓  Batching {year} into {len(days)} days × {len(hex_chunks)} hex chunks")
+    print(f"    ↓  Batching {year} into {len(windows)} windows × {len(hex_chunks)} hex chunks (Parallel)")
 
-    for day in days:
-        date_str = day.strftime("%Y-%m-%d")
-        next_date_str = (day + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    pbar_win = tqdm(windows, desc=f"       📅 Year {year}", unit="window", leave=True)
 
-        cache_path = temp_dir / f"imerg_{year}_{day.month:02d}_{day.day:02d}.parquet"
-        if cache_path.exists():
-            print(f"       📅 {date_str}: cached", flush=True)
+    for win_start in pbar_win:
+        win_end = win_start + pd.Timedelta(days=WINDOW_DAYS)
+        # Don't overshoot the year boundary
+        if win_end.year > year:
+            win_end = pd.Timestamp(f"{year+1}-01-01")
+
+        date_str = win_start.strftime("%Y-%m-%d")
+        next_date_str = win_end.strftime("%Y-%m-%d")
+        win_id = win_start.strftime("%m%d")
+
+        pbar_win.set_postfix({"start": date_str})
+
+        # Window summary file path (aggregates all chunks for this temporal period)
+        win_cache_path = temp_dir / f"imerg_{year}_{win_id}.parquet"
+
+        if win_cache_path.exists():
             continue
 
-        print(f"       📅 {date_str}: ", end="", flush=True)
+        def fetch_single_chunk(chunk_idx):
+            start_idx, end_idx = hex_chunks[chunk_idx]
+            chunk_cache_path = temp_dir / f"imerg_{year}_{win_id}_chunk_{chunk_idx:02d}.parquet"
 
-        day_dfs = []
-        for i, (start_idx, end_idx) in enumerate(hex_chunks):
+            if chunk_cache_path.exists():
+                return chunk_cache_path
+
             chunk_centroids = hex_centroids[start_idx:end_idx]
             chunk_ids       = hex_ids[start_idx:end_idx]
 
-            try:
-                df_chunk = fetch_imerg_batch(
-                    date_str, next_date_str, geometry,
-                    chunk_centroids, chunk_ids
-                )
-                if not df_chunk.empty:
-                    day_dfs.append(df_chunk)
-                print(".", end="", flush=True)
-            except Exception as e:
-                print(f"\n       x(chunk {i} failed: {e})", flush=True)
-                raise
-
-        if day_dfs:
-            # Concatenate chunks for the day
-            d_df = pd.concat(day_dfs, ignore_index=True)
-
-            # Convert and Aggregate to Hourly IMMEDIATELY to save memory
-            d_df["timestamp"] = pd.to_datetime(d_df["timestamp_ms"], unit="ms", utc=True)
-            d_df["precipitation_mm"] = (
-                d_df["precipitation_mm"].clip(lower=0.0).astype(np.float32) * 0.5
+            df_chunk = fetch_imerg_batch(
+                date_str, next_date_str, geometry,
+                chunk_centroids, chunk_ids
             )
-            d_df["timestamp"] = d_df["timestamp"].dt.floor("H")
 
-            d_df = (
-                d_df.groupby(["timestamp", "hex_id"], as_index=False)["precipitation_mm"]
-                .sum()
-            )
-            d_df["precipitation_mm"] = d_df["precipitation_mm"].astype(np.float32)
-            d_df["timestamp"] = d_df["timestamp"].dt.tz_convert("UTC")
+            if not df_chunk.empty:
+                table = pa.Table.from_pandas(df_chunk, preserve_index=False)
+                pq.write_table(table, chunk_cache_path, compression="snappy")
+                return chunk_cache_path
+            return None
 
-            # Write daily cache
-            table = pa.Table.from_pandas(d_df, schema=PARQUET_SCHEMA, preserve_index=False)
-            pq.write_table(table, cache_path, compression="snappy")
+        # Execute hex chunks in PARALLEL for this 3-day window
+        current_win_chunks = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            futures = {executor.submit(fetch_single_chunk, i): i for i in range(len(hex_chunks))}
 
-            del d_df, day_dfs
+            error_occurred = False
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    result = future.result()
+                    if result:
+                        current_win_chunks.append(result)
+                except Exception as e:
+                    print(f"\n       x(chunk {futures[future]} failed: {e})", flush=True)
+                    error_occurred = True
+                    # Cancel remaining futures if possible
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    break
+
+        if error_occurred:
+            raise RuntimeError(f"Fetch failed for window starting {date_str}")
+
+        if current_win_chunks:
+            # Sort chunks to maintain order
+            current_win_chunks.sort()
+
+            # Concatenate chunks for the window
+            dfs = [pd.read_parquet(p) for p in current_win_chunks]
+            w_df = pd.concat(dfs, ignore_index=True)
+
+            # Data is ALREADY Hourly from server
+            w_df["timestamp"] = pd.to_datetime(w_df["timestamp_ms"], unit="ms", utc=True)
+            w_df["precipitation_mm"] = w_df["precipitation_mm"].clip(lower=0.0).astype(np.float32)
+            w_df.drop(columns=["timestamp_ms"], inplace=True)
+            w_df = w_df[["timestamp", "hex_id", "precipitation_mm"]]
+
+            # Write window cache
+            table = pa.Table.from_pandas(w_df, schema=PARQUET_SCHEMA, preserve_index=False)
+            pq.write_table(table, win_cache_path, compression="snappy")
+
+            # Cleanup chunk shards
+            for p in current_win_chunks:
+                p.unlink()
+
+            del w_df, dfs
             gc.collect()
+            print(" done", flush=True)
         else:
-            # Create empty placeholder if no data for the day
+            # Handle empty window
             empty_df = pd.DataFrame(columns=["timestamp", "hex_id", "precipitation_mm"])
             table = pa.Table.from_pandas(empty_df, schema=PARQUET_SCHEMA, preserve_index=False)
-            pq.write_table(table, cache_path, compression="snappy")
-
-        print(" done", flush=True)
+            pq.write_table(table, win_cache_path, compression="snappy")
+            print(" empty", flush=True)
 
 
 # ──────────────── Hex centroid loader ────────────────
@@ -313,25 +452,25 @@ def load_hex_centroids(data_dir: Path, city: str) -> Tuple[np.ndarray, List[str]
 
 # ──────────────── Per-year persistence ────────────────
 
-def merge_daily_to_year(temp_dir: Path, out_dir: Path, year: int) -> Path:
+def merge_windows_to_year(temp_dir: Path, out_dir: Path, year: int) -> Path:
     """
-    Stream-merge daily shards into a single year-partitioned parquet.
+    Stream-merge 3-day window shards into a single year-partitioned parquet.
     """
     out_path = out_dir / f"imerg_{year}.parquet"
-    daily_files = sorted(temp_dir.glob(f"imerg_{year}_*.parquet"))
+    window_files = sorted(temp_dir.glob(f"imerg_{year}_*.parquet"))
 
-    if not daily_files:
-        print(f"    ⚠️  No daily shards for {year} — skipping write.")
+    if not window_files:
+        print(f"    ⚠️  No window shards for {year} — skipping write.")
         return None
 
-    print(f"    📦 Merging {len(daily_files)} daily shards into {out_path.name} …")
+    print(f"    📦 Merging {len(window_files)} shards into {out_path.name} …")
 
     # Use ParquetWriter for memory-efficient streaming merge
     writer = None
     total_rows = 0
 
     try:
-        for f in daily_files:
+        for f in window_files:
             table = pq.read_table(f)
             if writer is None:
                 writer = pq.ParquetWriter(out_path, PARQUET_SCHEMA, compression="snappy")
@@ -341,8 +480,8 @@ def merge_daily_to_year(temp_dir: Path, out_dir: Path, year: int) -> Path:
         if writer:
             writer.close()
 
-        # Cleanup daily shards after successful merge
-        for f in daily_files:
+        # Cleanup shards after successful merge
+        for f in window_files:
             f.unlink()
 
         print(f"    ✅ Saved {out_path.name}  ({total_rows:,} rows)")
@@ -430,7 +569,7 @@ def main() -> None:
         print(f"\n  📅 Year {year}")
         try:
             fetch_year_imerg(year, geometry, hex_centroids, hex_ids, temp_dir)
-            merge_daily_to_year(temp_dir, out_dir, year)
+            merge_windows_to_year(temp_dir, out_dir, year)
         except Exception as exc:
             print(f"  ❌ Year {year} failed: {exc}")
             print("     Continuing to next year …")

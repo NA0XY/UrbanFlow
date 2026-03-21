@@ -476,17 +476,14 @@ def download_worldpop(dest_path):
     resp.raise_for_status()
 
     total = int(resp.headers.get("content-length", 0))
-    downloaded = 0
     chunk_size = 1024 * 1024  # 1 MB
 
-    with open(dest_path, "wb") as f:
+    with open(dest_path, "wb") as f, tqdm(
+        total=total, unit="B", unit_scale=True, desc="      📥 WorldPop", leave=False
+    ) as pbar:
         for chunk in resp.iter_content(chunk_size=chunk_size):
             f.write(chunk)
-            downloaded += len(chunk)
-            if total > 0 and downloaded % (50 * chunk_size) == 0:
-                pct = downloaded / total * 100
-                print(colored(f"      ... {pct:.1f}% ({downloaded / 1e6:.0f} MB)", "cyan"))
-                sys.stdout.flush()
+            pbar.update(len(chunk))
 
     print(colored(f"   ✔ Download complete: {dest_path.name}", "green"))
 
