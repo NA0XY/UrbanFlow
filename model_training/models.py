@@ -54,14 +54,18 @@ class SpatialBlock(nn.Module):
         edge_index : (2, E)
         edge_attr  : (E, 1) – slope weights (optional)
         """
-        h = self.conv1(x, edge_index,
-                       edge_attr=edge_attr if self.use_gat else None)
+        if self.use_gat:
+            h = self.conv1(x, edge_index, edge_attr=edge_attr)
+        else:
+            h = self.conv1(x, edge_index)
         h = self.norm1(h)
         h = self.act(h)
         h = self.drop(h)
 
-        h = self.conv2(h, edge_index,
-                       edge_attr=edge_attr if self.use_gat else None)
+        if self.use_gat:
+            h = self.conv2(h, edge_index, edge_attr=edge_attr)
+        else:
+            h = self.conv2(h, edge_index)
         h = self.norm2(h)
         h = self.act(h)
         return h
@@ -167,7 +171,7 @@ class UrbanFlowSTGNN(nn.Module):
         Parameters
         ----------
         x_static       : (N, static_dim)
-        x_dynamic_seq  : (N, T, dynamic_dim)
+        x_dynamic_seq  : (N, T, dynamic_dim) or (B, N, T, dynamic_dim)
         edge_index     : (2, E)
         edge_attr      : (E, 1) optional slope weights
         batch          : (N,) optional batch vector for graph-level pooling
@@ -177,6 +181,8 @@ class UrbanFlowSTGNN(nn.Module):
         dict with keys: flood_prob, hazard_mm, risk_score, graph_total
         """
         N = x_static.size(0)
+        batched = x_dynamic_seq.dim() == 4
+        B = x_dynamic_seq.size(0) if batched else 1
 
         # Project static features and pass through spatial GNN
         h_static = self.static_proj(x_static)            # (N, H)
@@ -184,14 +190,20 @@ class UrbanFlowSTGNN(nn.Module):
 
         # For each timestep, fuse spatial embedding + dynamic features
         # then run through GRU
-        T = x_dynamic_seq.size(1)
-        h_dynamic = self.dynamic_proj(x_dynamic_seq)     # (N, T, H)
+        if batched:
+            _, _, T, _ = x_dynamic_seq.shape
+            h_dynamic = self.dynamic_proj(x_dynamic_seq)               # (B, N, T, H)
+            h_fused = h_dynamic + h_spatial.unsqueeze(0).unsqueeze(2) # (B, N, T, H)
+            h_temp = self.temporal(h_fused.reshape(B * N, T, -1)).reshape(B, N, -1)
+        else:
+            T = x_dynamic_seq.size(1)
+            h_dynamic = self.dynamic_proj(x_dynamic_seq)     # (N, T, H)
 
-        # Add spatial context to every timestep
-        h_fused = h_dynamic + h_spatial.unsqueeze(1)     # (N, T, H)
+            # Add spatial context to every timestep
+            h_fused = h_dynamic + h_spatial.unsqueeze(1)     # (N, T, H)
 
-        # Temporal encoding
-        h_temp = self.temporal(h_fused)                  # (N, H)
+            # Temporal encoding
+            h_temp = self.temporal(h_fused)                  # (N, H)
 
         # ── Heads ──
         flood_prob  = self.head_flood(h_temp).squeeze(-1)   # (N,)
@@ -200,8 +212,11 @@ class UrbanFlowSTGNN(nn.Module):
 
         # Graph-level aggregation
         if batch is None:
-            batch = torch.zeros(N, dtype=torch.long, device=h_temp.device)
-        h_pool = global_mean_pool(h_temp, batch)            # (B, H)
+            if batched:
+                batch = torch.arange(B, dtype=torch.long, device=h_temp.device).repeat_interleave(N)
+            else:
+                batch = torch.zeros(N, dtype=torch.long, device=h_temp.device)
+        h_pool = global_mean_pool(h_temp.reshape(-1, h_temp.size(-1)), batch)  # (B, H)
         graph_total = self.head_graph(h_pool).squeeze(-1)   # (B,)
 
         return {

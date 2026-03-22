@@ -571,3 +571,142 @@
     - Reordered initialization in `main()` so static hex IDs are available before graph edges are mapped to tensor indices.
 - **Impact:** Training is now compatible with the actual `build_surface_edges.py` output schema and can construct `edge_index` without requiring a separate reindexing step in stored parquet files.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 57: Reduce Training Fold Tensor Memory Pressure
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The first expanding-window training fold was being killed by the OS with exit code `-9` while building tensors. Peak RAM reached roughly 91 GB because the training loader expanded weather data to hex level and then repeatedly materialized large `pivot_table()` intermediates across multi-year folds.
+- **Fixes Applied:**
+    - Limited hazard parquet reads in `model_training/train_gnn.py` to the columns actually needed for labels: `timestamp`, `hex_id`, and `flood_label`.
+    - Stopped merging weather-node data out to hex level inside `load_dynamic_features(...)`.
+    - Added `load_hex_weather_mapping(...)` and direct index-based builders for dynamic tensors and label tensors, replacing the repeated `pivot_table()` path.
+    - Stored dynamic fold tensors in `float16` and label tensors in `uint8`, then cast batches to `float32` only when moving them into the training step.
+- **Impact:** Step 55 now builds fold tensors through bounded NumPy arrays instead of high-overhead pandas reshapes, substantially reducing host-memory pressure during server training.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 58: Fix GCN Edge-Attribute Call Path in ST-GNN
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** After the tensor-build fixes, server training entered the model forward pass and failed in `SpatialBlock.forward(...)` with `TypeError: forward() got an unexpected keyword argument 'edge_attr'`. The current code was still passing `edge_attr=` into `GCNConv`, which only applies to the GAT path.
+- **Fixes Applied:**
+    - Updated `model_training/models.py` so `edge_attr` is only passed into `GATv2Conv` when `use_gat=True`.
+    - Left the `GCNConv` path as a plain `(x, edge_index)` call.
+- **Impact:** Default ST-GNN training with GCN now uses a valid PyG call signature and can proceed past the first spatial forward pass.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 59: Add Plain-Text Training Progress Heartbeats
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** Even after training began using the GPU correctly, the notebook view still looked frozen for long stretches because `tqdm` carriage-return updates are not reliably visible through the server notebook's streamed subprocess capture. Users needed explicit lines showing that epochs and batches were progressing.
+- **Fixes Applied:**
+    - Added `--log_every_batches` to `model_training/train_gnn.py` with a default of `25`.
+    - Updated `train_epoch(...)` and `eval_epoch(...)` to emit plain stdout progress lines for the first batch, every N batches, and the final batch.
+    - Added fold-level summaries showing train/validation window counts, batch counts, and approximate fold tensor memory size.
+    - Added an explicit per-epoch completion line with train loss, validation loss, precision, recall, and F1.
+- **Impact:** Step 55 now surfaces ongoing progress in a notebook-friendly way even when `tqdm` bars are not rendering well through the subprocess output stream.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 60: Add Resumable Server Training Checkpoints
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** Step 55 runs for hours on the server, and before this change an interruption meant the entire training job restarted from Fold 1. The pipeline needed checkpointing and resumable state to survive manual stops or transient server interruptions.
+- **Fixes Applied:**
+    - Added a stable resume directory under `data/experiments/model_outputs/{source}/_resume_{city}_{source}[_smoke]/`.
+    - Added append-only runtime logging to `training_runtime_log.jsonl` for run start, fold start, epoch checkpoint save, fold completion, and run completion events.
+    - Added `resume_state.json` tracking the active run ID, completed folds, last checkpointed epoch, config, and accumulated metrics.
+    - Added per-epoch checkpoints under `checkpoints/fold_XX_epoch_YYY.pt` containing model, optimizer, scheduler, best F1, and fold metadata.
+    - Added automatic resume behavior on rerun, plus `--no_resume` for forcing a fresh training run.
+- **Impact:** Stopping and rerunning Step 55 now resumes from the last saved fold/epoch checkpoint instead of losing the entire training run.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 61: Increase Default Notebook Training Log Frequency
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** After adding plain-text batch and epoch progress logging to the training script, the notebook launch commands were still using the default `--log_every_batches 25`. For long folds, that still left multi-minute gaps between visible progress lines in the notebook.
+- **Fixes Applied:**
+    - Updated the Step 55 training command in `UrbanFlow_Training_Server.ipynb` to run with `--log_every_batches 5`.
+    - Updated the matching Step 55 training command in `UrbanFlow_Colab_Master.ipynb` to use the same `--log_every_batches 5` setting.
+- **Impact:** Notebook-triggered training now emits progress lines five times more frequently by default, making long-running folds visibly active without needing manual command edits.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 62: Replace Per-Sample Training Loop with True Batched Forward Pass
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** Even with good GPU utilization, Step 55 was still slower than it should be because `train_epoch(...)` and `eval_epoch(...)` were looping over each sample inside every batch and calling the model one window at a time. That meant the configured `batch_size` mostly affected Python overhead rather than actual batched GPU execution.
+- **Fixes Applied:**
+    - Updated `model_training/models.py` so `UrbanFlowSTGNN.forward(...)` accepts either a single `(N, T, D)` window or a batched `(B, N, T, D)` tensor.
+    - Reworked graph-level pooling to handle batched windows correctly.
+    - Updated `model_training/train_gnn.py` so training and evaluation now call the model once per batch instead of iterating over `for b in range(B)`.
+- **Impact:** Step 55 now performs true batched forward/backward passes on the GPU, reducing Python overhead and improving training throughput relative to the previous per-sample loop.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 63: Add Automatic CUDA OOM Batch-Size Backoff
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** After enabling true batched forward passes, the default `batch_size=16` exceeded available VRAM for the Bengaluru graph on the V100 and training failed during backpropagation with a CUDA OOM. The server needed to recover automatically rather than aborting the whole run.
+- **Fixes Applied:**
+    - Added CUDA OOM detection in `model_training/train_gnn.py`.
+    - Added automatic batch-size backoff within an epoch: on OOM, the script halves the batch size, clears CUDA cache, rebuilds dataloaders, and retries the same epoch.
+    - Added `--min_batch_size` to cap how far the fallback can shrink.
+    - Persisted the effective batch size into resume state so reruns continue with the last stable batch size.
+    - Logged OOM retries to the append-only training runtime log.
+- **Impact:** Step 55 can now adapt to VRAM limits dynamically and continue training instead of failing outright when the initial batch size is too aggressive.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 64: Stage Server Training Data Inside the Repo
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The server training notebook was staging fetched Drive data under `/tmp/urbanflow_local`, which made the local cache ephemeral and harder to inspect. The staging area needed to live inside the repo checkout instead.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Training_Server.ipynb` to use `REPO_DIR / 'local_stage'` as `LOCAL_STAGE`.
+    - Updated the notebook text and fallback path initialization to reflect the repo-local staging directory.
+- **Impact:** Server-side Drive fetches now persist inside the repository folder instead of `/tmp`, making staged training inputs easier to inspect and less vulnerable to temporary-directory cleanup.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 65: Surface Repo-Local Training State Paths in Logs
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** After moving server staging into the repo, training artifacts were already being written under `LOCAL_DATA` via `DATA_ROOT`, but that was not obvious from the training logs. Users needed explicit confirmation that checkpoints and resume state were not being written to `/tmp`.
+- **Fixes Applied:**
+    - Updated `model_training/train_gnn.py` to print the resolved training data root, final artifact directory, resume-state directory, and checkpoint directory at startup.
+- **Impact:** Step 55 now shows exactly where checkpoints and resume state are being written, making it clear in the server logs that they live under repo-local staged data rather than temporary storage.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 66: Add Live Animated Training Dashboard to Server Notebook
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** Step 55 had become technically stable and observable through logs, but the user wanted something more visual and engaging to watch while long training runs were in progress.
+- **Fixes Applied:**
+    - Added `utils/training_viz.py` to render an animated HTML/SVG "Neural Flood Pulse" dashboard.
+    - Updated `UrbanFlow_Training_Server.ipynb` to import the dashboard helpers and start a live training panel alongside the resource monitor during Step 55.
+    - Wired the dashboard to the training resume directory so it reflects live fold/epoch/checkpoint state from the append-only runtime log and resume metadata.
+- **Impact:** The server notebook now shows an actual animated neural-network-style dashboard during training instead of only textual logs and resource snapshots.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 67: Add Validation-F1 Early Stopping to Training
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The user wanted a practical speedup that did not require redesigning the full training/evaluation protocol. The best near-term lever was to stop each fold once validation F1 stopped improving instead of always running all 30 epochs.
+- **Fixes Applied:**
+    - Added `--early_stop_patience` and `--early_stop_min_delta` to `model_training/train_gnn.py`.
+    - Tracked `best_f1` and `stale_epochs` per fold, with stale-count reset only when validation F1 improves by more than the configured delta.
+    - Added early-stop events to the append-only training runtime log.
+    - Persisted early-stop state into checkpoints and resume state so restarted runs remain consistent.
+- **Impact:** Step 55 can now end unproductive epochs early on a fold-by-fold basis, reducing training time when validation F1 plateaus.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 68: Replace Decorative Training Viz with Progress-Driven Dashboard
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The first notebook animation looked decorative rather than informative. The user wanted a visualization that actually signified what training was doing in real time.
+- **Fixes Applied:**
+    - Updated `model_training/train_gnn.py` to append structured `batch_progress` events to the training runtime log during both training and validation.
+    - Rebuilt `utils/training_viz.py` so the dashboard reads resume state and runtime-log history to show:
+        - live fold/epoch/batch progress
+        - current phase (`TRAIN` vs `VAL`)
+        - recent validation F1 trend
+        - recent train/validation loss trends
+        - latest checkpoint and OOM retry count
+    - Replaced the old generic pulse with a progress-linked SVG board and real metric traces.
+- **Impact:** The server notebook visualization now reflects actual training state and metric movement instead of just a decorative animation.
+- **Timestamp:** March 22, 2026
