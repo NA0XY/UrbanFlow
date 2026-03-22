@@ -694,3 +694,19 @@
     - Persisted early-stop state into checkpoints and resume state so restarted runs remain consistent.
 - **Impact:** Step 55 can now end unproductive epochs early on a fold-by-fold basis, reducing training time when validation F1 plateaus.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 68: Replace Decorative Training Viz with Progress-Driven Dashboard
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The first notebook animation looked decorative rather than informative. The user wanted a visualization that actually signified what training was doing in real time.
+- **Fixes Applied:**
+    - Updated `model_training/train_gnn.py` to append structured `batch_progress` events to the training runtime log during both training and validation.
+    - Rebuilt `utils/training_viz.py` so the dashboard reads resume state and runtime-log history to show:
+        - live fold/epoch/batch progress
+        - current phase (`TRAIN` vs `VAL`)
+        - recent validation F1 trend
+        - recent train/validation loss trends
+        - latest checkpoint and OOM retry count
+    - Replaced the old generic pulse with a progress-linked SVG board and real metric traces.
+- **Impact:** The server notebook visualization now reflects actual training state and metric movement instead of just a decorative animation.
+- **Timestamp:** March 22, 2026

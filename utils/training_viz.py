@@ -1,7 +1,7 @@
 import html
 import json
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 
 def _safe_load_json(path: Path) -> Dict:
@@ -13,19 +13,56 @@ def _safe_load_json(path: Path) -> Dict:
         return {}
 
 
-def _safe_last_jsonl(path: Path) -> Dict:
+def _safe_load_jsonl(path: Path) -> List[Dict]:
     if not path.exists():
-        return {}
+        return []
+    records = []
     try:
-        lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        return json.loads(lines[-1]) if lines else {}
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except Exception:
+                continue
     except Exception:
-        return {}
+        return []
+    return records
+
+
+def _fmt_metric(value: Optional[float], digits: int = 4) -> str:
+    if value is None:
+        return "--"
+    try:
+        return f"{float(value):.{digits}f}"
+    except Exception:
+        return "--"
+
+
+def _sparkline_path(values: List[float], width: int, height: int, padding: int = 8) -> str:
+    if not values:
+        mid = height / 2
+        return f"M {padding:.1f} {mid:.1f} L {width - padding:.1f} {mid:.1f}"
+    if len(values) == 1:
+        y = height / 2
+        x = width / 2
+        return f"M {x:.1f} {y:.1f} L {x + 0.1:.1f} {y:.1f}"
+    min_v = min(values)
+    max_v = max(values)
+    span = max(max_v - min_v, 1e-9)
+    pts = []
+    for idx, value in enumerate(values):
+        x = padding + idx * ((width - 2 * padding) / max(1, len(values) - 1))
+        norm = (value - min_v) / span
+        y = height - padding - norm * (height - 2 * padding)
+        pts.append(f"{x:.1f},{y:.1f}")
+    return "M " + " L ".join(pts)
 
 
 def summarize_training_state(resume_dir: Path) -> Dict:
     resume_state = _safe_load_json(resume_dir / "resume_state.json")
-    last_event = _safe_last_jsonl(resume_dir / "training_runtime_log.jsonl")
+    records = _safe_load_jsonl(resume_dir / "training_runtime_log.jsonl")
     checkpoints_dir = resume_dir / "checkpoints"
     checkpoint_count = len(list(checkpoints_dir.glob("fold_*.pt"))) if checkpoints_dir.exists() else 0
     latest_checkpoint = None
@@ -34,79 +71,122 @@ def summarize_training_state(resume_dir: Path) -> Dict:
         if pts:
             latest_checkpoint = pts[-1].name
 
+    last_event = records[-1] if records else {}
+    epoch_events = [r for r in records if r.get("event") == "epoch_checkpoint_saved"]
+    recent_epochs = epoch_events[-12:]
+    batch_events = [r for r in records if r.get("event") == "batch_progress"]
+    last_batch = batch_events[-1] if batch_events else {}
+    oom_events = [r for r in records if r.get("event") == "cuda_oom_retry"]
+    early_stop_events = [r for r in records if r.get("event") == "early_stop_triggered"]
+
+    total_epochs = last_batch.get("total_epochs") or resume_state.get("config", {}).get("epochs", 0)
+    next_epoch = int(resume_state.get("next_epoch", 1) or 1)
+    current_epoch = min(next_epoch, total_epochs) if total_epochs else next_epoch
+    phase = last_batch.get("phase", "waiting")
+    batch_idx = int(last_batch.get("batch_idx", 0) or 0)
+    num_batches = int(last_batch.get("num_batches", 0) or 0)
+    batch_progress = (batch_idx / num_batches) if num_batches else 0.0
+    epoch_progress = (current_epoch / total_epochs) if total_epochs else 0.0
+
+    val_f1_values = [float(r.get("f1")) for r in recent_epochs if r.get("f1") is not None]
+    train_loss_values = [float(r.get("train_loss")) for r in recent_epochs if r.get("train_loss") is not None]
+    val_loss_values = [float(r.get("val_loss")) for r in recent_epochs if r.get("val_loss") is not None]
+
+    last_epoch = recent_epochs[-1] if recent_epochs else {}
+
     return {
         "run_id": resume_state.get("run_id", "pending"),
         "status": resume_state.get("status", "waiting"),
         "current_fold_idx": int(resume_state.get("current_fold_idx", 0)),
-        "next_epoch": int(resume_state.get("next_epoch", 1)),
+        "next_epoch": next_epoch,
+        "total_epochs": int(total_epochs or 0),
         "batch_size": resume_state.get("batch_size", "n/a"),
+        "best_f1": resume_state.get("best_f1"),
+        "stale_epochs": int(resume_state.get("stale_epochs", 0) or 0),
         "last_event": last_event.get("event", "no-events"),
-        "last_f1": last_event.get("f1"),
-        "last_train_loss": last_event.get("train_loss"),
-        "last_val_loss": last_event.get("val_loss"),
+        "last_phase": phase,
+        "last_batch_idx": batch_idx,
+        "last_num_batches": num_batches,
+        "batch_progress": batch_progress,
+        "epoch_progress": epoch_progress,
+        "last_f1": last_epoch.get("f1"),
+        "last_train_loss": last_epoch.get("train_loss"),
+        "last_val_loss": last_epoch.get("val_loss"),
         "checkpoint_count": checkpoint_count,
         "latest_checkpoint": latest_checkpoint or "none",
+        "recent_f1": val_f1_values,
+        "recent_train_loss": train_loss_values,
+        "recent_val_loss": val_loss_values,
+        "oom_count": len(oom_events),
+        "early_stop_count": len(early_stop_events),
     }
 
 
-def render_training_dashboard_html(summary: Dict, resources: Dict, label: str = "UrbanFlow Neural Flow") -> str:
-    gpu_util = resources.get("gpu_util") or 0
-    cpu_util = resources.get("cpu_percent") or 0
-    ram_percent = resources.get("ram_percent") or 0
-    pulse = max(1.0, min(2.6, 1.0 + gpu_util / 100.0))
+def render_training_dashboard_html(summary: Dict, resources: Dict, label: str = "UrbanFlow Training Dashboard") -> str:
+    gpu_util = float(resources.get("gpu_util") or 0)
+    cpu_util = float(resources.get("cpu_percent") or 0)
+    ram_percent = float(resources.get("ram_percent") or 0)
     fold_number = summary.get("current_fold_idx", 0) + 1
     epoch_number = summary.get("next_epoch", 1)
-    f1 = summary.get("last_f1")
-    train_loss = summary.get("last_train_loss")
-    val_loss = summary.get("last_val_loss")
+    total_epochs = summary.get("total_epochs", 0)
+    phase = str(summary.get("last_phase", "waiting")).upper()
+    batch_idx = summary.get("last_batch_idx", 0)
+    num_batches = summary.get("last_num_batches", 0)
+    batch_progress = max(0.0, min(1.0, float(summary.get("batch_progress", 0.0))))
+    epoch_progress = max(0.0, min(1.0, float(summary.get("epoch_progress", 0.0))))
 
-    def fmt(value: Optional[float], digits: int = 4) -> str:
-        if value is None:
-            return "--"
-        try:
-            return f"{float(value):.{digits}f}"
-        except Exception:
-            return "--"
+    run_id = html.escape(str(summary.get("run_id", "pending")))
+    event_label = html.escape(str(summary.get("last_event", "no-events")).replace("_", " "))
+    checkpoint_label = html.escape(str(summary.get("latest_checkpoint", "none")))
 
     cards = [
-        ("Status", summary.get("status", "waiting")),
+        ("Status", str(summary.get("status", "waiting"))),
         ("Fold", str(fold_number)),
-        ("Epoch", str(epoch_number)),
+        ("Epoch", f"{epoch_number}/{total_epochs or '--'}"),
+        ("Phase", phase),
+        ("Batch", f"{batch_idx}/{num_batches or '--'}"),
         ("Batch Size", str(summary.get("batch_size", "n/a"))),
-        ("Train Loss", fmt(train_loss)),
-        ("Val Loss", fmt(val_loss)),
-        ("F1", fmt(f1)),
-        ("Checkpoints", str(summary.get("checkpoint_count", 0))),
+        ("Best F1", _fmt_metric(summary.get("best_f1"))),
+        ("Stale Epochs", str(summary.get("stale_epochs", 0))),
+        ("Last F1", _fmt_metric(summary.get("last_f1"))),
+        ("Train Loss", _fmt_metric(summary.get("last_train_loss"))),
+        ("Val Loss", _fmt_metric(summary.get("last_val_loss"))),
+        ("OOM Retries", str(summary.get("oom_count", 0))),
     ]
     card_html = "".join(
         f"<div class='uf-card'><div class='uf-card-label'>{html.escape(k)}</div><div class='uf-card-value'>{html.escape(v)}</div></div>"
         for k, v in cards
     )
 
-    event_label = html.escape(str(summary.get("last_event", "no-events")).replace("_", " "))
-    checkpoint_label = html.escape(str(summary.get("latest_checkpoint", "none")))
-    run_id = html.escape(str(summary.get("run_id", "pending")))
+    f1_path = _sparkline_path(summary.get("recent_f1", []), 340, 120)
+    train_loss_path = _sparkline_path(summary.get("recent_train_loss", []), 340, 120)
+    val_loss_path = _sparkline_path(summary.get("recent_val_loss", []), 340, 120)
+    progress_offset = 339.29 * (1.0 - epoch_progress)
+    batch_wave_x = 90 + batch_progress * 520
 
     return f"""
 <div class="uf-wrap">
   <style>
     .uf-wrap {{
-      --bg0: #081421;
-      --bg1: #10253a;
-      --line: #5eead4;
-      --line2: #f59e0b;
-      --text: #eaf6ff;
-      --muted: #8fb4cc;
-      --glass: rgba(9, 24, 36, 0.74);
+      --bg0: #07131d;
+      --bg1: #102130;
+      --cyan: #67e8f9;
+      --amber: #f59e0b;
+      --mint: #5eead4;
+      --red: #fb7185;
+      --text: #eef7ff;
+      --muted: #88a8bd;
+      --glass: rgba(7, 19, 29, 0.74);
       color: var(--text);
       background:
-        radial-gradient(circle at top left, rgba(94,234,212,0.18), transparent 24%),
-        radial-gradient(circle at bottom right, rgba(245,158,11,0.18), transparent 28%),
+        radial-gradient(circle at top left, rgba(103,232,249,0.16), transparent 22%),
+        radial-gradient(circle at 85% 20%, rgba(94,234,212,0.10), transparent 18%),
+        radial-gradient(circle at bottom right, rgba(245,158,11,0.14), transparent 28%),
         linear-gradient(145deg, var(--bg0), var(--bg1));
-      border-radius: 22px;
+      border-radius: 24px;
       padding: 18px;
-      border: 1px solid rgba(143,180,204,0.2);
-      box-shadow: 0 20px 60px rgba(0,0,0,0.35);
+      border: 1px solid rgba(136,168,189,0.18);
+      box-shadow: 0 18px 70px rgba(0,0,0,0.34);
       font-family: "Segoe UI", "Trebuchet MS", sans-serif;
     }}
     .uf-head {{
@@ -114,170 +194,145 @@ def render_training_dashboard_html(summary: Dict, resources: Dict, label: str = 
       justify-content: space-between;
       align-items: baseline;
       gap: 16px;
-      margin-bottom: 14px;
+      margin-bottom: 16px;
     }}
-    .uf-title {{
-      font-size: 22px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-    }}
-    .uf-sub {{
-      color: var(--muted);
-      font-size: 12px;
-      text-transform: uppercase;
-      letter-spacing: 0.16em;
-    }}
-    .uf-grid {{
-      display: grid;
-      grid-template-columns: 1.35fr 1fr;
-      gap: 16px;
-    }}
+    .uf-sub {{ color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.16em; }}
+    .uf-title {{ font-size: 24px; font-weight: 700; letter-spacing: 0.03em; }}
+    .uf-grid {{ display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; }}
     .uf-panel {{
       background: var(--glass);
-      border: 1px solid rgba(143,180,204,0.18);
+      border: 1px solid rgba(136,168,189,0.16);
       border-radius: 18px;
       padding: 14px;
       backdrop-filter: blur(8px);
     }}
-    .uf-cards {{
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 10px;
-    }}
-    .uf-card {{
-      padding: 10px 12px;
-      border-radius: 14px;
-      background: rgba(255,255,255,0.03);
-      border: 1px solid rgba(143,180,204,0.12);
-    }}
-    .uf-card-label {{
-      color: var(--muted);
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.14em;
-      margin-bottom: 5px;
-    }}
-    .uf-card-value {{
-      font-size: 20px;
-      font-weight: 700;
-    }}
-    .uf-meters {{
-      margin-top: 12px;
-      display: grid;
-      gap: 10px;
-    }}
-    .uf-meter-label {{
-      display: flex;
-      justify-content: space-between;
-      color: var(--muted);
-      font-size: 12px;
-      margin-bottom: 4px;
-    }}
-    .uf-meter {{
-      height: 10px;
-      background: rgba(255,255,255,0.05);
-      border-radius: 999px;
+    .uf-topology {{
+      position: relative;
       overflow: hidden;
+      min-height: 314px;
     }}
-    .uf-fill {{
-      height: 100%;
-      border-radius: 999px;
-      background: linear-gradient(90deg, #5eead4, #22d3ee, #f59e0b);
-      box-shadow: 0 0 18px rgba(94,234,212,0.35);
+    .uf-topology svg {{ width: 100%; height: 300px; display: block; }}
+    .uf-edge {{ fill: none; stroke-linecap: round; stroke-width: 5; stroke-dasharray: 12 14; animation: uf-flow 1.1s linear infinite; }}
+    .uf-edge.train {{ stroke: rgba(103,232,249,0.9); }}
+    .uf-edge.val {{ stroke: rgba(245,158,11,0.88); animation-duration: 1.55s; }}
+    .uf-node {{ fill: rgba(11,26,38,0.92); stroke: rgba(255,255,255,0.10); stroke-width: 1.4; }}
+    .uf-node.active {{ filter: drop-shadow(0 0 14px rgba(103,232,249,0.45)); }}
+    .uf-burst {{ animation: uf-burst 1.5s ease-in-out infinite alternate; transform-origin: center; }}
+    .uf-runner {{
+      animation: uf-run 1.4s linear infinite;
     }}
-    .uf-flow svg {{
-      width: 100%;
-      height: 300px;
-      display: block;
-    }}
-    .uf-node {{
-      fill: rgba(10,25,40,0.95);
-      stroke: rgba(255,255,255,0.12);
-      stroke-width: 1.5;
-      filter: drop-shadow(0 0 10px rgba(94,234,212,0.15));
-    }}
-    .uf-node-core {{
-      animation: uf-pulse {pulse:.2f}s ease-in-out infinite alternate;
+    .uf-progress-ring {{
+      transform: rotate(-90deg);
       transform-origin: center;
     }}
-    .uf-edge {{
-      fill: none;
-      stroke-linecap: round;
-      stroke-width: 4;
-      stroke-dasharray: 14 16;
-      animation: uf-flow 1.2s linear infinite;
-      opacity: 0.95;
-    }}
-    .uf-edge.a {{ stroke: rgba(94,234,212,0.88); }}
-    .uf-edge.b {{ stroke: rgba(34,211,238,0.76); animation-duration: 1.5s; }}
-    .uf-edge.c {{ stroke: rgba(245,158,11,0.68); animation-duration: 1.9s; }}
-    .uf-legend {{
-      display: grid;
-      gap: 6px;
-      margin-top: 10px;
-      color: var(--muted);
-      font-size: 12px;
-    }}
-    @keyframes uf-flow {{
-      from {{ stroke-dashoffset: 0; }}
-      to {{ stroke-dashoffset: -60; }}
-    }}
-    @keyframes uf-pulse {{
-      from {{ transform: scale(0.96); filter: drop-shadow(0 0 8px rgba(94,234,212,0.22)); }}
-      to {{ transform: scale(1.04); filter: drop-shadow(0 0 18px rgba(245,158,11,0.34)); }}
-    }}
+    .uf-cards {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }}
+    .uf-card {{ padding: 10px 12px; border-radius: 14px; background: rgba(255,255,255,0.03); border: 1px solid rgba(136,168,189,0.12); }}
+    .uf-card-label {{ color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.14em; margin-bottom: 5px; }}
+    .uf-card-value {{ font-size: 20px; font-weight: 700; }}
+    .uf-bars {{ display: grid; gap: 10px; margin-top: 12px; }}
+    .uf-bar-label {{ display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; margin-bottom: 4px; }}
+    .uf-bar {{ height: 10px; background: rgba(255,255,255,0.05); border-radius: 999px; overflow: hidden; }}
+    .uf-bar-fill {{ height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--mint), var(--cyan), var(--amber)); box-shadow: 0 0 16px rgba(103,232,249,0.35); }}
+    .uf-metrics {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }}
+    .uf-metric svg {{ width: 100%; height: 120px; display: block; }}
+    .uf-metric-label {{ color: var(--muted); font-size: 12px; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.14em; }}
+    .uf-foot {{ margin-top: 12px; color: var(--muted); font-size: 12px; display: grid; gap: 4px; }}
+    @keyframes uf-flow {{ from {{ stroke-dashoffset: 0; }} to {{ stroke-dashoffset: -52; }} }}
+    @keyframes uf-burst {{ from {{ transform: scale(0.96); }} to {{ transform: scale(1.04); }} }}
+    @keyframes uf-run {{ from {{ transform: translateX(0px); }} to {{ transform: translateX(520px); }} }}
   </style>
   <div class="uf-head">
     <div>
       <div class="uf-sub">{html.escape(label)}</div>
-      <div class="uf-title">Neural Flood Pulse</div>
+      <div class="uf-title">Training Signal Board</div>
     </div>
     <div class="uf-sub">Run {run_id}</div>
   </div>
   <div class="uf-grid">
-    <div class="uf-panel uf-flow">
+    <div class="uf-panel uf-topology">
       <svg viewBox="0 0 760 300" xmlns="http://www.w3.org/2000/svg">
-        <path class="uf-edge a" d="M110 80 C180 80, 190 70, 250 70" />
-        <path class="uf-edge b" d="M110 150 C180 150, 190 150, 250 150" />
-        <path class="uf-edge c" d="M110 220 C180 220, 190 230, 250 230" />
-        <path class="uf-edge a" d="M290 70 C360 70, 370 95, 430 110" />
-        <path class="uf-edge b" d="M290 150 C360 150, 370 150, 430 150" />
-        <path class="uf-edge c" d="M290 230 C360 230, 370 205, 430 190" />
-        <path class="uf-edge a" d="M470 110 C545 110, 560 90, 630 90" />
-        <path class="uf-edge b" d="M470 150 C545 150, 560 150, 630 150" />
-        <path class="uf-edge c" d="M470 190 C545 190, 560 210, 630 210" />
+        <path class="uf-edge train" d="M110 90 C180 90, 190 90, 250 90" />
+        <path class="uf-edge train" d="M110 150 C180 150, 190 150, 250 150" />
+        <path class="uf-edge train" d="M110 210 C180 210, 190 210, 250 210" />
+        <path class="uf-edge train" d="M290 90 C360 90, 370 110, 430 120" />
+        <path class="uf-edge train" d="M290 150 C360 150, 370 150, 430 150" />
+        <path class="uf-edge train" d="M290 210 C360 210, 370 190, 430 180" />
+        <path class="uf-edge {('val' if phase == 'VAL' else 'train')}" d="M470 120 C545 120, 560 95, 635 95" />
+        <path class="uf-edge {('val' if phase == 'VAL' else 'train')}" d="M470 150 C545 150, 560 150, 635 150" />
+        <path class="uf-edge {('val' if phase == 'VAL' else 'train')}" d="M470 180 C545 180, 560 205, 635 205" />
 
-        <g class="uf-node-core">
-          <circle class="uf-node" cx="90" cy="80" r="22"/><circle class="uf-node" cx="90" cy="150" r="22"/><circle class="uf-node" cx="90" cy="220" r="22"/>
-          <circle class="uf-node" cx="270" cy="70" r="22"/><circle class="uf-node" cx="270" cy="150" r="22"/><circle class="uf-node" cx="270" cy="230" r="22"/>
-          <circle class="uf-node" cx="450" cy="110" r="22"/><circle class="uf-node" cx="450" cy="150" r="22"/><circle class="uf-node" cx="450" cy="190" r="22"/>
-          <circle class="uf-node" cx="660" cy="90" r="22"/><circle class="uf-node" cx="660" cy="150" r="22"/><circle class="uf-node" cx="660" cy="210" r="22"/>
+        <g class="uf-burst">
+          <circle class="uf-node active" cx="90" cy="90" r="20"/><circle class="uf-node active" cx="90" cy="150" r="20"/><circle class="uf-node active" cx="90" cy="210" r="20"/>
+          <circle class="uf-node active" cx="270" cy="90" r="20"/><circle class="uf-node active" cx="270" cy="150" r="20"/><circle class="uf-node active" cx="270" cy="210" r="20"/>
+          <circle class="uf-node active" cx="450" cy="120" r="20"/><circle class="uf-node active" cx="450" cy="150" r="20"/><circle class="uf-node active" cx="450" cy="180" r="20"/>
+          <circle class="uf-node active" cx="660" cy="95" r="20"/><circle class="uf-node active" cx="660" cy="150" r="20"/><circle class="uf-node active" cx="660" cy="205" r="20"/>
         </g>
-        <text x="64" y="36" fill="#8fb4cc" font-size="13" letter-spacing="2">INPUT</text>
-        <text x="228" y="36" fill="#8fb4cc" font-size="13" letter-spacing="2">SPATIAL</text>
-        <text x="410" y="36" fill="#8fb4cc" font-size="13" letter-spacing="2">TEMPORAL</text>
-        <text x="610" y="36" fill="#8fb4cc" font-size="13" letter-spacing="2">OUTPUT</text>
+
+        <g transform="translate(0,0)">
+          <circle class="uf-runner" cx="{batch_wave_x:.1f}" cy="{150 if phase == 'TRAIN' else 205}" r="8" fill="{('#67e8f9' if phase == 'TRAIN' else '#f59e0b')}"/>
+        </g>
+
+        <g transform="translate(680, 62)">
+          <circle cx="0" cy="0" r="54" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="10"/>
+          <circle class="uf-progress-ring" cx="0" cy="0" r="54" fill="none" stroke="#5eead4" stroke-width="10" stroke-linecap="round" stroke-dasharray="339.29" stroke-dashoffset="{progress_offset:.2f}"/>
+          <text x="0" y="-4" fill="#eef7ff" font-size="16" text-anchor="middle" font-weight="700">{epoch_number}</text>
+          <text x="0" y="16" fill="#88a8bd" font-size="10" text-anchor="middle">epoch progress</text>
+        </g>
+
+        <text x="62" y="38" fill="#88a8bd" font-size="13" letter-spacing="2">INPUT</text>
+        <text x="226" y="38" fill="#88a8bd" font-size="13" letter-spacing="2">GRAPH</text>
+        <text x="406" y="38" fill="#88a8bd" font-size="13" letter-spacing="2">TEMPORAL</text>
+        <text x="607" y="38" fill="#88a8bd" font-size="13" letter-spacing="2">HEADS</text>
       </svg>
-      <div class="uf-legend">
+      <div class="uf-foot">
         <div>Last event: <strong>{event_label}</strong></div>
         <div>Latest checkpoint: <strong>{checkpoint_label}</strong></div>
       </div>
     </div>
     <div class="uf-panel">
       <div class="uf-cards">{card_html}</div>
-      <div class="uf-meters">
+      <div class="uf-bars">
         <div>
-          <div class="uf-meter-label"><span>GPU Utilization</span><span>{gpu_util:.0f}%</span></div>
-          <div class="uf-meter"><div class="uf-fill" style="width:{gpu_util:.0f}%"></div></div>
+          <div class="uf-bar-label"><span>Batch Progress</span><span>{batch_progress * 100:.0f}%</span></div>
+          <div class="uf-bar"><div class="uf-bar-fill" style="width:{batch_progress * 100:.0f}%"></div></div>
         </div>
         <div>
-          <div class="uf-meter-label"><span>CPU Utilization</span><span>{cpu_util:.0f}%</span></div>
-          <div class="uf-meter"><div class="uf-fill" style="width:{cpu_util:.0f}%"></div></div>
+          <div class="uf-bar-label"><span>GPU Utilization</span><span>{gpu_util:.0f}%</span></div>
+          <div class="uf-bar"><div class="uf-bar-fill" style="width:{gpu_util:.0f}%"></div></div>
         </div>
         <div>
-          <div class="uf-meter-label"><span>RAM Utilization</span><span>{ram_percent:.0f}%</span></div>
-          <div class="uf-meter"><div class="uf-fill" style="width:{ram_percent:.0f}%"></div></div>
+          <div class="uf-bar-label"><span>CPU Utilization</span><span>{cpu_util:.0f}%</span></div>
+          <div class="uf-bar"><div class="uf-bar-fill" style="width:{cpu_util:.0f}%"></div></div>
         </div>
+        <div>
+          <div class="uf-bar-label"><span>RAM Utilization</span><span>{ram_percent:.0f}%</span></div>
+          <div class="uf-bar"><div class="uf-bar-fill" style="width:{ram_percent:.0f}%"></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="uf-panel" style="margin-top:16px;">
+    <div class="uf-metrics">
+      <div class="uf-metric">
+        <div class="uf-metric-label">Validation F1 Trend</div>
+        <svg viewBox="0 0 340 120" xmlns="http://www.w3.org/2000/svg">
+          <rect x="0" y="0" width="340" height="120" rx="16" fill="rgba(255,255,255,0.02)"/>
+          <path d="{f1_path}" fill="none" stroke="#5eead4" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div class="uf-metric">
+        <div class="uf-metric-label">Train Loss Trend</div>
+        <svg viewBox="0 0 340 120" xmlns="http://www.w3.org/2000/svg">
+          <rect x="0" y="0" width="340" height="120" rx="16" fill="rgba(255,255,255,0.02)"/>
+          <path d="{train_loss_path}" fill="none" stroke="#67e8f9" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div class="uf-metric">
+        <div class="uf-metric-label">Val Loss Trend</div>
+        <svg viewBox="0 0 340 120" xmlns="http://www.w3.org/2000/svg">
+          <rect x="0" y="0" width="340" height="120" rx="16" fill="rgba(255,255,255,0.02)"/>
+          <path d="{val_loss_path}" fill="none" stroke="#f59e0b" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
       </div>
     </div>
   </div>

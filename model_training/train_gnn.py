@@ -322,7 +322,7 @@ class FloodWindowDataset(torch.utils.data.Dataset):
 def train_epoch(model, loader, criterion, optimizer, x_static,
                 edge_index, edge_attr, device,
                 fold_idx=None, epoch_idx=None, total_epochs=None,
-                log_every_batches=25):
+                log_every_batches=25, progress_callback=None):
     model.train()
     total_loss = 0.0
     epoch_start = time.time()
@@ -368,6 +368,17 @@ def train_epoch(model, loader, criterion, optimizer, x_static,
                 f"avg_loss={avg_loss:.4f} elapsed={elapsed:.0f}s",
                 flush=True,
             )
+            if progress_callback is not None:
+                progress_callback({
+                    "phase": "train",
+                    "fold": fold_idx,
+                    "epoch": epoch_idx,
+                    "total_epochs": total_epochs,
+                    "batch_idx": batch_idx,
+                    "num_batches": num_batches,
+                    "avg_loss": avg_loss,
+                    "elapsed_seconds": elapsed,
+                })
 
     return total_loss / max(len(loader), 1)
 
@@ -376,7 +387,7 @@ def train_epoch(model, loader, criterion, optimizer, x_static,
 def eval_epoch(model, loader, criterion, x_static,
                edge_index, edge_attr, device,
                fold_idx=None, epoch_idx=None, total_epochs=None,
-               log_every_batches=25):
+               log_every_batches=25, progress_callback=None):
     model.eval()
     total_loss = 0.0
     all_preds, all_labels = [], []
@@ -418,6 +429,17 @@ def eval_epoch(model, loader, criterion, x_static,
                 f"avg_loss={avg_loss:.4f} elapsed={elapsed:.0f}s",
                 flush=True,
             )
+            if progress_callback is not None:
+                progress_callback({
+                    "phase": "val",
+                    "fold": fold_idx,
+                    "epoch": epoch_idx,
+                    "total_epochs": total_epochs,
+                    "batch_idx": batch_idx,
+                    "num_batches": num_batches,
+                    "avg_loss": avg_loss,
+                    "elapsed_seconds": elapsed,
+                })
 
     all_preds  = torch.cat(all_preds)
     all_labels = torch.cat(all_labels)
@@ -550,6 +572,14 @@ def main():
     print(f"💾 Final artifact dir: {exp_dir}", flush=True)
     print(f"♻️ Resume state dir: {resume_dir}", flush=True)
     print(f"🧱 Checkpoints dir: {checkpoints_dir}", flush=True)
+
+    def record_progress(payload):
+        append_jsonl(runtime_log_path, {
+            "event": "batch_progress",
+            "run_id": run_id,
+            "timestamp": utc_now_iso(),
+            **payload,
+        })
 
     X_static, hex_ids, feat_cols = load_static_features(data_dir, city)
     hex_weather_mapping = load_hex_weather_mapping(data_dir, city, hex_ids)
@@ -711,6 +741,7 @@ def main():
                         epoch_idx=epoch,
                         total_epochs=args.epochs,
                         log_every_batches=args.log_every_batches,
+                        progress_callback=record_progress,
                     )
                     scheduler.step()
 
@@ -721,6 +752,7 @@ def main():
                         epoch_idx=epoch,
                         total_epochs=args.epochs,
                         log_every_batches=args.log_every_batches,
+                        progress_callback=record_progress,
                     )
                     elapsed = time.time() - t0
                     break
