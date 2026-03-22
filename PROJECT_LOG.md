@@ -583,3 +583,13 @@
     - Stored dynamic fold tensors in `float16` and label tensors in `uint8`, then cast batches to `float32` only when moving them into the training step.
 - **Impact:** Step 55 now builds fold tensors through bounded NumPy arrays instead of high-overhead pandas reshapes, substantially reducing host-memory pressure during server training.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 58: Fix GCN Edge-Attribute Call Path in ST-GNN
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** After the tensor-build fixes, server training entered the model forward pass and failed in `SpatialBlock.forward(...)` with `TypeError: forward() got an unexpected keyword argument 'edge_attr'`. The current code was still passing `edge_attr=` into `GCNConv`, which only applies to the GAT path.
+- **Fixes Applied:**
+    - Updated `model_training/models.py` so `edge_attr` is only passed into `GATv2Conv` when `use_gat=True`.
+    - Left the `GCNConv` path as a plain `(x, edge_index)` call.
+- **Impact:** Default ST-GNN training with GCN now uses a valid PyG call signature and can proceed past the first spatial forward pass.
+- **Timestamp:** March 22, 2026

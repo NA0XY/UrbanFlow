@@ -54,14 +54,18 @@ class SpatialBlock(nn.Module):
         edge_index : (2, E)
         edge_attr  : (E, 1) – slope weights (optional)
         """
-        h = self.conv1(x, edge_index,
-                       edge_attr=edge_attr if self.use_gat else None)
+        if self.use_gat:
+            h = self.conv1(x, edge_index, edge_attr=edge_attr)
+        else:
+            h = self.conv1(x, edge_index)
         h = self.norm1(h)
         h = self.act(h)
         h = self.drop(h)
 
-        h = self.conv2(h, edge_index,
-                       edge_attr=edge_attr if self.use_gat else None)
+        if self.use_gat:
+            h = self.conv2(h, edge_index, edge_attr=edge_attr)
+        else:
+            h = self.conv2(h, edge_index)
         h = self.norm2(h)
         h = self.act(h)
         return h
