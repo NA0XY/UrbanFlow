@@ -682,3 +682,15 @@
     - Wired the dashboard to the training resume directory so it reflects live fold/epoch/checkpoint state from the append-only runtime log and resume metadata.
 - **Impact:** The server notebook now shows an actual animated neural-network-style dashboard during training instead of only textual logs and resource snapshots.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 67: Add Validation-F1 Early Stopping to Training
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The user wanted a practical speedup that did not require redesigning the full training/evaluation protocol. The best near-term lever was to stop each fold once validation F1 stopped improving instead of always running all 30 epochs.
+- **Fixes Applied:**
+    - Added `--early_stop_patience` and `--early_stop_min_delta` to `model_training/train_gnn.py`.
+    - Tracked `best_f1` and `stale_epochs` per fold, with stale-count reset only when validation F1 improves by more than the configured delta.
+    - Added early-stop events to the append-only training runtime log.
+    - Persisted early-stop state into checkpoints and resume state so restarted runs remain consistent.
+- **Impact:** Step 55 can now end unproductive epochs early on a fold-by-fold basis, reducing training time when validation F1 plateaus.
+- **Timestamp:** March 22, 2026

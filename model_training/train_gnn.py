@@ -472,6 +472,10 @@ def main():
                         help="Emit a plain-text progress line every N train/val batches")
     parser.add_argument("--min_batch_size", type=int, default=1,
                         help="Smallest batch size to fall back to after CUDA OOM")
+    parser.add_argument("--early_stop_patience", type=int, default=3,
+                        help="Stop a fold if validation F1 does not improve for this many epochs")
+    parser.add_argument("--early_stop_min_delta", type=float, default=1e-4,
+                        help="Minimum validation F1 improvement to reset early stopping patience")
     parser.add_argument("--no_resume", action="store_true",
                         help="Start a fresh run instead of resuming the latest checkpoint state")
     parser.add_argument("--smoke", action="store_true",
@@ -527,6 +531,8 @@ def main():
             "next_epoch": 1,
             "all_metrics": [],
             "batch_size": args.batch_size,
+            "best_f1": 0.0,
+            "stale_epochs": 0,
         }
         save_resume_state(resume_state_path, state)
 
@@ -670,6 +676,7 @@ def main():
         scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs)
 
         best_f1 = 0.0
+        stale_epochs = 0
         start_epoch = 1
         if fold_idx == resume_fold_idx and saved_state:
             checkpoint_path = checkpoints_dir / f"fold_{fold_idx + 1:02d}_epoch_{resume_epoch:03d}.pt"
@@ -679,6 +686,7 @@ def main():
                 optimizer.load_state_dict(checkpoint["optimizer_state"])
                 scheduler.load_state_dict(checkpoint["scheduler_state"])
                 best_f1 = float(checkpoint.get("best_f1", 0.0))
+                stale_epochs = int(checkpoint.get("stale_epochs", 0))
                 start_epoch = min(int(checkpoint.get("epoch", 0)) + 1, args.epochs)
                 print(
                     f"   ↪ Loaded checkpoint {checkpoint_path.name}; resuming at epoch {start_epoch}",
@@ -755,6 +763,8 @@ def main():
                         "next_epoch": epoch,
                         "all_metrics": all_metrics,
                         "batch_size": current_batch_size,
+                        "best_f1": best_f1,
+                        "stale_epochs": stale_epochs,
                     })
 
             print(
@@ -772,8 +782,12 @@ def main():
                 "f1": f"{val_metrics['f1']:.4f}"
             })
 
-            if val_metrics["f1"] > best_f1:
+            improved = val_metrics["f1"] > (best_f1 + args.early_stop_min_delta)
+            if improved:
                 best_f1 = val_metrics["f1"]
+                stale_epochs = 0
+            else:
+                stale_epochs += 1
 
             checkpoint_path = checkpoints_dir / f"fold_{fold_idx + 1:02d}_epoch_{epoch:03d}.pt"
             torch.save({
@@ -781,6 +795,7 @@ def main():
                 "fold_idx": fold_idx,
                 "epoch": epoch,
                 "best_f1": best_f1,
+                "stale_epochs": stale_epochs,
                 "model_state": model.state_dict(),
                 "optimizer_state": optimizer.state_dict(),
                 "scheduler_state": scheduler.state_dict(),
@@ -798,6 +813,8 @@ def main():
                 "next_epoch": epoch,
                 "all_metrics": all_metrics,
                 "batch_size": current_batch_size,
+                "best_f1": best_f1,
+                "stale_epochs": stale_epochs,
             }
             save_resume_state(resume_state_path, state)
             append_jsonl(runtime_log_path, {
@@ -815,6 +832,24 @@ def main():
                 "checkpoint_path": str(checkpoint_path),
             })
 
+            if stale_epochs >= args.early_stop_patience:
+                print(
+                    f"   [Fold {fold_idx+1}] Early stopping triggered after "
+                    f"{stale_epochs} stale epochs; best_f1={best_f1:.4f}",
+                    flush=True,
+                )
+                append_jsonl(runtime_log_path, {
+                    "event": "early_stop_triggered",
+                    "run_id": run_id,
+                    "timestamp": utc_now_iso(),
+                    "fold": fold_idx + 1,
+                    "epoch": epoch,
+                    "best_f1": best_f1,
+                    "stale_epochs": stale_epochs,
+                    "patience": args.early_stop_patience,
+                })
+                break
+
         val_metrics["fold"] = fold_idx + 1
         val_metrics["train_years"] = f"{train_years[0]}-{train_years[-1]}"
         val_metrics["val_years"]   = f"{val_years[0]}-{val_years[-1]}"
@@ -831,6 +866,8 @@ def main():
             "next_epoch": 1,
             "all_metrics": all_metrics,
             "batch_size": current_batch_size,
+            "best_f1": best_f1,
+            "stale_epochs": 0,
         })
         append_jsonl(runtime_log_path, {
             "event": "fold_completed",
@@ -881,6 +918,8 @@ def main():
         "next_epoch": 1,
         "all_metrics": all_metrics,
         "batch_size": current_batch_size if 'current_batch_size' in locals() else args.batch_size,
+        "best_f1": 0.0,
+        "stale_epochs": 0,
     })
     append_jsonl(runtime_log_path, {
         "event": "run_completed",
