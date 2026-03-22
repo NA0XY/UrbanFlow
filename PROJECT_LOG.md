@@ -628,3 +628,14 @@
     - Updated the matching Step 55 training command in `UrbanFlow_Colab_Master.ipynb` to use the same `--log_every_batches 5` setting.
 - **Impact:** Notebook-triggered training now emits progress lines five times more frequently by default, making long-running folds visibly active without needing manual command edits.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 62: Replace Per-Sample Training Loop with True Batched Forward Pass
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** Even with good GPU utilization, Step 55 was still slower than it should be because `train_epoch(...)` and `eval_epoch(...)` were looping over each sample inside every batch and calling the model one window at a time. That meant the configured `batch_size` mostly affected Python overhead rather than actual batched GPU execution.
+- **Fixes Applied:**
+    - Updated `model_training/models.py` so `UrbanFlowSTGNN.forward(...)` accepts either a single `(N, T, D)` window or a batched `(B, N, T, D)` tensor.
+    - Reworked graph-level pooling to handle batched windows correctly.
+    - Updated `model_training/train_gnn.py` so training and evaluation now call the model once per batch instead of iterating over `for b in range(B)`.
+- **Impact:** Step 55 now performs true batched forward/backward passes on the GPU, reducing Python overhead and improving training throughput relative to the previous per-sample loop.
+- **Timestamp:** March 22, 2026

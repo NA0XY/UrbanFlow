@@ -331,26 +331,20 @@ def train_epoch(model, loader, criterion, optimizer, x_static,
         x_dyn   = x_dyn.to(device=device, dtype=torch.float32)    # (B, T, N, D)
         y_flood = y_flood.to(device=device, dtype=torch.float32)  # (B, N)
 
-        B, T, N, D = x_dyn.shape
+        preds = model(
+            x_static,
+            x_dyn.permute(0, 2, 1, 3),   # (B, N, T, D)
+            edge_index,
+            edge_attr,
+        )
+        targets = {
+            "flood_label":  y_flood,
+            "hazard_mm":    torch.zeros_like(y_flood),  # placeholder
+            "risk_score":   torch.zeros_like(y_flood),
+            "graph_total":  y_flood.sum(dim=1),
+        }
 
-        # Flatten batch into graph nodes: treat each batch element separately
-        losses = []
-        for b in range(B):
-            preds = model(
-                x_static,
-                x_dyn[b].permute(1, 0, 2),   # (N, T, D)
-                edge_index,
-                edge_attr,
-            )
-            targets = {
-                "flood_label":  y_flood[b],
-                "hazard_mm":    torch.zeros_like(y_flood[b]),  # placeholder
-                "risk_score":   torch.zeros_like(y_flood[b]),
-                "graph_total":  y_flood[b].sum().unsqueeze(0),
-            }
-            losses.append(criterion(preds, targets))
-
-        loss = torch.stack(losses).mean()
+        loss = criterion(preds, targets)
         optimizer.zero_grad()
         loss.backward()
         nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
@@ -391,23 +385,21 @@ def eval_epoch(model, loader, criterion, x_static,
     for batch_idx, (x_dyn, y_flood) in enumerate(loader, start=1):
         x_dyn   = x_dyn.to(device=device, dtype=torch.float32)
         y_flood = y_flood.to(device=device, dtype=torch.float32)
-        B, T, N, D = x_dyn.shape
-        for b in range(B):
-            preds = model(
-                x_static,
-                x_dyn[b].permute(1, 0, 2),
-                edge_index,
-                edge_attr,
-            )
-            targets = {
-                "flood_label": y_flood[b],
-                "hazard_mm":   torch.zeros_like(y_flood[b]),
-                "risk_score":  torch.zeros_like(y_flood[b]),
-                "graph_total": y_flood[b].sum().unsqueeze(0),
-            }
-            total_loss += criterion(preds, targets).item()
-            all_preds.append(preds["flood_prob"].cpu())
-            all_labels.append(y_flood[b].cpu())
+        preds = model(
+            x_static,
+            x_dyn.permute(0, 2, 1, 3),
+            edge_index,
+            edge_attr,
+        )
+        targets = {
+            "flood_label": y_flood,
+            "hazard_mm":   torch.zeros_like(y_flood),
+            "risk_score":  torch.zeros_like(y_flood),
+            "graph_total": y_flood.sum(dim=1),
+        }
+        total_loss += criterion(preds, targets).item()
+        all_preds.append(preds["flood_prob"].reshape(-1).cpu())
+        all_labels.append(y_flood.reshape(-1).cpu())
 
         if (
             batch_idx == 1
