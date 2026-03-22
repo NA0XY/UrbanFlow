@@ -652,3 +652,13 @@
     - Logged OOM retries to the append-only training runtime log.
 - **Impact:** Step 55 can now adapt to VRAM limits dynamically and continue training instead of failing outright when the initial batch size is too aggressive.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 64: Stage Server Training Data Inside the Repo
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The server training notebook was staging fetched Drive data under `/tmp/urbanflow_local`, which made the local cache ephemeral and harder to inspect. The staging area needed to live inside the repo checkout instead.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Training_Server.ipynb` to use `REPO_DIR / 'local_stage'` as `LOCAL_STAGE`.
+    - Updated the notebook text and fallback path initialization to reflect the repo-local staging directory.
+- **Impact:** Server-side Drive fetches now persist inside the repository folder instead of `/tmp`, making staged training inputs easier to inspect and less vulnerable to temporary-directory cleanup.
+- **Timestamp:** March 22, 2026
