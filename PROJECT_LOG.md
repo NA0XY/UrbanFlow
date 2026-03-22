@@ -491,3 +491,18 @@
     - Added cleanup logic to uninstall those optional extension packages on older `glibc` systems, preventing a partially broken environment from continuing to emit extension import warnings.
 - **Impact:** The training notebook now provisions a stable PyG environment on older HPC/Jupyter servers by favoring the `torch_geometric` core path when binary extension wheels are not system-compatible.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 50: Notebook Heartbeats, Progress Streaming, and Resource Monitoring
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** Long-running install, fetch, sync, and training steps on the server notebook could appear stalled because subprocess output was intermittent or carriage-return based. Users also needed a quick way to see whether the CPU and GPU were actually being utilized during heavy work.
+- **Fixes Applied:**
+    - Added reusable notebook helpers in `UrbanFlow_Training_Server.ipynb` for:
+        - one-shot resource snapshots
+        - a live resource monitor panel
+        - streamed subprocess execution with periodic heartbeats
+    - Instrumented the venv install cell, `rclone` fetches, training execution, and sync-back steps to use the streamed command wrapper instead of silent `subprocess.run(...)` paths.
+    - Enabled `rclone` progress output (`--progress --stats=10s --stats-one-line`) so file transfers show live throughput instead of appearing frozen.
+    - Added CPU/RAM/GPU snapshots before and after long tasks, plus a live training monitor so GPU utilization and memory pressure are visible during model runs.
+- **Impact:** The server notebook now surfaces regular “still working” heartbeats and direct resource telemetry, making it much easier to distinguish genuine hangs from normal long-running work.
+- **Timestamp:** March 22, 2026
