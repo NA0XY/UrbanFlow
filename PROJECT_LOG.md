@@ -530,3 +530,13 @@
     - If the repo is dirty, the notebook now **skips auto-pull with a warning** instead of raising a `CalledProcessError`.
 - **Impact:** Interactive notebook execution no longer self-breaks just because the `.ipynb` file has local execution-state changes.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 53: Server Staging Path Fix for `data/`-Prefixed Fetches
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The server training notebook stages data into `LOCAL_DATA = /tmp/urbanflow_local/data`, but the `rclone` fetch list also used fully prefixed paths such as `data/raw/...` and `data/processed/...`. Joining those directly produced incorrect local destinations under `/tmp/urbanflow_local/data/data/...`.
+- **Fixes Applied:**
+    - Normalized fetched relative paths in `UrbanFlow_Training_Server.ipynb` so a leading `data/` prefix is stripped before joining onto `LOCAL_DATA`.
+    - Preserved the remote path format (`gdrive:UrbanFlow_Data/data/...`) while correcting the local destination to `/tmp/urbanflow_local/data/...`.
+- **Impact:** Server-side staging now lands files in the expected local paths used by the rest of the notebook and training pipeline.
+- **Timestamp:** March 22, 2026
