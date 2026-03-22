@@ -520,3 +520,13 @@
     - Added a fetch-time guard so the data staging cell now fails immediately with a clear message if `gdrive` is not configured, instead of failing later in a less obvious `rclone copy` call.
 - **Impact:** The notebook now separates “binary installed” from “remote configured,” reducing setup ambiguity on server environments.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 52: Dirty-Worktree Safe Notebook Startup
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The server training notebook was auto-running `git pull` from inside notebook cells. As soon as the notebook itself accumulated execution metadata or local edits, the repo became dirty and later cells crashed on pull conflicts against `UrbanFlow_Training_Server.ipynb`.
+- **Fixes Applied:**
+    - Updated the notebook’s `ensure_repo(...)` logic to check `git status --porcelain --untracked-files=no` before attempting a pull.
+    - If the repo is dirty, the notebook now **skips auto-pull with a warning** instead of raising a `CalledProcessError`.
+- **Impact:** Interactive notebook execution no longer self-breaks just because the `.ipynb` file has local execution-state changes.
+- **Timestamp:** March 22, 2026
