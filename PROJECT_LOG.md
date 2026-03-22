@@ -415,3 +415,32 @@
 *   **IMERG Integration (Step 37):** Fetch NASA GPM IMERG satellite rainfall via Google Earth Engine API for dual-source experimentation.
 *   **Multi-City Transfer:** Extend pipeline to Mumbai, Chennai, Delhi, Hyderabad using the config-driven architecture.
 *   **Deployment:** Serve trained model via FastAPI for real-time inference with the React + Mapbox frontend.
+
+---
+## Step 38-45: Multi-City Expansion, IMERG Hardening, Hazard Reliability, and Jupyter Server Stabilization
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** Bengaluru extraction exposed several production blockers: Google Earth Engine transport warnings, weather parquet schema mismatches, hazard-engine OOM kills during label generation, and unstable execution in the remote Jupyter training notebook. At the same time, the pipeline had to be generalized for Mumbai and for city-specific resumability.
+- **Config and Multi-City Notebook Updates:**
+    - Added **Mumbai** to `configs/cities.yaml` with a validated bounding box.
+    - Parameterized the notebooks around `TARGET_CITY` instead of hardcoded `bengaluru` strings.
+    - Switched notebook state files to **city-specific** paths so Mumbai and Bengaluru cannot accidentally share completion state.
+    - Updated notebook experiment commands and hazard-path expectations to use city-specific directories.
+    - Reworked the extraction notebooks so **IMERG is optional and deferred until after the first Open-Meteo baseline training run**, preventing IMERG download time from blocking initial model iteration.
+- **IMERG / GEE Reliability Hardening (Step 37):**
+    - Added explicit `httplib2.Http(timeout=...)` construction during Earth Engine initialization.
+    - Patched the `google_auth_httplib2` request path used during token refresh to suppress repeated per-request timeout warnings in long IMERG runs.
+    - Set an explicit Earth Engine request deadline and added the missing Earth Engine dependency to `requirements.txt`.
+    - Result: IMERG fetches now initialize with a transport aligned to the older httplib2-backed GEE client stack used in Colab and server runtimes.
+- **Hazard Engine Schema and Memory Fixes (Step 43):**
+    - Refactored `data_pipeline/hazard_engine.py` and `model_training/train_gnn.py` to correctly load the new **relational weather format** (`weather_nodes` + `hex_weather_mapping`) instead of assuming a flat weather matrix with direct `timestamp` / `hex_id` columns.
+    - Restored parquet index metadata safely, joined node-level weather to hexagons, and moved hazard outputs to **city-specific** directories under `data/hydrologic_components/{city}/{source}/`.
+    - Hardened dynamic matrix construction with numeric coercion, duplicate-safe `pivot_table(..., aggfunc='first')`, and a NumPy-based soil-moisture forward-fill path after pandas `fillna(..., method='ffill')` / `.ffill()` triggered compatibility failures.
+    - Parallelized hazard generation **by year** using `ProcessPoolExecutor`, with configurable worker count and conservative defaults for Colab memory budgets.
+    - Added append-only runtime logging to `hazard_runtime_log.jsonl`, then extended it with **run-specific logs** under `hazard_runtime_logs/` so every retry gets its own preserved execution trace without overwriting prior records.
+    - Replaced the label-generation overwrite pass with a **streaming Parquet batch writer**. This eliminated the final OOM / Code 137 failure that occurred after all yearly hazard parquets had already been generated.
+- **Training Notebook and Server Jupyter Fixes:**
+    - Repaired `UrbanFlow_Training_Server.ipynb` so it detects the current repo correctly on a Jupyter server instead of assuming a nested clone path.
+    - Fixed restart-sensitive cells that were breaking after `%pip` / kernel resets, including the `NameError: sys is not defined` path in the environment pre-flight cell.
+    - Corrected city-specific selective fetch paths for hazards and replaced the broken Drive sync cell with direct `rclone` copy operations.
+    - Added a **persistent virtual environment** at `.venvs/urbanflow-training-server` so the training notebook no longer reinstalls dependencies on every run. The notebook now caches installs using a lightweight stamp file and runs environment checks and training subprocesses through the venv interpreter.
+- **Timestamp:** March 22, 2026
