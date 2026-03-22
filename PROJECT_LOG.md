@@ -457,3 +457,14 @@
     - Switched the PyG install command to the official binary-only package set (`pyg_lib`, `torch_scatter`, `torch_sparse`, `torch_cluster`, `torch_spline_conv`, `torch_geometric`) so pip does not silently attempt expensive and failure-prone source builds when a matching wheel is available.
 - **Impact:** The server notebook now exposes a real venv-backed kernel to Jupyter and installs PyTorch Geometric using the correct prebuilt wheel channel for the actual Torch/CUDA combination.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 47: Env-Check Failure Visibility & UTF-8 Subprocess Hardening
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** After the venv and PyG wheel fixes, the remote Jupyter server still surfaced an opaque `CalledProcessError` in the notebook’s environment-check cell. The subprocess wrapper was hiding the real stderr, and server locales could still cause Unicode-heavy pipeline logs to fail noisily.
+- **Fixes Applied:**
+    - Hardened `utils/env_check.py` so library validation now catches **all import-time exceptions**, not only `ImportError`. This prevents the pre-flight runner from crashing outright when a dependency is installed but misconfigured at import time.
+    - Updated `UrbanFlow_Training_Server.ipynb` to launch the venv-backed env-check and training subprocesses with `PYTHONIOENCODING=utf-8` and `PYTHONUTF8=1`, making stdout/stderr handling deterministic on restrictive HPC/Jupyter locales.
+    - Removed the blind `check=True` failure mode from the env-check notebook wrapper and replaced it with explicit stdout/stderr printing plus a clearer runtime error when the subprocess exits non-zero.
+- **Impact:** The notebook now exposes the *actual* cause of environment failures instead of collapsing into an unreadable subprocess exception, and downstream training scripts inherit UTF-8-safe output settings.
+- **Timestamp:** March 22, 2026

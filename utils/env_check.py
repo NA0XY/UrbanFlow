@@ -85,8 +85,12 @@ def check_libraries() -> dict:
             mod = importlib.import_module(lib)
             ver = getattr(mod, "__version__", "unknown")
             results[lib] = {"ok": True, "version": ver}
-        except ImportError:
-            results[lib] = {"ok": False, "version": None}
+        except Exception as exc:
+            results[lib] = {
+                "ok": False,
+                "version": None,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
     return results
 
 
