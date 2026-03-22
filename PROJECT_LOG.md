@@ -605,3 +605,16 @@
     - Added an explicit per-epoch completion line with train loss, validation loss, precision, recall, and F1.
 - **Impact:** Step 55 now surfaces ongoing progress in a notebook-friendly way even when `tqdm` bars are not rendering well through the subprocess output stream.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 60: Add Resumable Server Training Checkpoints
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** Step 55 runs for hours on the server, and before this change an interruption meant the entire training job restarted from Fold 1. The pipeline needed checkpointing and resumable state to survive manual stops or transient server interruptions.
+- **Fixes Applied:**
+    - Added a stable resume directory under `data/experiments/model_outputs/{source}/_resume_{city}_{source}[_smoke]/`.
+    - Added append-only runtime logging to `training_runtime_log.jsonl` for run start, fold start, epoch checkpoint save, fold completion, and run completion events.
+    - Added `resume_state.json` tracking the active run ID, completed folds, last checkpointed epoch, config, and accumulated metrics.
+    - Added per-epoch checkpoints under `checkpoints/fold_XX_epoch_YYY.pt` containing model, optimizer, scheduler, best F1, and fold metadata.
+    - Added automatic resume behavior on rerun, plus `--no_resume` for forcing a fresh training run.
+- **Impact:** Stopping and rerunning Step 55 now resumes from the last saved fold/epoch checkpoint instead of losing the entire training run.
+- **Timestamp:** March 22, 2026

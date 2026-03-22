@@ -20,6 +20,8 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from datetime import datetime, timezone
+from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -37,6 +39,42 @@ sys.path.insert(0, str(REPO_ROOT / "model_training"))
 
 from config_utils import get_data_dir
 from models import UrbanFlowSTGNN, UrbanFlowLoss
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def append_jsonl(path: Path, record: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, default=str) + "\n")
+
+
+def build_resume_config(args) -> dict:
+    return {
+        "city": args.city.lower(),
+        "source": args.source,
+        "epochs": args.epochs,
+        "lr": args.lr,
+        "batch_size": args.batch_size,
+        "seq_len": args.seq_len,
+        "hidden": args.hidden,
+        "use_gat": bool(args.use_gat),
+        "smoke": bool(args.smoke),
+        "seed": args.seed,
+    }
+
+
+def save_resume_state(path: Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=2, default=str), encoding="utf-8")
+
+
+def load_resume_state(path: Path) -> Optional[dict]:
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
 
 # ──────────────── Reproducibility (Step 60) ────────────────
 
@@ -436,6 +474,8 @@ def main():
     parser.add_argument("--use_gat", action="store_true")
     parser.add_argument("--log_every_batches", type=int, default=25,
                         help="Emit a plain-text progress line every N train/val batches")
+    parser.add_argument("--no_resume", action="store_true",
+                        help="Start a fresh run instead of resuming the latest checkpoint state")
     parser.add_argument("--smoke", action="store_true",
                         help="Quick test with minimal data")
     parser.add_argument("--seed", type=int, default=42)
@@ -447,7 +487,61 @@ def main():
 
     city     = args.city.lower()
     data_dir = get_data_dir()
-    run_id   = f"{city}_{args.source}_{uuid.uuid4().hex[:8]}"
+    exp_root = data_dir / "experiments" / "model_outputs" / args.source
+    resume_name = f"{city}_{args.source}" + ("_smoke" if args.smoke else "")
+    resume_dir = exp_root / f"_resume_{resume_name}"
+    checkpoints_dir = resume_dir / "checkpoints"
+    resume_state_path = resume_dir / "resume_state.json"
+    runtime_log_path = resume_dir / "training_runtime_log.jsonl"
+    resume_config = build_resume_config(args)
+    saved_state = None if args.no_resume else load_resume_state(resume_state_path)
+
+    if (
+        saved_state
+        and saved_state.get("status") != "completed"
+        and saved_state.get("config") == resume_config
+    ):
+        run_id = saved_state["run_id"]
+        exp_dir = Path(saved_state["exp_dir"])
+        all_metrics = list(saved_state.get("all_metrics", []))
+        resume_fold_idx = int(saved_state.get("current_fold_idx", 0))
+        resume_epoch = int(saved_state.get("next_epoch", 1))
+        print(
+            f"♻️ Resuming run {run_id} from fold {resume_fold_idx + 1}, epoch {resume_epoch}",
+            flush=True,
+        )
+    else:
+        run_id = f"{city}_{args.source}_{uuid.uuid4().hex[:8]}"
+        exp_dir = exp_root / run_id
+        all_metrics = []
+        resume_fold_idx = 0
+        resume_epoch = 1
+        saved_state = None
+        resume_dir.mkdir(parents=True, exist_ok=True)
+        state = {
+            "run_id": run_id,
+            "exp_dir": str(exp_dir),
+            "status": "running",
+            "config": resume_config,
+            "created_at": utc_now_iso(),
+            "updated_at": utc_now_iso(),
+            "current_fold_idx": 0,
+            "next_epoch": 1,
+            "all_metrics": [],
+        }
+        save_resume_state(resume_state_path, state)
+
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    append_jsonl(runtime_log_path, {
+        "event": "run_started",
+        "run_id": run_id,
+        "timestamp": utc_now_iso(),
+        "resume": bool(saved_state),
+        "config": resume_config,
+        "exp_dir": str(exp_dir),
+    })
+
     X_static, hex_ids, feat_cols = load_static_features(data_dir, city)
     hex_weather_mapping = load_hex_weather_mapping(data_dir, city, hex_ids)
     edge_index, edge_attr = load_graph(data_dir, city, hex_ids=hex_ids)
@@ -483,13 +577,23 @@ def main():
     print(f"📊 Expanding-window splits: {len(splits)} folds")
 
     pbar_split = tqdm(splits, desc="Overall CV Progress", unit="fold")
-
-    all_metrics = []
     for fold_idx, (train_years, val_years) in enumerate(pbar_split):
+        if fold_idx < resume_fold_idx:
+            print(f"↪ Skipping completed fold {fold_idx + 1} from resumed state", flush=True)
+            continue
+
         print(f"\n{'='*50}")
         print(f"  FOLD {fold_idx+1}: Train {train_years[0]}-{train_years[-1]} "
               f"→ Val {val_years[0]}-{val_years[-1]}")
         print(f"{'='*50}")
+        append_jsonl(runtime_log_path, {
+            "event": "fold_started",
+            "run_id": run_id,
+            "timestamp": utc_now_iso(),
+            "fold": fold_idx + 1,
+            "train_years": train_years,
+            "val_years": val_years,
+        })
 
         # ── Load data for THIS fold only ──
         fold_years = list(train_years) + list(val_years)
@@ -556,7 +660,23 @@ def main():
         scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs)
 
         best_f1 = 0.0
-        pbar_epoch = tqdm(range(1, args.epochs + 1), desc=f"Fold {fold_idx+1}", unit="epoch", leave=False)
+        start_epoch = 1
+        if fold_idx == resume_fold_idx and saved_state:
+            checkpoint_path = checkpoints_dir / f"fold_{fold_idx + 1:02d}_epoch_{resume_epoch:03d}.pt"
+            if checkpoint_path.exists():
+                checkpoint = torch.load(checkpoint_path, map_location=device)
+                model.load_state_dict(checkpoint["model_state"])
+                optimizer.load_state_dict(checkpoint["optimizer_state"])
+                scheduler.load_state_dict(checkpoint["scheduler_state"])
+                best_f1 = float(checkpoint.get("best_f1", 0.0))
+                start_epoch = min(int(checkpoint.get("epoch", 0)) + 1, args.epochs)
+                print(
+                    f"   ↪ Loaded checkpoint {checkpoint_path.name}; resuming at epoch {start_epoch}",
+                    flush=True,
+                )
+            else:
+                start_epoch = max(1, resume_epoch)
+        pbar_epoch = tqdm(range(start_epoch, args.epochs + 1), desc=f"Fold {fold_idx+1}", unit="epoch", leave=False)
         for epoch in pbar_epoch:
             t0 = time.time()
             print(f"   [Fold {fold_idx+1}] Starting epoch {epoch}/{args.epochs}", flush=True)
@@ -598,11 +718,72 @@ def main():
             if val_metrics["f1"] > best_f1:
                 best_f1 = val_metrics["f1"]
 
+            checkpoint_path = checkpoints_dir / f"fold_{fold_idx + 1:02d}_epoch_{epoch:03d}.pt"
+            torch.save({
+                "run_id": run_id,
+                "fold_idx": fold_idx,
+                "epoch": epoch,
+                "best_f1": best_f1,
+                "model_state": model.state_dict(),
+                "optimizer_state": optimizer.state_dict(),
+                "scheduler_state": scheduler.state_dict(),
+                "val_metrics": val_metrics,
+                "train_loss": train_loss,
+            }, checkpoint_path)
+            state = {
+                "run_id": run_id,
+                "exp_dir": str(exp_dir),
+                "status": "running",
+                "config": resume_config,
+                "created_at": saved_state.get("created_at") if saved_state else utc_now_iso(),
+                "updated_at": utc_now_iso(),
+                "current_fold_idx": fold_idx,
+                "next_epoch": epoch,
+                "all_metrics": all_metrics,
+            }
+            save_resume_state(resume_state_path, state)
+            append_jsonl(runtime_log_path, {
+                "event": "epoch_checkpoint_saved",
+                "run_id": run_id,
+                "timestamp": utc_now_iso(),
+                "fold": fold_idx + 1,
+                "epoch": epoch,
+                "train_loss": train_loss,
+                "val_loss": val_metrics["loss"],
+                "precision": val_metrics["precision"],
+                "recall": val_metrics["recall"],
+                "f1": val_metrics["f1"],
+                "elapsed_seconds": elapsed,
+                "checkpoint_path": str(checkpoint_path),
+            })
+
         val_metrics["fold"] = fold_idx + 1
         val_metrics["train_years"] = f"{train_years[0]}-{train_years[-1]}"
         val_metrics["val_years"]   = f"{val_years[0]}-{val_years[-1]}"
         val_metrics["best_f1"]     = best_f1
         all_metrics.append(val_metrics)
+        save_resume_state(resume_state_path, {
+            "run_id": run_id,
+            "exp_dir": str(exp_dir),
+            "status": "running",
+            "config": resume_config,
+            "created_at": saved_state.get("created_at") if saved_state else utc_now_iso(),
+            "updated_at": utc_now_iso(),
+            "current_fold_idx": fold_idx + 1,
+            "next_epoch": 1,
+            "all_metrics": all_metrics,
+        })
+        append_jsonl(runtime_log_path, {
+            "event": "fold_completed",
+            "run_id": run_id,
+            "timestamp": utc_now_iso(),
+            "fold": fold_idx + 1,
+            "best_f1": best_f1,
+            "train_years": train_years,
+            "val_years": val_years,
+        })
+        saved_state = load_resume_state(resume_state_path)
+        resume_epoch = 1
 
         # ── Cleanup fold memory ──
         del train_ds, val_ds, train_loader, val_loader, dynamic_tensor, label_tensor
@@ -612,7 +793,6 @@ def main():
 
     # ── Export Artifacts (Step 61) ──
     print("\n💾 Exporting artifacts …")
-    exp_dir = data_dir / "experiments" / "model_outputs" / args.source / run_id
     exp_dir.mkdir(parents=True, exist_ok=True)
 
     # Model weights
@@ -626,10 +806,29 @@ def main():
     cfg_snap = vars(args)
     cfg_snap["run_id"]      = run_id
     cfg_snap["feature_cols"] = feat_cols
-    cfg_snap["num_hexes"]   = N
+    cfg_snap["num_hexes"]   = len(hex_ids)
     cfg_snap["device"]      = str(device)
     with open(exp_dir / "config_snapshot.yaml", "w") as f:
         yaml.dump(cfg_snap, f)
+
+    save_resume_state(resume_state_path, {
+        "run_id": run_id,
+        "exp_dir": str(exp_dir),
+        "status": "completed",
+        "config": resume_config,
+        "created_at": saved_state.get("created_at") if saved_state else utc_now_iso(),
+        "updated_at": utc_now_iso(),
+        "current_fold_idx": len(splits),
+        "next_epoch": 1,
+        "all_metrics": all_metrics,
+    })
+    append_jsonl(runtime_log_path, {
+        "event": "run_completed",
+        "run_id": run_id,
+        "timestamp": utc_now_iso(),
+        "exp_dir": str(exp_dir),
+        "num_folds": len(all_metrics),
+    })
 
     print(f"✅ Artifacts saved to: {exp_dir}")
     print("✅ Training complete.")
