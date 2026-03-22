@@ -593,3 +593,15 @@
     - Left the `GCNConv` path as a plain `(x, edge_index)` call.
 - **Impact:** Default ST-GNN training with GCN now uses a valid PyG call signature and can proceed past the first spatial forward pass.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 59: Add Plain-Text Training Progress Heartbeats
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** Even after training began using the GPU correctly, the notebook view still looked frozen for long stretches because `tqdm` carriage-return updates are not reliably visible through the server notebook's streamed subprocess capture. Users needed explicit lines showing that epochs and batches were progressing.
+- **Fixes Applied:**
+    - Added `--log_every_batches` to `model_training/train_gnn.py` with a default of `25`.
+    - Updated `train_epoch(...)` and `eval_epoch(...)` to emit plain stdout progress lines for the first batch, every N batches, and the final batch.
+    - Added fold-level summaries showing train/validation window counts, batch counts, and approximate fold tensor memory size.
+    - Added an explicit per-epoch completion line with train loss, validation loss, precision, recall, and F1.
+- **Impact:** Step 55 now surfaces ongoing progress in a notebook-friendly way even when `tqdm` bars are not rendering well through the subprocess output stream.
+- **Timestamp:** March 22, 2026

@@ -278,10 +278,18 @@ class FloodWindowDataset(torch.utils.data.Dataset):
 # ──────────────── Training Loop ────────────────
 
 def train_epoch(model, loader, criterion, optimizer, x_static,
-                edge_index, edge_attr, device):
+                edge_index, edge_attr, device,
+                fold_idx=None, epoch_idx=None, total_epochs=None,
+                log_every_batches=25):
     model.train()
     total_loss = 0.0
-    for x_dyn, y_flood in loader:
+    epoch_start = time.time()
+    num_batches = max(len(loader), 1)
+    x_static = x_static.to(device)
+    edge_index = edge_index.to(device)
+    edge_attr = edge_attr.to(device) if edge_attr is not None else None
+
+    for batch_idx, (x_dyn, y_flood) in enumerate(loader, start=1):
         x_dyn   = x_dyn.to(device=device, dtype=torch.float32)    # (B, T, N, D)
         y_flood = y_flood.to(device=device, dtype=torch.float32)  # (B, N)
 
@@ -291,10 +299,10 @@ def train_epoch(model, loader, criterion, optimizer, x_static,
         losses = []
         for b in range(B):
             preds = model(
-                x_static.to(device),
+                x_static,
                 x_dyn[b].permute(1, 0, 2),   # (N, T, D)
-                edge_index.to(device),
-                edge_attr.to(device) if edge_attr is not None else None,
+                edge_index,
+                edge_attr,
             )
             targets = {
                 "flood_label":  y_flood[b],
@@ -311,25 +319,47 @@ def train_epoch(model, loader, criterion, optimizer, x_static,
         optimizer.step()
         total_loss += loss.item()
 
+        if (
+            batch_idx == 1
+            or batch_idx % max(log_every_batches, 1) == 0
+            or batch_idx == num_batches
+        ):
+            prefix = f"   [Fold {fold_idx} | Epoch {epoch_idx}/{total_epochs}]"
+            avg_loss = total_loss / batch_idx
+            elapsed = time.time() - epoch_start
+            print(
+                f"{prefix} train batch {batch_idx}/{num_batches} "
+                f"avg_loss={avg_loss:.4f} elapsed={elapsed:.0f}s",
+                flush=True,
+            )
+
     return total_loss / max(len(loader), 1)
 
 
 @torch.no_grad()
 def eval_epoch(model, loader, criterion, x_static,
-               edge_index, edge_attr, device):
+               edge_index, edge_attr, device,
+               fold_idx=None, epoch_idx=None, total_epochs=None,
+               log_every_batches=25):
     model.eval()
     total_loss = 0.0
     all_preds, all_labels = [], []
-    for x_dyn, y_flood in loader:
+    eval_start = time.time()
+    num_batches = max(len(loader), 1)
+    x_static = x_static.to(device)
+    edge_index = edge_index.to(device)
+    edge_attr = edge_attr.to(device) if edge_attr is not None else None
+
+    for batch_idx, (x_dyn, y_flood) in enumerate(loader, start=1):
         x_dyn   = x_dyn.to(device=device, dtype=torch.float32)
         y_flood = y_flood.to(device=device, dtype=torch.float32)
         B, T, N, D = x_dyn.shape
         for b in range(B):
             preds = model(
-                x_static.to(device),
+                x_static,
                 x_dyn[b].permute(1, 0, 2),
-                edge_index.to(device),
-                edge_attr.to(device) if edge_attr is not None else None,
+                edge_index,
+                edge_attr,
             )
             targets = {
                 "flood_label": y_flood[b],
@@ -340,6 +370,20 @@ def eval_epoch(model, loader, criterion, x_static,
             total_loss += criterion(preds, targets).item()
             all_preds.append(preds["flood_prob"].cpu())
             all_labels.append(y_flood[b].cpu())
+
+        if (
+            batch_idx == 1
+            or batch_idx % max(log_every_batches, 1) == 0
+            or batch_idx == num_batches
+        ):
+            prefix = f"   [Fold {fold_idx} | Epoch {epoch_idx}/{total_epochs}]"
+            avg_loss = total_loss / batch_idx
+            elapsed = time.time() - eval_start
+            print(
+                f"{prefix} val batch {batch_idx}/{num_batches} "
+                f"avg_loss={avg_loss:.4f} elapsed={elapsed:.0f}s",
+                flush=True,
+            )
 
     all_preds  = torch.cat(all_preds)
     all_labels = torch.cat(all_labels)
@@ -390,6 +434,8 @@ def main():
     parser.add_argument("--seq_len", type=int, default=6)
     parser.add_argument("--hidden", type=int, default=128)
     parser.add_argument("--use_gat", action="store_true")
+    parser.add_argument("--log_every_batches", type=int, default=25,
+                        help="Emit a plain-text progress line every N train/val batches")
     parser.add_argument("--smoke", action="store_true",
                         help="Quick test with minimal data")
     parser.add_argument("--seed", type=int, default=42)
@@ -493,6 +539,17 @@ def main():
             val_ds, batch_size=args.batch_size, shuffle=False
         )
 
+        dyn_gb = (
+            dynamic_tensor.numel() * dynamic_tensor.element_size()
+            + label_tensor.numel() * label_tensor.element_size()
+        ) / (1024 ** 3)
+        print(
+            f"   Train windows: {len(train_ds):,} | Val windows: {len(val_ds):,} | "
+            f"Train batches: {len(train_loader):,} | Val batches: {len(val_loader):,} | "
+            f"Fold tensors: {dyn_gb:.2f} GB",
+            flush=True,
+        )
+
         # Reset model + optimizer each fold
         model.apply(lambda m: m.reset_parameters() if hasattr(m, "reset_parameters") else None)
         optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -502,17 +559,36 @@ def main():
         pbar_epoch = tqdm(range(1, args.epochs + 1), desc=f"Fold {fold_idx+1}", unit="epoch", leave=False)
         for epoch in pbar_epoch:
             t0 = time.time()
+            print(f"   [Fold {fold_idx+1}] Starting epoch {epoch}/{args.epochs}", flush=True)
             train_loss = train_epoch(
                 model, train_loader, criterion, optimizer,
                 X_static, edge_index, edge_attr, device,
+                fold_idx=fold_idx + 1,
+                epoch_idx=epoch,
+                total_epochs=args.epochs,
+                log_every_batches=args.log_every_batches,
             )
             scheduler.step()
 
             val_metrics = eval_epoch(
                 model, val_loader, criterion,
                 X_static, edge_index, edge_attr, device,
+                fold_idx=fold_idx + 1,
+                epoch_idx=epoch,
+                total_epochs=args.epochs,
+                log_every_batches=args.log_every_batches,
             )
             elapsed = time.time() - t0
+
+            print(
+                f"   [Fold {fold_idx+1}] Epoch {epoch}/{args.epochs} done "
+                f"in {elapsed:.0f}s | train_loss={train_loss:.4f} | "
+                f"val_loss={val_metrics['loss']:.4f} | "
+                f"precision={val_metrics['precision']:.4f} | "
+                f"recall={val_metrics['recall']:.4f} | "
+                f"f1={val_metrics['f1']:.4f}",
+                flush=True,
+            )
 
             pbar_epoch.set_postfix({
                 "loss": f"{train_loss:.4f}",
