@@ -560,3 +560,14 @@
     - Restored `UrbanFlowLoss()` initialization before fold training begins.
 - **Impact:** Step 55 can now build fold tensors with a valid hex ordering and a fully initialized model instead of failing before the first epoch.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 56: Make Training Graph Loader Compatible with Hex-ID Edge Schemas
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The next server training attempt failed immediately in `load_graph(...)` because the DEM edge parquet uses `source` and `target` H3 IDs, while the training loader expected pre-indexed `source_idx` and `target_idx` columns.
+- **Fixes Applied:**
+    - Updated `model_training/train_gnn.py` so `load_graph(...)` accepts either indexed edge columns (`source_idx`, `target_idx`) or raw H3 edge columns (`source`, `target`).
+    - Added conversion from H3 IDs to node indices using the static hex ordering from `load_static_features(...)`.
+    - Reordered initialization in `main()` so static hex IDs are available before graph edges are mapped to tensor indices.
+- **Impact:** Training is now compatible with the actual `build_surface_edges.py` output schema and can construct `edge_index` without requiring a separate reindexing step in stored parquet files.
+- **Timestamp:** March 22, 2026
