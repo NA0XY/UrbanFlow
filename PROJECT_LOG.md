@@ -571,3 +571,15 @@
     - Reordered initialization in `main()` so static hex IDs are available before graph edges are mapped to tensor indices.
 - **Impact:** Training is now compatible with the actual `build_surface_edges.py` output schema and can construct `edge_index` without requiring a separate reindexing step in stored parquet files.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 57: Reduce Training Fold Tensor Memory Pressure
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The first expanding-window training fold was being killed by the OS with exit code `-9` while building tensors. Peak RAM reached roughly 91 GB because the training loader expanded weather data to hex level and then repeatedly materialized large `pivot_table()` intermediates across multi-year folds.
+- **Fixes Applied:**
+    - Limited hazard parquet reads in `model_training/train_gnn.py` to the columns actually needed for labels: `timestamp`, `hex_id`, and `flood_label`.
+    - Stopped merging weather-node data out to hex level inside `load_dynamic_features(...)`.
+    - Added `load_hex_weather_mapping(...)` and direct index-based builders for dynamic tensors and label tensors, replacing the repeated `pivot_table()` path.
+    - Stored dynamic fold tensors in `float16` and label tensors in `uint8`, then cast batches to `float32` only when moving them into the training step.
+- **Impact:** Step 55 now builds fold tensors through bounded NumPy arrays instead of high-overhead pandas reshapes, substantially reducing host-memory pressure during server training.
+- **Timestamp:** March 22, 2026

@@ -134,7 +134,7 @@ def load_hazard_labels(data_dir: Path, city: str, source: str, years: list[int] 
 
     dfs = []
     for f in files:
-        dfs.append(pd.read_parquet(f))
+        dfs.append(pd.read_parquet(f, columns=["timestamp", "hex_id", "flood_label"]))
     df = pd.concat(dfs, ignore_index=True)
     df["timestamp"] = pd.to_datetime(df["timestamp"])
     return df
@@ -178,20 +178,72 @@ def load_dynamic_features(data_dir: Path, city: str, years: list[int] = None):
         df = _normalize_weather_frame(table.to_pandas())
         del table
 
-    if "hex_id" not in df.columns:
-        mapping_df = pd.read_parquet(
-            mapping_path,
-            columns=["hex_id", "weather_node_id"],
-        ).drop_duplicates(subset=["hex_id"])
-        df = mapping_df.merge(df, on="weather_node_id", how="left", copy=False)
-        df.drop(columns=["weather_node_id"], inplace=True, errors="ignore")
-        df.dropna(subset=["timestamp"], inplace=True)
-
     df["timestamp"] = pd.to_datetime(df["timestamp"])
     value_cols = [c for c in df.columns if c not in ("timestamp", "hex_id")]
     if value_cols:
         df[value_cols] = df[value_cols].apply(pd.to_numeric, errors="coerce")
     return df
+
+
+def load_hex_weather_mapping(data_dir: Path, city: str, hex_ids: list[str]) -> pd.DataFrame:
+    """Load hex->weather-node mapping aligned to the static hex ordering."""
+    mapping_path = (
+        data_dir / "processed" / city / "weather_high_res"
+        / f"{city}_hex_weather_mapping.parquet"
+    )
+    mapping_df = pd.read_parquet(
+        mapping_path,
+        columns=["hex_id", "weather_node_id"],
+    ).drop_duplicates(subset=["hex_id"])
+    return mapping_df.set_index("hex_id").reindex(hex_ids).reset_index()
+
+
+def build_dynamic_tensor(
+    dynamic_df: pd.DataFrame,
+    timestamps,
+    hex_ids: list[str],
+    mapping_df: pd.DataFrame,
+) -> tuple[torch.Tensor, list[str]]:
+    """Build (T, N, D) dynamic tensor without pandas pivot tables."""
+    dyn_cols = [c for c in dynamic_df.columns if c not in ("timestamp", "hex_id", "weather_node_id")]
+    T, N, D_dyn = len(timestamps), len(hex_ids), len(dyn_cols)
+    dynamic_np = np.zeros((T, N, D_dyn), dtype=np.float16)
+
+    ts_codes = pd.Categorical(dynamic_df["timestamp"], categories=timestamps, ordered=True).codes
+
+    if "hex_id" in dynamic_df.columns:
+        hex_codes = pd.Categorical(dynamic_df["hex_id"], categories=hex_ids, ordered=True).codes
+        valid_base = (ts_codes >= 0) & (hex_codes >= 0)
+        for i, col in enumerate(dyn_cols):
+            values = pd.to_numeric(dynamic_df[col], errors="coerce").fillna(0).to_numpy(dtype=np.float16)
+            valid = valid_base & np.isfinite(values)
+            dynamic_np[ts_codes[valid], hex_codes[valid], i] = values[valid]
+    else:
+        node_categories = pd.Index(mapping_df["weather_node_id"].dropna().unique())
+        node_codes = pd.Categorical(dynamic_df["weather_node_id"], categories=node_categories).codes
+        hex_node_codes = pd.Categorical(mapping_df["weather_node_id"], categories=node_categories).codes
+        valid_base = (ts_codes >= 0) & (node_codes >= 0)
+        valid_hex = hex_node_codes >= 0
+        for i, col in enumerate(dyn_cols):
+            values = pd.to_numeric(dynamic_df[col], errors="coerce").fillna(0).to_numpy(dtype=np.float16)
+            valid = valid_base & np.isfinite(values)
+            node_mat = np.zeros((T, len(node_categories)), dtype=np.float16)
+            node_mat[ts_codes[valid], node_codes[valid]] = values[valid]
+            dynamic_np[:, valid_hex, i] = node_mat[:, hex_node_codes[valid_hex]]
+
+    return torch.from_numpy(dynamic_np), dyn_cols
+
+
+def build_label_tensor(hazard_df: pd.DataFrame, timestamps, hex_ids: list[str]) -> torch.Tensor:
+    """Build (T, N) flood label tensor without pivot tables."""
+    T, N = len(timestamps), len(hex_ids)
+    labels_np = np.zeros((T, N), dtype=np.uint8)
+    ts_codes = pd.Categorical(hazard_df["timestamp"], categories=timestamps, ordered=True).codes
+    hex_codes = pd.Categorical(hazard_df["hex_id"], categories=hex_ids, ordered=True).codes
+    values = pd.to_numeric(hazard_df["flood_label"], errors="coerce").fillna(0).to_numpy(dtype=np.uint8)
+    valid = (ts_codes >= 0) & (hex_codes >= 0)
+    labels_np[ts_codes[valid], hex_codes[valid]] = values[valid]
+    return torch.from_numpy(labels_np)
 
 
 # ──────────────── Sliding Window Dataset ────────────────
@@ -230,8 +282,8 @@ def train_epoch(model, loader, criterion, optimizer, x_static,
     model.train()
     total_loss = 0.0
     for x_dyn, y_flood in loader:
-        x_dyn   = x_dyn.to(device)    # (B, T, N, D)
-        y_flood = y_flood.to(device)  # (B, N)
+        x_dyn   = x_dyn.to(device=device, dtype=torch.float32)    # (B, T, N, D)
+        y_flood = y_flood.to(device=device, dtype=torch.float32)  # (B, N)
 
         B, T, N, D = x_dyn.shape
 
@@ -269,8 +321,8 @@ def eval_epoch(model, loader, criterion, x_static,
     total_loss = 0.0
     all_preds, all_labels = [], []
     for x_dyn, y_flood in loader:
-        x_dyn   = x_dyn.to(device)
-        y_flood = y_flood.to(device)
+        x_dyn   = x_dyn.to(device=device, dtype=torch.float32)
+        y_flood = y_flood.to(device=device, dtype=torch.float32)
         B, T, N, D = x_dyn.shape
         for b in range(B):
             preds = model(
@@ -351,6 +403,7 @@ def main():
     data_dir = get_data_dir()
     run_id   = f"{city}_{args.source}_{uuid.uuid4().hex[:8]}"
     X_static, hex_ids, feat_cols = load_static_features(data_dir, city)
+    hex_weather_mapping = load_hex_weather_mapping(data_dir, city, hex_ids)
     edge_index, edge_attr = load_graph(data_dir, city, hex_ids=hex_ids)
 
     # ── Resolve years ──
@@ -366,7 +419,10 @@ def main():
     # ── Expanding Window CV (Step 60) ──
     splits = list(expanding_window_splits(ts_years))
     dynamic_probe = load_dynamic_features(data_dir, city, years=ts_years[:1])
-    dyn_cols = [c for c in dynamic_probe.columns if c not in ("timestamp", "hex_id")]
+    dyn_cols = [
+        c for c in dynamic_probe.columns
+        if c not in ("timestamp", "hex_id", "weather_node_id")
+    ]
     del dynamic_probe
     gc.collect()
 
@@ -403,41 +459,15 @@ def main():
             timestamps = timestamps[:200]
             print(f"   🔥 Smoke mode: using first {len(timestamps)} timesteps")
 
-        # Dynamic features → (T, N, D_dyn)
-        dyn_cols = [c for c in dynamic_df.columns if c not in ("timestamp", "hex_id")]
-        D_dyn, T, N = len(dyn_cols), len(timestamps), len(hex_ids)
-        dynamic_tensor = torch.zeros(T, N, D_dyn)
-
-        for i, col in enumerate(dyn_cols):
-            mat = (
-                dynamic_df.pivot_table(
-                    index="timestamp",
-                    columns="hex_id",
-                    values=col,
-                    aggfunc="first",
-                )
-                .reindex(index=timestamps, columns=hex_ids)
-                .fillna(0)
-                .to_numpy(dtype=np.float32)
-            )
-            dynamic_tensor[:, :, i] = torch.from_numpy(mat)
-            del mat
-
-        # Labels → (T, N)
-        label_mat = (
-            hazard_df.pivot_table(
-                index="timestamp",
-                columns="hex_id",
-                values="flood_label",
-                aggfunc="first",
-            )
-            .reindex(index=timestamps, columns=hex_ids)
-            .fillna(0)
-            .to_numpy(dtype=np.float32)
+        dynamic_tensor, dyn_cols = build_dynamic_tensor(
+            dynamic_df,
+            timestamps,
+            hex_ids,
+            hex_weather_mapping,
         )
-        label_tensor = torch.from_numpy(label_mat)
+        label_tensor = build_label_tensor(hazard_df, timestamps, hex_ids)
 
-        del hazard_df, dynamic_df, label_mat
+        del hazard_df, dynamic_df
         gc.collect()
 
         # ── Split masks ──
