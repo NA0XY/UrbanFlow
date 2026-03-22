@@ -618,3 +618,13 @@
     - Added automatic resume behavior on rerun, plus `--no_resume` for forcing a fresh training run.
 - **Impact:** Stopping and rerunning Step 55 now resumes from the last saved fold/epoch checkpoint instead of losing the entire training run.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 61: Increase Default Notebook Training Log Frequency
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** After adding plain-text batch and epoch progress logging to the training script, the notebook launch commands were still using the default `--log_every_batches 25`. For long folds, that still left multi-minute gaps between visible progress lines in the notebook.
+- **Fixes Applied:**
+    - Updated the Step 55 training command in `UrbanFlow_Training_Server.ipynb` to run with `--log_every_batches 5`.
+    - Updated the matching Step 55 training command in `UrbanFlow_Colab_Master.ipynb` to use the same `--log_every_batches 5` setting.
+- **Impact:** Notebook-triggered training now emits progress lines five times more frequently by default, making long-running folds visibly active without needing manual command edits.
+- **Timestamp:** March 22, 2026
