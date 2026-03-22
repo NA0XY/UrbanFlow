@@ -334,6 +334,8 @@ def main():
     city     = args.city.lower()
     data_dir = get_data_dir()
     run_id   = f"{city}_{args.source}_{uuid.uuid4().hex[:8]}"
+    edge_index, edge_attr = load_graph(data_dir, city)
+    X_static, hex_ids, feat_cols = load_static_features(data_dir, city)
 
     # ── Resolve years ──
     weather_path = (data_dir / "processed" / city / "weather_high_res"
@@ -347,6 +349,19 @@ def main():
 
     # ── Expanding Window CV (Step 60) ──
     splits = list(expanding_window_splits(ts_years))
+    dynamic_probe = load_dynamic_features(data_dir, city, years=ts_years[:1])
+    dyn_cols = [c for c in dynamic_probe.columns if c not in ("timestamp", "hex_id")]
+    del dynamic_probe
+    gc.collect()
+
+    model = UrbanFlowSTGNN(
+        static_dim=X_static.shape[1],
+        dynamic_dim=len(dyn_cols),
+        hidden_dim=args.hidden,
+        seq_len=args.seq_len,
+        use_gat=args.use_gat,
+    ).to(device)
+    criterion = UrbanFlowLoss()
     print(f"📊 Expanding-window splits: {len(splits)} folds")
 
     pbar_split = tqdm(splits, desc="Overall CV Progress", unit="fold")

@@ -549,3 +549,14 @@
     - Added `data/processed/{city}/weather_high_res/{city}_hex_weather_mapping.parquet` to the staged fetch list in `UrbanFlow_Training_Server.ipynb`.
 - **Impact:** The server training notebook now stages the full relational weather input required by `load_dynamic_features(...)` instead of failing at the first fold with a `FileNotFoundError`.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 55: Restore Base Graph and Model Initialization in Training Script
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The server training run reached the tensor-construction phase and failed with `NameError: name 'hex_ids' is not defined`. The expanding-window CV refactor had left the per-fold tensor build path intact, but the base initialization for graph structure, static features, and model dimensions was no longer executed before the loop.
+- **Fixes Applied:**
+    - Restored loading of `edge_index`, `edge_attr`, `X_static`, `hex_ids`, and `feat_cols` near the start of `main()` in `model_training/train_gnn.py`.
+    - Added a dynamic-feature probe before CV starts so `UrbanFlowSTGNN` can be initialized with the correct `dynamic_dim`.
+    - Restored `UrbanFlowLoss()` initialization before fold training begins.
+- **Impact:** Step 55 can now build fold tensors with a valid hex ordering and a fully initialized model instead of failing before the first epoch.
+- **Timestamp:** March 22, 2026
