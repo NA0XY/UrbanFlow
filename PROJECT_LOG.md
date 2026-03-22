@@ -662,3 +662,12 @@
     - Updated the notebook text and fallback path initialization to reflect the repo-local staging directory.
 - **Impact:** Server-side Drive fetches now persist inside the repository folder instead of `/tmp`, making staged training inputs easier to inspect and less vulnerable to temporary-directory cleanup.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 65: Surface Repo-Local Training State Paths in Logs
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** After moving server staging into the repo, training artifacts were already being written under `LOCAL_DATA` via `DATA_ROOT`, but that was not obvious from the training logs. Users needed explicit confirmation that checkpoints and resume state were not being written to `/tmp`.
+- **Fixes Applied:**
+    - Updated `model_training/train_gnn.py` to print the resolved training data root, final artifact directory, resume-state directory, and checkpoint directory at startup.
+- **Impact:** Step 55 now shows exactly where checkpoints and resume state are being written, making it clear in the server logs that they live under repo-local staged data rather than temporary storage.
+- **Timestamp:** March 22, 2026

@@ -540,6 +540,10 @@ def main():
         "config": resume_config,
         "exp_dir": str(exp_dir),
     })
+    print(f"📂 Training data root: {data_dir}", flush=True)
+    print(f"💾 Final artifact dir: {exp_dir}", flush=True)
+    print(f"♻️ Resume state dir: {resume_dir}", flush=True)
+    print(f"🧱 Checkpoints dir: {checkpoints_dir}", flush=True)
 
     X_static, hex_ids, feat_cols = load_static_features(data_dir, city)
     hex_weather_mapping = load_hex_weather_mapping(data_dir, city, hex_ids)
