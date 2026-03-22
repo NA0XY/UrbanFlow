@@ -671,3 +671,14 @@
     - Updated `model_training/train_gnn.py` to print the resolved training data root, final artifact directory, resume-state directory, and checkpoint directory at startup.
 - **Impact:** Step 55 now shows exactly where checkpoints and resume state are being written, making it clear in the server logs that they live under repo-local staged data rather than temporary storage.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 66: Add Live Animated Training Dashboard to Server Notebook
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** Step 55 had become technically stable and observable through logs, but the user wanted something more visual and engaging to watch while long training runs were in progress.
+- **Fixes Applied:**
+    - Added `utils/training_viz.py` to render an animated HTML/SVG "Neural Flood Pulse" dashboard.
+    - Updated `UrbanFlow_Training_Server.ipynb` to import the dashboard helpers and start a live training panel alongside the resource monitor during Step 55.
+    - Wired the dashboard to the training resume directory so it reflects live fold/epoch/checkpoint state from the append-only runtime log and resume metadata.
+- **Impact:** The server notebook now shows an actual animated neural-network-style dashboard during training instead of only textual logs and resource snapshots.
+- **Timestamp:** March 22, 2026
