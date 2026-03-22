@@ -51,6 +51,10 @@ def append_jsonl(path: Path, record: dict) -> None:
         f.write(json.dumps(record, default=str) + "\n")
 
 
+def is_cuda_oom(exc: BaseException) -> bool:
+    return isinstance(exc, torch.OutOfMemoryError) or "out of memory" in str(exc).lower()
+
+
 def build_resume_config(args) -> dict:
     return {
         "city": args.city.lower(),
@@ -466,6 +470,8 @@ def main():
     parser.add_argument("--use_gat", action="store_true")
     parser.add_argument("--log_every_batches", type=int, default=25,
                         help="Emit a plain-text progress line every N train/val batches")
+    parser.add_argument("--min_batch_size", type=int, default=1,
+                        help="Smallest batch size to fall back to after CUDA OOM")
     parser.add_argument("--no_resume", action="store_true",
                         help="Start a fresh run instead of resuming the latest checkpoint state")
     parser.add_argument("--smoke", action="store_true",
@@ -520,6 +526,7 @@ def main():
             "current_fold_idx": 0,
             "next_epoch": 1,
             "all_metrics": [],
+            "batch_size": args.batch_size,
         }
         save_resume_state(resume_state_path, state)
 
@@ -628,12 +635,19 @@ def main():
             print("  ⚠️ Insufficient data for this fold, skipping.")
             continue
 
-        train_loader = torch.utils.data.DataLoader(
-            train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True
-        )
-        val_loader = torch.utils.data.DataLoader(
-            val_ds, batch_size=args.batch_size, shuffle=False
-        )
+        current_batch_size = int(saved_state.get("batch_size", args.batch_size)) if saved_state else args.batch_size
+        current_batch_size = max(args.min_batch_size, current_batch_size)
+
+        def make_loaders(batch_size: int):
+            train_loader_local = torch.utils.data.DataLoader(
+                train_ds, batch_size=batch_size, shuffle=True, drop_last=True
+            )
+            val_loader_local = torch.utils.data.DataLoader(
+                val_ds, batch_size=batch_size, shuffle=False
+            )
+            return train_loader_local, val_loader_local
+
+        train_loader, val_loader = make_loaders(current_batch_size)
 
         dyn_gb = (
             dynamic_tensor.numel() * dynamic_tensor.element_size()
@@ -642,7 +656,7 @@ def main():
         print(
             f"   Train windows: {len(train_ds):,} | Val windows: {len(val_ds):,} | "
             f"Train batches: {len(train_loader):,} | Val batches: {len(val_loader):,} | "
-            f"Fold tensors: {dyn_gb:.2f} GB",
+            f"Fold tensors: {dyn_gb:.2f} GB | Batch size: {current_batch_size}",
             flush=True,
         )
 
@@ -670,27 +684,74 @@ def main():
                 start_epoch = max(1, resume_epoch)
         pbar_epoch = tqdm(range(start_epoch, args.epochs + 1), desc=f"Fold {fold_idx+1}", unit="epoch", leave=False)
         for epoch in pbar_epoch:
-            t0 = time.time()
-            print(f"   [Fold {fold_idx+1}] Starting epoch {epoch}/{args.epochs}", flush=True)
-            train_loss = train_epoch(
-                model, train_loader, criterion, optimizer,
-                X_static, edge_index, edge_attr, device,
-                fold_idx=fold_idx + 1,
-                epoch_idx=epoch,
-                total_epochs=args.epochs,
-                log_every_batches=args.log_every_batches,
-            )
-            scheduler.step()
+            while True:
+                t0 = time.time()
+                print(
+                    f"   [Fold {fold_idx+1}] Starting epoch {epoch}/{args.epochs} "
+                    f"with batch_size={current_batch_size}",
+                    flush=True,
+                )
+                try:
+                    train_loss = train_epoch(
+                        model, train_loader, criterion, optimizer,
+                        X_static, edge_index, edge_attr, device,
+                        fold_idx=fold_idx + 1,
+                        epoch_idx=epoch,
+                        total_epochs=args.epochs,
+                        log_every_batches=args.log_every_batches,
+                    )
+                    scheduler.step()
 
-            val_metrics = eval_epoch(
-                model, val_loader, criterion,
-                X_static, edge_index, edge_attr, device,
-                fold_idx=fold_idx + 1,
-                epoch_idx=epoch,
-                total_epochs=args.epochs,
-                log_every_batches=args.log_every_batches,
-            )
-            elapsed = time.time() - t0
+                    val_metrics = eval_epoch(
+                        model, val_loader, criterion,
+                        X_static, edge_index, edge_attr, device,
+                        fold_idx=fold_idx + 1,
+                        epoch_idx=epoch,
+                        total_epochs=args.epochs,
+                        log_every_batches=args.log_every_batches,
+                    )
+                    elapsed = time.time() - t0
+                    break
+                except Exception as exc:
+                    if not is_cuda_oom(exc):
+                        raise
+                    if current_batch_size <= args.min_batch_size:
+                        raise
+                    new_batch_size = max(args.min_batch_size, current_batch_size // 2)
+                    if new_batch_size == current_batch_size:
+                        raise
+                    print(
+                        f"   [Fold {fold_idx+1}] CUDA OOM at epoch {epoch}; "
+                        f"reducing batch size {current_batch_size} -> {new_batch_size} and retrying",
+                        flush=True,
+                    )
+                    append_jsonl(runtime_log_path, {
+                        "event": "cuda_oom_retry",
+                        "run_id": run_id,
+                        "timestamp": utc_now_iso(),
+                        "fold": fold_idx + 1,
+                        "epoch": epoch,
+                        "old_batch_size": current_batch_size,
+                        "new_batch_size": new_batch_size,
+                        "error": str(exc),
+                    })
+                    current_batch_size = new_batch_size
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    gc.collect()
+                    train_loader, val_loader = make_loaders(current_batch_size)
+                    save_resume_state(resume_state_path, {
+                        "run_id": run_id,
+                        "exp_dir": str(exp_dir),
+                        "status": "running",
+                        "config": resume_config,
+                        "created_at": saved_state.get("created_at") if saved_state else utc_now_iso(),
+                        "updated_at": utc_now_iso(),
+                        "current_fold_idx": fold_idx,
+                        "next_epoch": epoch,
+                        "all_metrics": all_metrics,
+                        "batch_size": current_batch_size,
+                    })
 
             print(
                 f"   [Fold {fold_idx+1}] Epoch {epoch}/{args.epochs} done "
@@ -732,6 +793,7 @@ def main():
                 "current_fold_idx": fold_idx,
                 "next_epoch": epoch,
                 "all_metrics": all_metrics,
+                "batch_size": current_batch_size,
             }
             save_resume_state(resume_state_path, state)
             append_jsonl(runtime_log_path, {
@@ -764,6 +826,7 @@ def main():
             "current_fold_idx": fold_idx + 1,
             "next_epoch": 1,
             "all_metrics": all_metrics,
+            "batch_size": current_batch_size,
         })
         append_jsonl(runtime_log_path, {
             "event": "fold_completed",
@@ -813,6 +876,7 @@ def main():
         "current_fold_idx": len(splits),
         "next_epoch": 1,
         "all_metrics": all_metrics,
+        "batch_size": current_batch_size if 'current_batch_size' in locals() else args.batch_size,
     })
     append_jsonl(runtime_log_path, {
         "event": "run_completed",

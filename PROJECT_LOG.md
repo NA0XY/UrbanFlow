@@ -639,3 +639,16 @@
     - Updated `model_training/train_gnn.py` so training and evaluation now call the model once per batch instead of iterating over `for b in range(B)`.
 - **Impact:** Step 55 now performs true batched forward/backward passes on the GPU, reducing Python overhead and improving training throughput relative to the previous per-sample loop.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 63: Add Automatic CUDA OOM Batch-Size Backoff
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** After enabling true batched forward passes, the default `batch_size=16` exceeded available VRAM for the Bengaluru graph on the V100 and training failed during backpropagation with a CUDA OOM. The server needed to recover automatically rather than aborting the whole run.
+- **Fixes Applied:**
+    - Added CUDA OOM detection in `model_training/train_gnn.py`.
+    - Added automatic batch-size backoff within an epoch: on OOM, the script halves the batch size, clears CUDA cache, rebuilds dataloaders, and retries the same epoch.
+    - Added `--min_batch_size` to cap how far the fallback can shrink.
+    - Persisted the effective batch size into resume state so reruns continue with the last stable batch size.
+    - Logged OOM retries to the append-only training runtime log.
+- **Impact:** Step 55 can now adapt to VRAM limits dynamically and continue training instead of failing outright when the initial batch size is too aggressive.
+- **Timestamp:** March 22, 2026
