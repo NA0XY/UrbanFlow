@@ -15,6 +15,7 @@ Every public method resolves to an *absolute* path and raises
 import os
 import sys
 from pathlib import Path
+from typing import Optional, Union
 
 
 class PathGuardError(RuntimeError):
@@ -24,7 +25,7 @@ class PathGuardError(RuntimeError):
 class PathGuard:
     """Singleton-style path validator bound to one allowed root."""
 
-    def __init__(self, allowed_root: Path | str | None = None):
+    def __init__(self, allowed_root: Optional[Union[Path, str]] = None):
         if allowed_root is not None:
             self._root = Path(allowed_root).resolve()
         elif self._is_cloud():
@@ -80,10 +81,10 @@ class PathGuard:
 
 
 # ──────────────── convenience singleton ────────────────
-_guard: PathGuard | None = None
+_guard: Optional[PathGuard] = None
 
 
-def get_guard(allowed_root: Path | str | None = None) -> PathGuard:
+def get_guard(allowed_root: Optional[Union[Path, str]] = None) -> PathGuard:
     """Return (and lazily create) the project-wide PathGuard instance."""
     global _guard
     if _guard is None:

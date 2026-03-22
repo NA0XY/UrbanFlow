@@ -15,6 +15,7 @@ import sys
 import importlib
 import platform
 from pathlib import Path
+from typing import Optional, Union
 
 import yaml
 
@@ -94,7 +95,7 @@ def check_libraries() -> dict:
     return results
 
 
-def load_smoke_mode(config_path: Path | str | None = None) -> bool:
+def load_smoke_mode(config_path: Optional[Union[Path, str]] = None) -> bool:
     """Read smoke_mode flag from cities.yaml (default: False)."""
     if config_path is None:
         # Resolve relative to this file → repo root / configs
@@ -107,7 +108,7 @@ def load_smoke_mode(config_path: Path | str | None = None) -> bool:
         return False
 
 
-def temporal_range(config_path: Path | str | None = None):
+def temporal_range(config_path: Optional[Union[Path, str]] = None):
     """Return (start, end) date strings respecting smoke mode."""
     if load_smoke_mode(config_path):
         return SMOKE_START, SMOKE_END
@@ -116,7 +117,7 @@ def temporal_range(config_path: Path | str | None = None):
 
 # ──────────────── Pretty-print runner ────────────────
 
-def run_all(config_path: Path | str | None = None) -> dict:
+def run_all(config_path: Optional[Union[Path, str]] = None) -> dict:
     """Execute every check and print a nice summary."""
     report: dict = {}
 

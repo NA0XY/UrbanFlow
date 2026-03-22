@@ -35,6 +35,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
+from typing import Union
 
 import numpy as np
 import pandas as pd
@@ -166,7 +167,10 @@ def make_run_id() -> str:
     return pd.Timestamp.utcnow().strftime("%Y%m%dT%H%M%S%fZ")
 
 
-def append_runtime_record(log_paths: Path | list[Path] | tuple[Path, ...], record: dict) -> None:
+def append_runtime_record(
+    log_paths: Union[Path, list[Path], tuple[Path, ...]],
+    record: dict,
+) -> None:
     """Append a JSONL runtime record to one or more log files."""
     if isinstance(log_paths, Path):
         targets = [log_paths]

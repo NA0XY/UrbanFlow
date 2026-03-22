@@ -468,3 +468,13 @@
     - Removed the blind `check=True` failure mode from the env-check notebook wrapper and replaced it with explicit stdout/stderr printing plus a clearer runtime error when the subprocess exits non-zero.
 - **Impact:** The notebook now exposes the *actual* cause of environment failures instead of collapsing into an unreadable subprocess exception, and downstream training scripts inherit UTF-8-safe output settings.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 48: Python 3.9 Type-Annotation Compatibility Fix
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The remote Jupyter server venv is running **Python 3.9**, while several shared utility files had already been updated with Python 3.10-style union type syntax using `|`. This caused imports to fail immediately during notebook pre-flight execution, even before the actual logic ran.
+- **Fixes Applied:**
+    - Replaced `Path | str | None` and similar union annotations with `typing.Optional` / `typing.Union` in `utils/env_check.py`, `utils/path_manager.py`, and `data_pipeline/hazard_engine.py`.
+    - Preserved the underlying runtime behavior; this was a compatibility-only patch to unblock 3.9-based Jupyter and HPC environments.
+- **Impact:** Shared utilities and the hazard engine can now be imported correctly on both modern Colab runtimes and older Python 3.9 server environments.
+- **Timestamp:** March 22, 2026
