@@ -27,10 +27,15 @@ Usage
 """
 
 import argparse
+import concurrent.futures
 import gc
+import json
 import os
 import sys
+import time
+import traceback
 from pathlib import Path
+from typing import Union
 
 import numpy as np
 import pandas as pd
@@ -55,6 +60,7 @@ MAX_RESIDUAL_MM = 500.0
 
 # Flood label threshold — 95th percentile of residual_water column
 FLOOD_PERCENTILE = 0.95
+DEFAULT_MAX_WORKERS = max(1, min(2, os.cpu_count() or 1))
 
 
 # ──────────────── SCS-CN physics ────────────────
@@ -127,6 +133,56 @@ def compute_residual(runoff: np.ndarray,
     return residual, prev
 
 
+def forward_fill_nan_limit(matrix: np.ndarray, limit: int) -> np.ndarray:
+    """Forward-fill NaNs down each column up to a fixed gap length."""
+    filled = matrix.astype(np.float32, copy=True)
+    last_seen = np.full(filled.shape[1], np.nan, dtype=np.float32)
+    gap_len = np.zeros(filled.shape[1], dtype=np.int32)
+
+    for row_idx in range(filled.shape[0]):
+        row = filled[row_idx]
+        valid = ~np.isnan(row)
+
+        if valid.any():
+            last_seen[valid] = row[valid]
+            gap_len[valid] = 0
+
+        missing = ~valid
+        fillable = missing & ~np.isnan(last_seen) & (gap_len < limit)
+        if fillable.any():
+            row[fillable] = last_seen[fillable]
+
+        gap_len[missing] += 1
+
+    return filled
+
+
+def iso_utc_now() -> str:
+    """Return a UTC timestamp string for runtime logs."""
+    return pd.Timestamp.utcnow().isoformat()
+
+
+def make_run_id() -> str:
+    """Return a filesystem-safe runtime log identifier."""
+    return pd.Timestamp.utcnow().strftime("%Y%m%dT%H%M%S%fZ")
+
+
+def append_runtime_record(
+    log_paths: Union[Path, list[Path], tuple[Path, ...]],
+    record: dict,
+) -> None:
+    """Append a JSONL runtime record to one or more log files."""
+    if isinstance(log_paths, Path):
+        targets = [log_paths]
+    else:
+        targets = list(log_paths)
+
+    for log_path in targets:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=True) + "\n")
+
+
 def _normalize_weather_frame(df: pd.DataFrame) -> pd.DataFrame:
     """Restore parquet index levels like timestamp/weather_node_id as columns."""
     if "timestamp" in df.columns:
@@ -195,11 +251,17 @@ def process_year(
     output_dir: Path,
     source: str,
     decay: float = DEFAULT_DECAY_LAMBDA,
-):
+    show_progress: bool = True,
+) -> dict:
     """Process a single calendar year to produce hazard labels
     by chunking into months to keep RAM low.
     """
-    print(f"  ⚡ Processing {year} … ")
+    year_started_at = iso_utc_now()
+    year_started = time.perf_counter()
+    pid = os.getpid()
+
+    if show_progress:
+        print(f"  ⚡ Processing {year} … ")
 
     # Create temp directory for monthly shards
     temp_dir = output_dir / f".temp_{year}"
@@ -207,6 +269,8 @@ def process_year(
 
     prev_state = None
     all_months = range(1, 13)
+    month_timings = []
+    rows_written = 0
 
     # Parquet schema for hazard results
     hazard_schema = pa.schema([
@@ -216,10 +280,20 @@ def process_year(
         pa.field("residual_water_mm", pa.float32()),
     ])
 
-    pbar_month = tqdm(all_months, desc=f"       🗓  {year}", unit="month", leave=False)
+    month_iter = (
+        tqdm(all_months, desc=f"       🗓  {year}", unit="month", leave=False)
+        if show_progress else all_months
+    )
 
-    for month in pbar_month:
-        pbar_month.set_postfix({"month": f"{month:02d}"})
+    for month in month_iter:
+        month_started_at = iso_utc_now()
+        month_started = time.perf_counter()
+        month_record = {
+            "month": f"{month:02d}",
+            "started_at": month_started_at,
+        }
+        if show_progress:
+            month_iter.set_postfix({"month": f"{month:02d}"})
 
         # 1. Load only this month's weather via PyArrow filtering
         start_ts = pd.Timestamp(f"{year}-{month:02d}-01", tz="UTC")
@@ -231,11 +305,27 @@ def process_year(
         try:
             df = _load_hex_weather_slice(weather_path, mapping_path, start_ts, end_ts)
         except Exception as e:
-            print(f"skipped (error reading: {e})", flush=True)
+            month_record.update({
+                "status": "read_error",
+                "error": str(e),
+                "finished_at": iso_utc_now(),
+                "duration_seconds": round(time.perf_counter() - month_started, 3),
+            })
+            month_timings.append(month_record)
+            if show_progress:
+                print(f"skipped (error reading: {e})", flush=True)
             continue
 
         if df.empty:
-            print("no data, skipped.", flush=True)
+            month_record.update({
+                "status": "no_data",
+                "rows_written": 0,
+                "finished_at": iso_utc_now(),
+                "duration_seconds": round(time.perf_counter() - month_started, 3),
+            })
+            month_timings.append(month_record)
+            if show_progress:
+                print("no data, skipped.", flush=True)
             del df
             continue
 
@@ -262,7 +352,7 @@ def process_year(
         sm_col = "soil_moisture_0_to_7cm" if "soil_moisture_0_to_7cm" in df.columns else "soil_moisture"
         sm_df = df[["timestamp", "hex_id", sm_col]].copy()
         sm_df[sm_col] = pd.to_numeric(sm_df[sm_col], errors="coerce")
-        sm_mat = (
+        sm_pivot = (
             sm_df.pivot_table(
                 index="timestamp",
                 columns="hex_id",
@@ -270,10 +360,9 @@ def process_year(
                 aggfunc="first",
             )
             .reindex(index=ts_index, columns=hex_ids)
-            .ffill(limit=6)
-            .fillna(0.0)
-            .to_numpy(dtype=np.float32)
         )
+        sm_mat = forward_fill_nan_limit(sm_pivot.to_numpy(dtype=np.float32), limit=6)
+        np.nan_to_num(sm_mat, copy=False, nan=0.0)
 
         # 3. CN vector aligned to hex_ids
         cn_vec = cn_lookup.reindex(hex_ids).fillna(80).values.astype(np.float32)
@@ -290,13 +379,22 @@ def process_year(
             "runoff_mm": Q.ravel(),
             "residual_water_mm": W.ravel(),
         })
+        rows_written += len(out)
 
         month_path = temp_dir / f"hazard_{year}_{month:02d}.parquet"
         out.to_parquet(month_path, index=False, engine="pyarrow")
-        print(f"done ({len(out):,} rows)", flush=True)
+        month_record.update({
+            "status": "completed",
+            "rows_written": int(len(out)),
+            "finished_at": iso_utc_now(),
+            "duration_seconds": round(time.perf_counter() - month_started, 3),
+        })
+        month_timings.append(month_record)
+        if show_progress:
+            print(f"done ({len(out):,} rows)", flush=True)
 
         # 6. Aggressive cleanup
-        del df, precip_df, sm_df, precip_mat, sm_mat, S, Q, W, out
+        del df, precip_df, sm_df, sm_pivot, precip_mat, sm_mat, S, Q, W, out
         gc.collect()
 
     # 7. Final Stream-Merge for the year
@@ -304,10 +402,23 @@ def process_year(
     monthly_files = sorted(temp_dir.glob(f"hazard_{year}_*.parquet"))
 
     if not monthly_files:
-        print(f"  ⚠️  No hazard data produced for {year}.")
-        return
+        if show_progress:
+            print(f"  ⚠️  No hazard data produced for {year}.")
+        return {
+            "kind": "year",
+            "year": year,
+            "pid": pid,
+            "status": "no_data",
+            "rows_written": 0,
+            "month_timings": month_timings,
+            "started_at": year_started_at,
+            "finished_at": iso_utc_now(),
+            "duration_seconds": round(time.perf_counter() - year_started, 3),
+            "output_path": None,
+        }
 
-    print(f"    📦 Merging {len(monthly_files)} months into {out_path.name} … ", end="")
+    if show_progress:
+        print(f"    📦 Merging {len(monthly_files)} months into {out_path.name} … ", end="")
     writer = None
     for f in monthly_files:
         table = pq.read_table(f)
@@ -319,7 +430,20 @@ def process_year(
     if writer:
         writer.close()
     temp_dir.rmdir()
-    print("done.")
+    if show_progress:
+        print("done.")
+    return {
+        "kind": "year",
+        "year": year,
+        "pid": pid,
+        "status": "completed",
+        "rows_written": int(rows_written),
+        "month_timings": month_timings,
+        "started_at": year_started_at,
+        "finished_at": iso_utc_now(),
+        "duration_seconds": round(time.perf_counter() - year_started, 3),
+        "output_path": str(out_path),
+    }
 
 
 # ──────────────── Label generation (Step 48) ────────────────
@@ -374,13 +498,98 @@ def generate_labels(output_dir: Path):
 
     # Second pass: label & overwrite
     for f in files:
-        df = pd.read_parquet(f)
-        df["flood_label"] = (df["residual_water_mm"] >= threshold).astype(int)
-        df.to_parquet(f, index=False, engine="pyarrow")
-        flood_hours = df["flood_label"].sum()
+        pf = pq.ParquetFile(f)
+        base_fields = [
+            field for field in pf.schema_arrow
+            if field.name != "flood_label"
+        ]
+        output_schema = pa.schema(base_fields + [pa.field("flood_label", pa.int8())])
+        temp_path = f.with_name(f"{f.stem}.tmp.parquet")
+        if temp_path.exists():
+            temp_path.unlink()
+        writer = None
+        flood_hours = 0
+
+        try:
+            for batch in pf.iter_batches(batch_size=500_000):
+                df_batch = pa.Table.from_batches([batch]).to_pandas()
+                labels = (
+                    df_batch["residual_water_mm"].to_numpy(dtype=np.float32) >= threshold
+                ).astype(np.int8)
+                df_batch["flood_label"] = labels
+                flood_hours += int(labels.sum())
+
+                table = pa.Table.from_pandas(
+                    df_batch,
+                    schema=output_schema,
+                    preserve_index=False,
+                )
+                if writer is None:
+                    writer = pq.ParquetWriter(temp_path, output_schema, compression="snappy")
+                writer.write_table(table)
+
+                del df_batch, labels, table
+                gc.collect()
+        except Exception:
+            if temp_path.exists():
+                temp_path.unlink()
+            raise
+        finally:
+            if writer:
+                writer.close()
+
+        if writer is None:
+            print(f"    {f.name}: 0 flood-hours labelled")
+            gc.collect()
+            continue
+
+        temp_path.replace(f)
         print(f"    {f.name}: {flood_hours:,} flood-hours labelled")
-        del df
         gc.collect()
+
+
+def run_year_job(
+    weather_path: Path,
+    mapping_path: Path,
+    cn_lookup: pd.Series,
+    year: int,
+    output_dir: Path,
+    source: str,
+    decay: float,
+    show_progress: bool,
+) -> dict:
+    """Wrapper for sequential or process-based year execution with timing/error capture."""
+    started_at = iso_utc_now()
+    started = time.perf_counter()
+    try:
+        record = process_year(
+            weather_path=weather_path,
+            mapping_path=mapping_path,
+            cn_lookup=cn_lookup,
+            year=year,
+            output_dir=output_dir,
+            source=source,
+            decay=decay,
+            show_progress=show_progress,
+        )
+        record["started_at"] = started_at
+        record["finished_at"] = iso_utc_now()
+        record["duration_seconds"] = round(time.perf_counter() - started, 3)
+        return record
+    except Exception as exc:
+        return {
+            "kind": "year",
+            "year": year,
+            "pid": os.getpid(),
+            "status": "failed",
+            "rows_written": 0,
+            "month_timings": [],
+            "started_at": started_at,
+            "finished_at": iso_utc_now(),
+            "duration_seconds": round(time.perf_counter() - started, 3),
+            "error": str(exc),
+            "traceback": traceback.format_exc(),
+        }
 
 
 # ──────────────── CLI entry-point ────────────────
@@ -394,6 +603,8 @@ def main():
                         choices=["openmeteo", "imerg"])
     parser.add_argument("--decay", type=float, default=DEFAULT_DECAY_LAMBDA,
                         help="Residual water decay factor λ (default 0.75)")
+    parser.add_argument("--workers", type=int, default=DEFAULT_MAX_WORKERS,
+                        help="Number of parallel year workers (default: min(2, CPU count))")
     args = parser.parse_args()
 
     city = args.city.lower()
@@ -443,23 +654,165 @@ def main():
     # ── Output dir ──
     output_dir = data_dir / "hydrologic_components" / city / args.source
     output_dir.mkdir(parents=True, exist_ok=True)
+    runtime_log_path = output_dir / "hazard_runtime_log.jsonl"
+    runtime_log_dir = output_dir / "hazard_runtime_logs"
+    run_id = make_run_id()
+    run_log_path = runtime_log_dir / f"hazard_runtime_{run_id}.jsonl"
+    runtime_log_paths = [runtime_log_path, run_log_path]
+    run_started_at = iso_utc_now()
+    run_started = time.perf_counter()
 
     # ── Year-by-year processing ──
     print(f"🗓  Years to process: {years[0]} → {years[-1]}  ({len(years)} years)")
+    append_runtime_record(runtime_log_paths, {
+        "kind": "run_start",
+        "city": city,
+        "source": args.source,
+        "run_id": run_id,
+        "workers": max(1, args.workers),
+        "started_at": run_started_at,
+    })
 
+    years_to_process = []
     for y in years:
         out_path = output_dir / f"hazard_{y}.parquet"
         if out_path.exists():
             print(f"  ↪ Year {y} already processed (CACHED). Skipping.")
+            append_runtime_record(runtime_log_paths, {
+                "kind": "year",
+                "city": city,
+                "source": args.source,
+                "run_id": run_id,
+                "year": y,
+                "status": "cached",
+                "rows_written": 0,
+                "started_at": iso_utc_now(),
+                "finished_at": iso_utc_now(),
+                "duration_seconds": 0.0,
+                "output_path": str(out_path),
+            })
             continue
-        process_year(weather_path, mapping_path, cn_lookup, y, output_dir,
-                     source=args.source, decay=args.decay)
+        years_to_process.append(y)
+
+    failures = []
+    effective_workers = max(1, min(args.workers, len(years_to_process))) if years_to_process else 1
+
+    if effective_workers > 1:
+        print(f"⚙️  Parallel year processing enabled with {effective_workers} worker processes.")
+        with concurrent.futures.ProcessPoolExecutor(max_workers=effective_workers) as executor:
+            futures = {
+                executor.submit(
+                    run_year_job,
+                    weather_path,
+                    mapping_path,
+                    cn_lookup,
+                    y,
+                    output_dir,
+                    args.source,
+                    args.decay,
+                    False,
+                ): y
+                for y in years_to_process
+            }
+            pbar_years = tqdm(
+                concurrent.futures.as_completed(futures),
+                total=len(futures),
+                desc="  🚀 Year Jobs",
+                unit="year",
+                leave=True,
+            )
+            for future in pbar_years:
+                record = future.result()
+                record["city"] = city
+                record["source"] = args.source
+                record["run_id"] = run_id
+                append_runtime_record(runtime_log_paths, record)
+                year = record["year"]
+                status = record["status"]
+                if status == "completed":
+                    print(
+                        f"  ✅ Year {year} completed in {record['duration_seconds']:.1f}s "
+                        f"({record['rows_written']:,} rows)"
+                    )
+                elif status == "no_data":
+                    print(f"  ⚠️  Year {year} had no hazard data.")
+                elif status == "failed":
+                    failures.append(record)
+                    print(
+                        f"  ❌ Year {year} failed in {record['duration_seconds']:.1f}s: "
+                        f"{record.get('error', 'unknown error')}"
+                    )
+    else:
+        for y in years_to_process:
+            record = run_year_job(
+                weather_path=weather_path,
+                mapping_path=mapping_path,
+                cn_lookup=cn_lookup,
+                year=y,
+                output_dir=output_dir,
+                source=args.source,
+                decay=args.decay,
+                show_progress=True,
+            )
+            record["city"] = city
+            record["source"] = args.source
+            record["run_id"] = run_id
+            append_runtime_record(runtime_log_paths, record)
+            if record["status"] == "failed":
+                failures.append(record)
+                print(
+                    f"  ❌ Year {y} failed in {record['duration_seconds']:.1f}s: "
+                    f"{record.get('error', 'unknown error')}"
+                )
+                break
+
+    if failures:
+        append_runtime_record(runtime_log_paths, {
+            "kind": "run_end",
+            "city": city,
+            "source": args.source,
+            "run_id": run_id,
+            "workers": effective_workers,
+            "status": "failed",
+            "started_at": run_started_at,
+            "finished_at": iso_utc_now(),
+            "duration_seconds": round(time.perf_counter() - run_started, 3),
+            "failed_years": [f["year"] for f in failures],
+        })
+        print(f"\n❌ Hazard Engine aborted. Runtime log: {runtime_log_path}")
+        print(f"📓 Run-specific log saved to: {run_log_path}")
+        sys.exit(1)
 
     # ── Generate flood labels (Step 48) ──
     print("\n🏷  Generating binary flood labels …")
+    label_started_at = iso_utc_now()
+    label_started = time.perf_counter()
     generate_labels(output_dir)
+    append_runtime_record(runtime_log_paths, {
+        "kind": "label_generation",
+        "city": city,
+        "source": args.source,
+        "run_id": run_id,
+        "status": "completed",
+        "started_at": label_started_at,
+        "finished_at": iso_utc_now(),
+        "duration_seconds": round(time.perf_counter() - label_started, 3),
+    })
+    append_runtime_record(runtime_log_paths, {
+        "kind": "run_end",
+        "city": city,
+        "source": args.source,
+        "run_id": run_id,
+        "workers": effective_workers,
+        "status": "completed",
+        "started_at": run_started_at,
+        "finished_at": iso_utc_now(),
+        "duration_seconds": round(time.perf_counter() - run_started, 3),
+    })
 
     print("\n✅ Hazard Engine complete.")
+    print(f"📓 Runtime log saved to: {runtime_log_path}")
+    print(f"📓 Run-specific log saved to: {run_log_path}")
 
 
 if __name__ == "__main__":

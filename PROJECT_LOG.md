@@ -415,3 +415,159 @@
 *   **IMERG Integration (Step 37):** Fetch NASA GPM IMERG satellite rainfall via Google Earth Engine API for dual-source experimentation.
 *   **Multi-City Transfer:** Extend pipeline to Mumbai, Chennai, Delhi, Hyderabad using the config-driven architecture.
 *   **Deployment:** Serve trained model via FastAPI for real-time inference with the React + Mapbox frontend.
+
+---
+## Step 38-45: Multi-City Expansion, IMERG Hardening, Hazard Reliability, and Jupyter Server Stabilization
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** Bengaluru extraction exposed several production blockers: Google Earth Engine transport warnings, weather parquet schema mismatches, hazard-engine OOM kills during label generation, and unstable execution in the remote Jupyter training notebook. At the same time, the pipeline had to be generalized for Mumbai and for city-specific resumability.
+- **Config and Multi-City Notebook Updates:**
+    - Added **Mumbai** to `configs/cities.yaml` with a validated bounding box.
+    - Parameterized the notebooks around `TARGET_CITY` instead of hardcoded `bengaluru` strings.
+    - Switched notebook state files to **city-specific** paths so Mumbai and Bengaluru cannot accidentally share completion state.
+    - Updated notebook experiment commands and hazard-path expectations to use city-specific directories.
+    - Reworked the extraction notebooks so **IMERG is optional and deferred until after the first Open-Meteo baseline training run**, preventing IMERG download time from blocking initial model iteration.
+- **IMERG / GEE Reliability Hardening (Step 37):**
+    - Added explicit `httplib2.Http(timeout=...)` construction during Earth Engine initialization.
+    - Patched the `google_auth_httplib2` request path used during token refresh to suppress repeated per-request timeout warnings in long IMERG runs.
+    - Set an explicit Earth Engine request deadline and added the missing Earth Engine dependency to `requirements.txt`.
+    - Result: IMERG fetches now initialize with a transport aligned to the older httplib2-backed GEE client stack used in Colab and server runtimes.
+- **Hazard Engine Schema and Memory Fixes (Step 43):**
+    - Refactored `data_pipeline/hazard_engine.py` and `model_training/train_gnn.py` to correctly load the new **relational weather format** (`weather_nodes` + `hex_weather_mapping`) instead of assuming a flat weather matrix with direct `timestamp` / `hex_id` columns.
+    - Restored parquet index metadata safely, joined node-level weather to hexagons, and moved hazard outputs to **city-specific** directories under `data/hydrologic_components/{city}/{source}/`.
+    - Hardened dynamic matrix construction with numeric coercion, duplicate-safe `pivot_table(..., aggfunc='first')`, and a NumPy-based soil-moisture forward-fill path after pandas `fillna(..., method='ffill')` / `.ffill()` triggered compatibility failures.
+    - Parallelized hazard generation **by year** using `ProcessPoolExecutor`, with configurable worker count and conservative defaults for Colab memory budgets.
+    - Added append-only runtime logging to `hazard_runtime_log.jsonl`, then extended it with **run-specific logs** under `hazard_runtime_logs/` so every retry gets its own preserved execution trace without overwriting prior records.
+    - Replaced the label-generation overwrite pass with a **streaming Parquet batch writer**. This eliminated the final OOM / Code 137 failure that occurred after all yearly hazard parquets had already been generated.
+- **Training Notebook and Server Jupyter Fixes:**
+    - Repaired `UrbanFlow_Training_Server.ipynb` so it detects the current repo correctly on a Jupyter server instead of assuming a nested clone path.
+    - Fixed restart-sensitive cells that were breaking after `%pip` / kernel resets, including the `NameError: sys is not defined` path in the environment pre-flight cell.
+    - Corrected city-specific selective fetch paths for hazards and replaced the broken Drive sync cell with direct `rclone` copy operations.
+    - Added a **persistent virtual environment** at `.venvs/urbanflow-training-server` so the training notebook no longer reinstalls dependencies on every run. The notebook now caches installs using a lightweight stamp file and runs environment checks and training subprocesses through the venv interpreter.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 46: Training Venv Kernel Registration & PyG Binary Wheel Fix
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The first venv integration for `UrbanFlow_Training_Server.ipynb` correctly isolated subprocesses, but two practical issues remained on the remote Jupyter server:
+    - The notebook kernel itself was still often attached to the base Python environment, making it appear that the venv was "not working."
+    - PyTorch Geometric extension installs (`torch_scatter`, etc.) fell back to source builds because the notebook was hardcoding `cu121` instead of deriving the actual CUDA tag from the installed PyTorch build.
+- **Fixes Applied:**
+    - Registered a dedicated Jupyter kernel directly from the venv (`Python (UrbanFlow Training Server)`) and made the notebook print both the current kernel interpreter and the venv interpreter so mismatches are explicit.
+    - Updated the install cell to compute the correct PyG wheel index from `torch.__version__` and `torch.version.cuda` instead of assuming all GPU hosts use CUDA 12.1.
+    - Switched the PyG install command to the official binary-only package set (`pyg_lib`, `torch_scatter`, `torch_sparse`, `torch_cluster`, `torch_spline_conv`, `torch_geometric`) so pip does not silently attempt expensive and failure-prone source builds when a matching wheel is available.
+- **Impact:** The server notebook now exposes a real venv-backed kernel to Jupyter and installs PyTorch Geometric using the correct prebuilt wheel channel for the actual Torch/CUDA combination.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 47: Env-Check Failure Visibility & UTF-8 Subprocess Hardening
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** After the venv and PyG wheel fixes, the remote Jupyter server still surfaced an opaque `CalledProcessError` in the notebook’s environment-check cell. The subprocess wrapper was hiding the real stderr, and server locales could still cause Unicode-heavy pipeline logs to fail noisily.
+- **Fixes Applied:**
+    - Hardened `utils/env_check.py` so library validation now catches **all import-time exceptions**, not only `ImportError`. This prevents the pre-flight runner from crashing outright when a dependency is installed but misconfigured at import time.
+    - Updated `UrbanFlow_Training_Server.ipynb` to launch the venv-backed env-check and training subprocesses with `PYTHONIOENCODING=utf-8` and `PYTHONUTF8=1`, making stdout/stderr handling deterministic on restrictive HPC/Jupyter locales.
+    - Removed the blind `check=True` failure mode from the env-check notebook wrapper and replaced it with explicit stdout/stderr printing plus a clearer runtime error when the subprocess exits non-zero.
+- **Impact:** The notebook now exposes the *actual* cause of environment failures instead of collapsing into an unreadable subprocess exception, and downstream training scripts inherit UTF-8-safe output settings.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 48: Python 3.9 Type-Annotation Compatibility Fix
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The remote Jupyter server venv is running **Python 3.9**, while several shared utility files had already been updated with Python 3.10-style union type syntax using `|`. This caused imports to fail immediately during notebook pre-flight execution, even before the actual logic ran.
+- **Fixes Applied:**
+    - Replaced `Path | str | None` and similar union annotations with `typing.Optional` / `typing.Union` in `utils/env_check.py`, `utils/path_manager.py`, and `data_pipeline/hazard_engine.py`.
+    - Preserved the underlying runtime behavior; this was a compatibility-only patch to unblock 3.9-based Jupyter and HPC environments.
+- **Impact:** Shared utilities and the hazard engine can now be imported correctly on both modern Colab runtimes and older Python 3.9 server environments.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 49: glibc-Aware PyG Provisioning for Older Jupyter Servers
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The server environment successfully loaded `torch` and `torch_geometric`, but optional PyG compiled extension wheels (`pyg_lib`, `torch_scatter`, `torch_sparse`, `torch_cluster`, `torch_spline_conv`) were linked against newer system `glibc` versions than the host provided (`glibc 2.31` on Ubuntu 20.04-class nodes). This produced repeated import warnings even though the core notebook and venv were otherwise healthy.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Training_Server.ipynb` to detect the host `glibc` version and switch between two install modes:
+        - **`optional_extensions`** for newer hosts
+        - **`core_only`** for older hosts where compiled PyG wheels are not ABI-compatible
+    - Changed the install flow so `torch_geometric` is always installed, but optional compiled extensions are only installed on sufficiently new hosts.
+    - Added cleanup logic to uninstall those optional extension packages on older `glibc` systems, preventing a partially broken environment from continuing to emit extension import warnings.
+- **Impact:** The training notebook now provisions a stable PyG environment on older HPC/Jupyter servers by favoring the `torch_geometric` core path when binary extension wheels are not system-compatible.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 50: Notebook Heartbeats, Progress Streaming, and Resource Monitoring
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** Long-running install, fetch, sync, and training steps on the server notebook could appear stalled because subprocess output was intermittent or carriage-return based. Users also needed a quick way to see whether the CPU and GPU were actually being utilized during heavy work.
+- **Fixes Applied:**
+    - Added reusable notebook helpers in `UrbanFlow_Training_Server.ipynb` for:
+        - one-shot resource snapshots
+        - a live resource monitor panel
+        - streamed subprocess execution with periodic heartbeats
+    - Instrumented the venv install cell, `rclone` fetches, training execution, and sync-back steps to use the streamed command wrapper instead of silent `subprocess.run(...)` paths.
+    - Enabled `rclone` progress output (`--progress --stats=10s --stats-one-line`) so file transfers show live throughput instead of appearing frozen.
+    - Added CPU/RAM/GPU snapshots before and after long tasks, plus a live training monitor so GPU utilization and memory pressure are visible during model runs.
+- **Impact:** The server notebook now surfaces regular “still working” heartbeats and direct resource telemetry, making it much easier to distinguish genuine hangs from normal long-running work.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 51: rclone Verification Cell and Remote Guard
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** On the remote Jupyter server, it was easy to confuse the presence of the `rclone` binary with a fully configured `rclone` remote. Users needed a notebook-native way to verify both before the staged data fetch attempted to read from Drive.
+- **Fixes Applied:**
+    - Added a dedicated **Cell 4.5** to `UrbanFlow_Training_Server.ipynb` that:
+        - verifies the `rclone` binary path
+        - runs `rclone version`
+        - lists configured remotes
+        - explicitly tells the user when the required `gdrive` remote is still missing
+    - Added a fetch-time guard so the data staging cell now fails immediately with a clear message if `gdrive` is not configured, instead of failing later in a less obvious `rclone copy` call.
+- **Impact:** The notebook now separates “binary installed” from “remote configured,” reducing setup ambiguity on server environments.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 52: Dirty-Worktree Safe Notebook Startup
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The server training notebook was auto-running `git pull` from inside notebook cells. As soon as the notebook itself accumulated execution metadata or local edits, the repo became dirty and later cells crashed on pull conflicts against `UrbanFlow_Training_Server.ipynb`.
+- **Fixes Applied:**
+    - Updated the notebook’s `ensure_repo(...)` logic to check `git status --porcelain --untracked-files=no` before attempting a pull.
+    - If the repo is dirty, the notebook now **skips auto-pull with a warning** instead of raising a `CalledProcessError`.
+- **Impact:** Interactive notebook execution no longer self-breaks just because the `.ipynb` file has local execution-state changes.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 53: Server Staging Path Fix for `data/`-Prefixed Fetches
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The server training notebook stages data into `LOCAL_DATA = /tmp/urbanflow_local/data`, but the `rclone` fetch list also used fully prefixed paths such as `data/raw/...` and `data/processed/...`. Joining those directly produced incorrect local destinations under `/tmp/urbanflow_local/data/data/...`.
+- **Fixes Applied:**
+    - Normalized fetched relative paths in `UrbanFlow_Training_Server.ipynb` so a leading `data/` prefix is stripped before joining onto `LOCAL_DATA`.
+    - Preserved the remote path format (`gdrive:UrbanFlow_Data/data/...`) while correcting the local destination to `/tmp/urbanflow_local/data/...`.
+- **Impact:** Server-side staging now lands files in the expected local paths used by the rest of the notebook and training pipeline.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 54: Missing Weather Mapping Input in Server Training Fetch
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** Server-side training failed after staged data fetch because `model_training/train_gnn.py` expects both the node-level weather parquet and the companion `hex_weather_mapping.parquet` lookup. The notebook fetch list included the weather-node parquet but omitted the mapping parquet.
+- **Fixes Applied:**
+    - Added `data/processed/{city}/weather_high_res/{city}_hex_weather_mapping.parquet` to the staged fetch list in `UrbanFlow_Training_Server.ipynb`.
+- **Impact:** The server training notebook now stages the full relational weather input required by `load_dynamic_features(...)` instead of failing at the first fold with a `FileNotFoundError`.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 55: Restore Base Graph and Model Initialization in Training Script
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The server training run reached the tensor-construction phase and failed with `NameError: name 'hex_ids' is not defined`. The expanding-window CV refactor had left the per-fold tensor build path intact, but the base initialization for graph structure, static features, and model dimensions was no longer executed before the loop.
+- **Fixes Applied:**
+    - Restored loading of `edge_index`, `edge_attr`, `X_static`, `hex_ids`, and `feat_cols` near the start of `main()` in `model_training/train_gnn.py`.
+    - Added a dynamic-feature probe before CV starts so `UrbanFlowSTGNN` can be initialized with the correct `dynamic_dim`.
+    - Restored `UrbanFlowLoss()` initialization before fold training begins.
+- **Impact:** Step 55 can now build fold tensors with a valid hex ordering and a fully initialized model instead of failing before the first epoch.
+- **Timestamp:** March 22, 2026
+
+---
+## Step 56: Make Training Graph Loader Compatible with Hex-ID Edge Schemas
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The next server training attempt failed immediately in `load_graph(...)` because the DEM edge parquet uses `source` and `target` H3 IDs, while the training loader expected pre-indexed `source_idx` and `target_idx` columns.
+- **Fixes Applied:**
+    - Updated `model_training/train_gnn.py` so `load_graph(...)` accepts either indexed edge columns (`source_idx`, `target_idx`) or raw H3 edge columns (`source`, `target`).
+    - Added conversion from H3 IDs to node indices using the static hex ordering from `load_static_features(...)`.
+    - Reordered initialization in `main()` so static hex IDs are available before graph edges are mapped to tensor indices.
+- **Impact:** Training is now compatible with the actual `build_surface_edges.py` output schema and can construct `edge_index` without requiring a separate reindexing step in stored parquet files.
+- **Timestamp:** March 22, 2026

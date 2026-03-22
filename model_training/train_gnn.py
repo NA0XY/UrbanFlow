@@ -51,13 +51,29 @@ def seed_everything(seed: int = 42):
 
 # ──────────────── Data Loading (Step 55) ────────────────
 
-def load_graph(data_dir: Path, city: str):
+def load_graph(data_dir: Path, city: str, hex_ids: list[str] = None):
     """Load directed adjacency (edge_index) and edge weights (slope)."""
     edge_path = data_dir / "processed" / city / f"{city}_surface_edges.parquet"
     df_edges = pd.read_parquet(edge_path)
 
-    src = df_edges["source_idx"].values
-    dst = df_edges["target_idx"].values
+    if {"source_idx", "target_idx"}.issubset(df_edges.columns):
+        src = df_edges["source_idx"].to_numpy(dtype=np.int64)
+        dst = df_edges["target_idx"].to_numpy(dtype=np.int64)
+    elif {"source", "target"}.issubset(df_edges.columns):
+        if hex_ids is None:
+            raise ValueError("hex_ids are required when edges use source/target hex columns")
+        hex_to_idx = {hex_id: idx for idx, hex_id in enumerate(hex_ids)}
+        mapped = df_edges[["source", "target"]].copy()
+        mapped["source_idx"] = mapped["source"].map(hex_to_idx)
+        mapped["target_idx"] = mapped["target"].map(hex_to_idx)
+        mapped.dropna(subset=["source_idx", "target_idx"], inplace=True)
+        src = mapped["source_idx"].to_numpy(dtype=np.int64)
+        dst = mapped["target_idx"].to_numpy(dtype=np.int64)
+    else:
+        raise KeyError(
+            f"Expected edge columns source_idx/target_idx or source/target in {edge_path}"
+        )
+
     edge_index = torch.tensor(np.stack([src, dst]), dtype=torch.long)
 
     edge_attr = None
@@ -334,6 +350,8 @@ def main():
     city     = args.city.lower()
     data_dir = get_data_dir()
     run_id   = f"{city}_{args.source}_{uuid.uuid4().hex[:8]}"
+    X_static, hex_ids, feat_cols = load_static_features(data_dir, city)
+    edge_index, edge_attr = load_graph(data_dir, city, hex_ids=hex_ids)
 
     # ── Resolve years ──
     weather_path = (data_dir / "processed" / city / "weather_high_res"
@@ -347,6 +365,19 @@ def main():
 
     # ── Expanding Window CV (Step 60) ──
     splits = list(expanding_window_splits(ts_years))
+    dynamic_probe = load_dynamic_features(data_dir, city, years=ts_years[:1])
+    dyn_cols = [c for c in dynamic_probe.columns if c not in ("timestamp", "hex_id")]
+    del dynamic_probe
+    gc.collect()
+
+    model = UrbanFlowSTGNN(
+        static_dim=X_static.shape[1],
+        dynamic_dim=len(dyn_cols),
+        hidden_dim=args.hidden,
+        seq_len=args.seq_len,
+        use_gat=args.use_gat,
+    ).to(device)
+    criterion = UrbanFlowLoss()
     print(f"📊 Expanding-window splits: {len(splits)} folds")
 
     pbar_split = tqdm(splits, desc="Overall CV Progress", unit="fold")
