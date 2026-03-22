@@ -506,3 +506,17 @@
     - Added CPU/RAM/GPU snapshots before and after long tasks, plus a live training monitor so GPU utilization and memory pressure are visible during model runs.
 - **Impact:** The server notebook now surfaces regular “still working” heartbeats and direct resource telemetry, making it much easier to distinguish genuine hangs from normal long-running work.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 51: rclone Verification Cell and Remote Guard
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** On the remote Jupyter server, it was easy to confuse the presence of the `rclone` binary with a fully configured `rclone` remote. Users needed a notebook-native way to verify both before the staged data fetch attempted to read from Drive.
+- **Fixes Applied:**
+    - Added a dedicated **Cell 4.5** to `UrbanFlow_Training_Server.ipynb` that:
+        - verifies the `rclone` binary path
+        - runs `rclone version`
+        - lists configured remotes
+        - explicitly tells the user when the required `gdrive` remote is still missing
+    - Added a fetch-time guard so the data staging cell now fails immediately with a clear message if `gdrive` is not configured, instead of failing later in a less obvious `rclone copy` call.
+- **Impact:** The notebook now separates “binary installed” from “remote configured,” reducing setup ambiguity on server environments.
+- **Timestamp:** March 22, 2026
