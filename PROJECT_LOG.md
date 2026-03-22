@@ -540,3 +540,12 @@
     - Preserved the remote path format (`gdrive:UrbanFlow_Data/data/...`) while correcting the local destination to `/tmp/urbanflow_local/data/...`.
 - **Impact:** Server-side staging now lands files in the expected local paths used by the rest of the notebook and training pipeline.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 54: Missing Weather Mapping Input in Server Training Fetch
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** Server-side training failed after staged data fetch because `model_training/train_gnn.py` expects both the node-level weather parquet and the companion `hex_weather_mapping.parquet` lookup. The notebook fetch list included the weather-node parquet but omitted the mapping parquet.
+- **Fixes Applied:**
+    - Added `data/processed/{city}/weather_high_res/{city}_hex_weather_mapping.parquet` to the staged fetch list in `UrbanFlow_Training_Server.ipynb`.
+- **Impact:** The server training notebook now stages the full relational weather input required by `load_dynamic_features(...)` instead of failing at the first fold with a `FileNotFoundError`.
+- **Timestamp:** March 22, 2026
