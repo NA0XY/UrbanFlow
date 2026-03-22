@@ -478,3 +478,16 @@
     - Preserved the underlying runtime behavior; this was a compatibility-only patch to unblock 3.9-based Jupyter and HPC environments.
 - **Impact:** Shared utilities and the hazard engine can now be imported correctly on both modern Colab runtimes and older Python 3.9 server environments.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 49: glibc-Aware PyG Provisioning for Older Jupyter Servers
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The server environment successfully loaded `torch` and `torch_geometric`, but optional PyG compiled extension wheels (`pyg_lib`, `torch_scatter`, `torch_sparse`, `torch_cluster`, `torch_spline_conv`) were linked against newer system `glibc` versions than the host provided (`glibc 2.31` on Ubuntu 20.04-class nodes). This produced repeated import warnings even though the core notebook and venv were otherwise healthy.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Training_Server.ipynb` to detect the host `glibc` version and switch between two install modes:
+        - **`optional_extensions`** for newer hosts
+        - **`core_only`** for older hosts where compiled PyG wheels are not ABI-compatible
+    - Changed the install flow so `torch_geometric` is always installed, but optional compiled extensions are only installed on sufficiently new hosts.
+    - Added cleanup logic to uninstall those optional extension packages on older `glibc` systems, preventing a partially broken environment from continuing to emit extension import warnings.
+- **Impact:** The training notebook now provisions a stable PyG environment on older HPC/Jupyter servers by favoring the `torch_geometric` core path when binary extension wheels are not system-compatible.
+- **Timestamp:** March 22, 2026
