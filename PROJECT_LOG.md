@@ -444,3 +444,16 @@
     - Corrected city-specific selective fetch paths for hazards and replaced the broken Drive sync cell with direct `rclone` copy operations.
     - Added a **persistent virtual environment** at `.venvs/urbanflow-training-server` so the training notebook no longer reinstalls dependencies on every run. The notebook now caches installs using a lightweight stamp file and runs environment checks and training subprocesses through the venv interpreter.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 46: Training Venv Kernel Registration & PyG Binary Wheel Fix
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The first venv integration for `UrbanFlow_Training_Server.ipynb` correctly isolated subprocesses, but two practical issues remained on the remote Jupyter server:
+    - The notebook kernel itself was still often attached to the base Python environment, making it appear that the venv was "not working."
+    - PyTorch Geometric extension installs (`torch_scatter`, etc.) fell back to source builds because the notebook was hardcoding `cu121` instead of deriving the actual CUDA tag from the installed PyTorch build.
+- **Fixes Applied:**
+    - Registered a dedicated Jupyter kernel directly from the venv (`Python (UrbanFlow Training Server)`) and made the notebook print both the current kernel interpreter and the venv interpreter so mismatches are explicit.
+    - Updated the install cell to compute the correct PyG wheel index from `torch.__version__` and `torch.version.cuda` instead of assuming all GPU hosts use CUDA 12.1.
+    - Switched the PyG install command to the official binary-only package set (`pyg_lib`, `torch_scatter`, `torch_sparse`, `torch_cluster`, `torch_spline_conv`, `torch_geometric`) so pip does not silently attempt expensive and failure-prone source builds when a matching wheel is available.
+- **Impact:** The server notebook now exposes a real venv-backed kernel to Jupyter and installs PyTorch Geometric using the correct prebuilt wheel channel for the actual Torch/CUDA combination.
+- **Timestamp:** March 22, 2026
