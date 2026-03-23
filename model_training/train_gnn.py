@@ -2,7 +2,7 @@
 UrbanFlow ST-GNN Training Script  (Steps 55, 59-61)
 ────────────────────────────────────────────────────
 Constructs PyG tensors, runs Expanding-Window temporal CV,
-and exports all artifacts.
+and exports all artifacts. Includes Vectorized Smart Downsampling.
 
 🏗 Compute requirement:  **GPU (NVIDIA T4 / V100 — 16 GB VRAM)**
 
@@ -282,52 +282,61 @@ def build_label_tensor(hazard_df: pd.DataFrame, timestamps, hex_ids: list[str]) 
     return torch.from_numpy(labels_np)
 
 
-# ──────────────── Sliding Window Dataset (SMART DOWNSAMPLING) ────────────────
+# ──────────────── Sliding Window Dataset (VECTORIZED CLOUDBURST) ────────────────
 
 class FloodWindowDataset(torch.utils.data.Dataset):
     """
     Creates (X_dynamic_window, y_label) tuples for each timestamp
     using a sliding window of `seq_len` hours.
-    Includes Smart Downsampling to prevent 135-hour training times.
+    Uses lightning-fast Vectorized Cloudburst Downsampling.
     """
     def __init__(self, dynamic_tensor, label_tensor, seq_len=6, dyn_cols=None, keep_dry_ratio=0.10):
         self.dynamic = dynamic_tensor
         self.labels  = label_tensor
         self.seq_len = seq_len
         
-        # Find which column index is rainfall (Open-Meteo usually uses 'rain' or 'precipitation')
         rain_indices = []
         if dyn_cols is not None:
             rain_indices = [i for i, c in enumerate(dyn_cols) if "rain" in c.lower() or "precip" in c.lower()]
         
-        self.valid_t = []
-        print(f"    ⏳ Applying Smart Downsampling (keep_dry_ratio={keep_dry_ratio})...")
+        print(f"    ⏳ Applying Vectorized Smart Downsampling (keep_dry_ratio={keep_dry_ratio})...")
+        T = dynamic_tensor.size(0)
         
-        for t in range(seq_len, dynamic_tensor.size(0)):
-            # 1. Did it flood? (Keep 100% of Positives)
-            has_flood = self.labels[t].sum().item() > 0
+        # 1. Did it flood? (Keep 100% of Positives)
+        flood_mask = self.labels.sum(dim=1) > 0  # Shape: (T,)
+        
+        # 2. Was there rain? (Cloudburst Detection)
+        rain_mask = torch.zeros(T, dtype=torch.bool, device=self.labels.device)
+        if rain_indices:
+            # Find the max rain in ANY single hexagon for each hour
+            hourly_max = self.dynamic[:, :, rain_indices].amax(dim=(1, 2))
             
-            # 2. Was there rain? (Keep 100% of Hard Negatives)
-            has_rain = False
-            if rain_indices:
-                # Sum the rainfall across the city for this window
-                rain_sum = self.dynamic[t - seq_len : t, :, rain_indices].sum().item()
-                if rain_sum > 0.1:  # 0.1mm threshold to ignore float noise
-                    has_rain = True
-            else:
-                has_rain = True  # Fallback: keep all if we can't find the rain column
+            # Fast rolling window sum using cumsum
+            pad_rain = torch.cat([torch.zeros(1, device=hourly_max.device), hourly_max])
+            cumsum_rain = pad_rain.cumsum(dim=0)
+            rolling_max_sum = cumsum_rain[seq_len:T] - cumsum_rain[:T - seq_len]
             
-            if has_flood or has_rain:
-                self.valid_t.append(t)
-            else:
-                # 3. Easy Negative (Sunny Day): Keep a random subset
-                if torch.rand(1).item() < keep_dry_ratio:
-                    self.valid_t.append(t)
+            # Threshold: Only keep if the heaviest localized rain was > 5.0mm over 6 hours
+            rain_mask[seq_len:T] = (rolling_max_sum > 5.0)
+        else:
+            rain_mask[:] = True  # Fallback
+            
+        # 3. Easy Negative (Sunny Day): Keep a random subset
+        random_mask = torch.rand(T, device=self.labels.device) < keep_dry_ratio
+        
+        # Combine all logical masks instantly
+        final_mask = flood_mask | rain_mask | random_mask
+        
+        # We only care about valid sequence lengths (t >= seq_len)
+        final_mask[:seq_len] = False
+        
+        # Convert the boolean mask back into a list of valid 't' indices
+        self.valid_t = final_mask.nonzero(as_tuple=True)[0].tolist()
                     
         # Calculate and print the compute savings
-        original_size = dynamic_tensor.size(0) - seq_len
+        original_size = max(T - seq_len, 1)
         new_size = len(self.valid_t)
-        reduction = 100 * (1 - (new_size / max(original_size, 1)))
+        reduction = 100 * (1 - (new_size / original_size))
         print(f"    📉 Downsampled windows: {original_size:,} -> {new_size:,} ({reduction:.1f}% reduction in compute!)")
 
     def __len__(self):
