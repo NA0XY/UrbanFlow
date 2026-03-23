@@ -2,7 +2,8 @@
 UrbanFlow ST-GNN Training Script  (Steps 55, 59-61)
 ────────────────────────────────────────────────────
 Constructs PyG tensors, runs Expanding-Window temporal CV,
-and exports all artifacts. Includes Vectorized Smart Downsampling.
+and exports all artifacts. Includes Vectorized Smart Downsampling 
+and Spatial Graph Visualizations.
 
 🏗 Compute requirement:  **GPU (NVIDIA T4 / V100 — 16 GB VRAM)**
 
@@ -35,9 +36,11 @@ from tqdm.auto import tqdm
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "data_pipeline"))
 sys.path.insert(0, str(REPO_ROOT / "model_training"))
+sys.path.insert(0, str(REPO_ROOT / "utils"))  # Added to access training_viz.py
 
 from config_utils import get_data_dir
 from models import UrbanFlowSTGNN, UrbanFlowLoss
+from training_viz import save_gnn_spatial_graph
 
 
 def utc_now_iso() -> str:
@@ -419,7 +422,7 @@ def train_epoch(model, loader, criterion, optimizer, x_static,
 def eval_epoch(model, loader, criterion, x_static,
                edge_index, edge_attr, device,
                fold_idx=None, epoch_idx=None, total_epochs=None,
-               log_every_batches=25, progress_callback=None):
+               log_every_batches=25, progress_callback=None, exp_dir=None):
     model.eval()
     total_loss = 0.0
     all_preds, all_labels = [], []
@@ -438,6 +441,16 @@ def eval_epoch(model, loader, criterion, x_static,
             edge_index,
             edge_attr,
         )
+        
+        # ── Viz Hook: Generate graph visualization on first batch of validation ──
+        if batch_idx == 1 and exp_dir is not None:
+            try:
+                sample_probs = preds["flood_prob"][0] 
+                viz_dir = Path(exp_dir) / "visualizations"
+                save_gnn_spatial_graph(edge_index, sample_probs, epoch_idx, str(viz_dir))
+            except Exception as e:
+                print(f"    ⚠️ Could not generate graph viz: {e}")
+
         targets = {
             "flood_label": y_flood,
             "hazard_mm":   torch.zeros_like(y_flood),
@@ -794,6 +807,7 @@ def main():
                         total_epochs=args.epochs,
                         log_every_batches=args.log_every_batches,
                         progress_callback=record_progress,
+                        exp_dir=str(exp_dir)  # <-- Passed exp_dir for Visualization hook
                     )
                     elapsed = time.time() - t0
                     break
