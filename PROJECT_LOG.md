@@ -1244,3 +1244,13 @@
     - Kept the notebook bound to the repo venv so the live viewer uses the same controlled environment as server training.
 - **Impact:** The notebook now functions as a live training monitor rather than a static artifact browser, which better matches the `nohup`-based training workflow.
 - **Timestamp:** March 23, 2026
+
+---
+## Step 79: Make Server Nohup Training Prefer Repo-Local Staged Data
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** A `nohup` training run failed because `train_gnn.py` resolved the default repo `data/` directory instead of the staged server cache under `local_stage/data`, which is where the fetched training assets actually live.
+- **Fixes Applied:**
+    - Updated `data_pipeline/config_utils.py` so `get_data_dir()` now prefers `local_stage/data` automatically on non-Colab runs when that staged directory exists.
+    - Kept `DATA_ROOT` as the highest-priority override, so explicit environment configuration still works.
+- **Impact:** Server-side `nohup` runs now pick up the staged data cache by default and no longer require a separate `DATA_ROOT` export just to find fetched training inputs.
+- **Timestamp:** March 23, 2026
