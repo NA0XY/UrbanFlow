@@ -8,8 +8,7 @@ and exports all artifacts.
 
 Usage
 -----
-    python model_training/train_gnn.py --city bengaluru --source openmeteo
-    python model_training/train_gnn.py --city bengaluru --source openmeteo --smoke
+    python model_training/train_gnn.py --city bengaluru --source openmeteo --exp_name fast_run --no_resume
 """
 
 import argparse
@@ -59,6 +58,7 @@ def build_resume_config(args) -> dict:
     return {
         "city": args.city.lower(),
         "source": args.source,
+        "exp_name": args.exp_name,
         "epochs": args.epochs,
         "lr": args.lr,
         "batch_size": args.batch_size,
@@ -140,15 +140,12 @@ def load_static_features(data_dir: Path, city: str):
     else:
         gdf = pd.read_parquet(path)
 
-    # Encode soil_group (categorical A/B/C/D → ordinal 0-3) so it isn't
-    # silently dropped by the numeric dtype filter below.
     if "soil_group" in gdf.columns:
         _sg_map = {"A": 0, "B": 1, "C": 2, "D": 3}
         gdf["soil_group_enc"] = (
             gdf["soil_group"].map(_sg_map).fillna(-1).astype(np.int8)
         )
 
-    # Select numeric feature columns (exclude geometry / hex_id / raw string cols)
     _EXCLUDE = {"hex_id", "geometry", "is_core", "name", "soil_group"}
     feature_cols = [
         c for c in gdf.columns
@@ -202,13 +199,10 @@ def load_dynamic_features(data_dir: Path, city: str, years: list[int] = None):
     """Load hourly weather matrix X_dynamic for specific years."""
     path = (data_dir / "processed" / city / "weather_high_res"
             / f"{city}_hourly_weather_nodes.parquet")
-    mapping_path = (data_dir / "processed" / city / "weather_high_res"
-                    / f"{city}_hex_weather_mapping.parquet")
 
     if years is None:
         df = _normalize_weather_frame(pd.read_parquet(path))
     else:
-        # Use PyArrow filtering to load only requested years
         import pyarrow.parquet as pq
         start_ts = pd.Timestamp(f"{min(years)}-01-01", tz="UTC")
         end_ts = pd.Timestamp(f"{max(years)+1}-01-01", tz="UTC")
@@ -288,60 +282,53 @@ def build_label_tensor(hazard_df: pd.DataFrame, timestamps, hex_ids: list[str]) 
     return torch.from_numpy(labels_np)
 
 
-# ──────────────── Sliding Window Dataset ────────────────
+# ──────────────── Sliding Window Dataset (SMART DOWNSAMPLING) ────────────────
 
 class FloodWindowDataset(torch.utils.data.Dataset):
     """
     Creates (X_dynamic_window, y_label) tuples for each timestamp
     using a sliding window of `seq_len` hours.
+    Includes Smart Downsampling to prevent 135-hour training times.
     """
-
-    def __init__(self, dynamic_tensor, label_tensor, seq_len=6,
-                 dyn_cols=None, keep_dry_ratio=1.0):
-        """
-        dynamic_tensor : (T, N, D_dyn)
-        label_tensor   : (T, N)  – flood_label per hex per hour
-        """
+    def __init__(self, dynamic_tensor, label_tensor, seq_len=6, dyn_cols=None, keep_dry_ratio=0.10):
         self.dynamic = dynamic_tensor
         self.labels  = label_tensor
         self.seq_len = seq_len
-        self.dyn_cols = list(dyn_cols or [])
-        self.keep_dry_ratio = float(keep_dry_ratio)
-        self.valid_t = self._build_valid_indices()
-
-    def _build_valid_indices(self):
-        valid_t = list(range(self.seq_len, self.dynamic.size(0)))
-        if self.keep_dry_ratio >= 1.0 or not valid_t:
-            return valid_t
-
-        precip_idx = None
-        for idx, col in enumerate(self.dyn_cols):
-            if "precip" in str(col).lower():
-                precip_idx = idx
-                break
-        if precip_idx is None:
-            return valid_t
-
-        kept = []
-        dry_candidates = []
-        labels_float = self.labels.to(dtype=torch.float32)
-        dynamic_float = self.dynamic.to(dtype=torch.float32)
-
-        for t in valid_t:
-            has_flood = labels_float[t].sum().item() > 0
-            has_recent_rain = dynamic_float[t - self.seq_len:t, :, precip_idx].max().item() > 0
-            if has_flood or has_recent_rain:
-                kept.append(t)
+        
+        # Find which column index is rainfall (Open-Meteo usually uses 'rain' or 'precipitation')
+        rain_indices = []
+        if dyn_cols is not None:
+            rain_indices = [i for i, c in enumerate(dyn_cols) if "rain" in c.lower() or "precip" in c.lower()]
+        
+        self.valid_t = []
+        print(f"    ⏳ Applying Smart Downsampling (keep_dry_ratio={keep_dry_ratio})...")
+        
+        for t in range(seq_len, dynamic_tensor.size(0)):
+            # 1. Did it flood? (Keep 100% of Positives)
+            has_flood = self.labels[t].sum().item() > 0
+            
+            # 2. Was there rain? (Keep 100% of Hard Negatives)
+            has_rain = False
+            if rain_indices:
+                # Sum the rainfall across the city for this window
+                rain_sum = self.dynamic[t - seq_len : t, :, rain_indices].sum().item()
+                if rain_sum > 0.1:  # 0.1mm threshold to ignore float noise
+                    has_rain = True
             else:
-                dry_candidates.append(t)
-
-        if not dry_candidates:
-            return kept
-
-        num_to_keep = max(1, int(len(dry_candidates) * self.keep_dry_ratio))
-        rng = np.random.default_rng(42)
-        kept_dry = sorted(rng.choice(dry_candidates, size=num_to_keep, replace=False).tolist())
-        return sorted(kept + kept_dry)
+                has_rain = True  # Fallback: keep all if we can't find the rain column
+            
+            if has_flood or has_rain:
+                self.valid_t.append(t)
+            else:
+                # 3. Easy Negative (Sunny Day): Keep a random subset
+                if torch.rand(1).item() < keep_dry_ratio:
+                    self.valid_t.append(t)
+                    
+        # Calculate and print the compute savings
+        original_size = dynamic_tensor.size(0) - seq_len
+        new_size = len(self.valid_t)
+        reduction = 100 * (1 - (new_size / max(original_size, 1)))
+        print(f"    📉 Downsampled windows: {original_size:,} -> {new_size:,} ({reduction:.1f}% reduction in compute!)")
 
     def __len__(self):
         return len(self.valid_t)
@@ -349,7 +336,7 @@ class FloodWindowDataset(torch.utils.data.Dataset):
     def __getitem__(self, idx):
         t = self.valid_t[idx]
         x_window = self.dynamic[t - self.seq_len: t]  # (T, N, D)
-        y = self.labels[t]                              # (N,)
+        y = self.labels[t]                            # (N,)
         return x_window, y
 
 
@@ -465,17 +452,6 @@ def eval_epoch(model, loader, criterion, x_static,
                 f"avg_loss={avg_loss:.4f} elapsed={elapsed:.0f}s",
                 flush=True,
             )
-            if progress_callback is not None:
-                progress_callback({
-                    "phase": "val",
-                    "fold": fold_idx,
-                    "epoch": epoch_idx,
-                    "total_epochs": total_epochs,
-                    "batch_idx": batch_idx,
-                    "num_batches": num_batches,
-                    "avg_loss": avg_loss,
-                    "elapsed_seconds": elapsed,
-                })
 
     all_preds  = torch.cat(all_preds)
     all_labels = torch.cat(all_labels)
@@ -520,6 +496,8 @@ def main():
     parser.add_argument("--city", required=True)
     parser.add_argument("--source", default="openmeteo",
                         choices=["openmeteo", "imerg"])
+    parser.add_argument("--exp_name", type=str, default="",
+                        help="Optional tag to create a separate experiment folder (e.g., 'v2_fast')")
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--batch_size", type=int, default=16)
@@ -548,7 +526,13 @@ def main():
     city     = args.city.lower()
     data_dir = get_data_dir()
     exp_root = data_dir / "experiments" / "model_outputs" / args.source
-    resume_name = f"{city}_{args.source}" + ("_smoke" if args.smoke else "")
+    
+    resume_name = f"{city}_{args.source}"
+    if args.exp_name:
+        resume_name += f"_{args.exp_name}"
+    if args.smoke:
+        resume_name += "_smoke"
+        
     resume_dir = exp_root / f"_resume_{resume_name}"
     checkpoints_dir = resume_dir / "checkpoints"
     resume_state_path = resume_dir / "resume_state.json"
@@ -571,7 +555,7 @@ def main():
             flush=True,
         )
     else:
-        run_id = f"{city}_{args.source}_{uuid.uuid4().hex[:8]}"
+        run_id = f"{resume_name}_{uuid.uuid4().hex[:8]}"
         exp_dir = exp_root / run_id
         all_metrics = []
         resume_fold_idx = 0
@@ -648,7 +632,6 @@ def main():
         seq_len=args.seq_len,
         use_gat=args.use_gat,
     ).to(device)
-    criterion = UrbanFlowLoss()
     print(f"📊 Expanding-window splits: {len(splits)} folds")
 
     pbar_split = tqdm(splits, desc="Overall CV Progress", unit="fold")
@@ -701,32 +684,28 @@ def main():
         val_mask   = ts_arr.year.isin(val_years)
 
         train_ds = FloodWindowDataset(
-            dynamic_tensor[train_mask],
-            label_tensor[train_mask],
-            args.seq_len,
-            dyn_cols=dyn_cols,
-            keep_dry_ratio=0.10,
+            dynamic_tensor[train_mask], label_tensor[train_mask], args.seq_len, dyn_cols=dyn_cols, keep_dry_ratio=0.10
         )
         val_ds = FloodWindowDataset(
-            dynamic_tensor[val_mask],
-            label_tensor[val_mask],
-            args.seq_len,
-            dyn_cols=dyn_cols,
-            keep_dry_ratio=1.0,
+            dynamic_tensor[val_mask], label_tensor[val_mask], args.seq_len, dyn_cols=dyn_cols, keep_dry_ratio=1.0
         )
 
         if len(train_ds) == 0 or len(val_ds) == 0:
             print("  ⚠️ Insufficient data for this fold, skipping.")
             continue
 
+        # ── Dynamic BCE Loss Weighting ──
         total_train_samples = label_tensor[train_mask].numel()
         total_train_floods = label_tensor[train_mask].sum().item()
+        
         if total_train_floods > 0:
             calculated_weight = (total_train_samples - total_train_floods) / total_train_floods
             dynamic_pos_weight = min(max(calculated_weight, 20.0), 150.0)
         else:
             dynamic_pos_weight = 20.0
-        print(f"    ⚖️ Calculated pos_weight for BCE Loss: {dynamic_pos_weight:.2f}", flush=True)
+            
+        print(f"    ⚖️ Calculated pos_weight for BCE Loss: {dynamic_pos_weight:.2f}")
+        criterion = UrbanFlowLoss(pos_weight=dynamic_pos_weight).to(device)
 
         current_batch_size = int(saved_state.get("batch_size", args.batch_size)) if saved_state else args.batch_size
         current_batch_size = max(args.min_batch_size, current_batch_size)
@@ -757,7 +736,6 @@ def main():
         model.apply(lambda m: m.reset_parameters() if hasattr(m, "reset_parameters") else None)
         optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
         scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs)
-        criterion = UrbanFlowLoss(pos_weight=dynamic_pos_weight).to(device)
 
         best_f1 = 0.0
         stale_epochs = 0
