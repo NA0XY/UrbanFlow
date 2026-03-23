@@ -296,7 +296,8 @@ class FloodWindowDataset(torch.utils.data.Dataset):
     using a sliding window of `seq_len` hours.
     """
 
-    def __init__(self, dynamic_tensor, label_tensor, seq_len=6):
+    def __init__(self, dynamic_tensor, label_tensor, seq_len=6,
+                 dyn_cols=None, keep_dry_ratio=1.0):
         """
         dynamic_tensor : (T, N, D_dyn)
         label_tensor   : (T, N)  – flood_label per hex per hour
@@ -304,8 +305,43 @@ class FloodWindowDataset(torch.utils.data.Dataset):
         self.dynamic = dynamic_tensor
         self.labels  = label_tensor
         self.seq_len = seq_len
-        # Valid start indices
-        self.valid_t = list(range(seq_len, dynamic_tensor.size(0)))
+        self.dyn_cols = list(dyn_cols or [])
+        self.keep_dry_ratio = float(keep_dry_ratio)
+        self.valid_t = self._build_valid_indices()
+
+    def _build_valid_indices(self):
+        valid_t = list(range(self.seq_len, self.dynamic.size(0)))
+        if self.keep_dry_ratio >= 1.0 or not valid_t:
+            return valid_t
+
+        precip_idx = None
+        for idx, col in enumerate(self.dyn_cols):
+            if "precip" in str(col).lower():
+                precip_idx = idx
+                break
+        if precip_idx is None:
+            return valid_t
+
+        kept = []
+        dry_candidates = []
+        labels_float = self.labels.to(dtype=torch.float32)
+        dynamic_float = self.dynamic.to(dtype=torch.float32)
+
+        for t in valid_t:
+            has_flood = labels_float[t].sum().item() > 0
+            has_recent_rain = dynamic_float[t - self.seq_len:t, :, precip_idx].max().item() > 0
+            if has_flood or has_recent_rain:
+                kept.append(t)
+            else:
+                dry_candidates.append(t)
+
+        if not dry_candidates:
+            return kept
+
+        num_to_keep = max(1, int(len(dry_candidates) * self.keep_dry_ratio))
+        rng = np.random.default_rng(42)
+        kept_dry = sorted(rng.choice(dry_candidates, size=num_to_keep, replace=False).tolist())
+        return sorted(kept + kept_dry)
 
     def __len__(self):
         return len(self.valid_t)
@@ -665,15 +701,32 @@ def main():
         val_mask   = ts_arr.year.isin(val_years)
 
         train_ds = FloodWindowDataset(
-            dynamic_tensor[train_mask], label_tensor[train_mask], args.seq_len
+            dynamic_tensor[train_mask],
+            label_tensor[train_mask],
+            args.seq_len,
+            dyn_cols=dyn_cols,
+            keep_dry_ratio=0.10,
         )
         val_ds = FloodWindowDataset(
-            dynamic_tensor[val_mask], label_tensor[val_mask], args.seq_len
+            dynamic_tensor[val_mask],
+            label_tensor[val_mask],
+            args.seq_len,
+            dyn_cols=dyn_cols,
+            keep_dry_ratio=1.0,
         )
 
         if len(train_ds) == 0 or len(val_ds) == 0:
             print("  ⚠️ Insufficient data for this fold, skipping.")
             continue
+
+        total_train_samples = label_tensor[train_mask].numel()
+        total_train_floods = label_tensor[train_mask].sum().item()
+        if total_train_floods > 0:
+            calculated_weight = (total_train_samples - total_train_floods) / total_train_floods
+            dynamic_pos_weight = min(max(calculated_weight, 20.0), 150.0)
+        else:
+            dynamic_pos_weight = 20.0
+        print(f"    ⚖️ Calculated pos_weight for BCE Loss: {dynamic_pos_weight:.2f}", flush=True)
 
         current_batch_size = int(saved_state.get("batch_size", args.batch_size)) if saved_state else args.batch_size
         current_batch_size = max(args.min_batch_size, current_batch_size)
@@ -704,6 +757,7 @@ def main():
         model.apply(lambda m: m.reset_parameters() if hasattr(m, "reset_parameters") else None)
         optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
         scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs)
+        criterion = UrbanFlowLoss(pos_weight=dynamic_pos_weight).to(device)
 
         best_f1 = 0.0
         stale_epochs = 0

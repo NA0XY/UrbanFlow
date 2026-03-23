@@ -710,3 +710,14 @@
     - Replaced the old generic pulse with a progress-linked SVG board and real metric traces.
 - **Impact:** The server notebook visualization now reflects actual training state and metric movement instead of just a decorative animation.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 69: Add Dry-Window Downsampling and Dynamic BCE Weighting
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The user proposed a targeted change to address weak F1 by training less on overwhelmingly dry windows and by computing BCE positive-class weight from the actual flood imbalance in each fold instead of relying on a static loss weight.
+- **Fixes Applied:**
+    - Extended `FloodWindowDataset` in `model_training/train_gnn.py` to support training-only dry-window downsampling via `keep_dry_ratio`.
+    - Configured the training split to keep all flood/rain windows and a 10% sample of dry windows, while validation still uses 100% of the windows for honest metrics.
+    - Added fold-specific dynamic `pos_weight` calculation for `UrbanFlowLoss`, clamped to `[20.0, 150.0]`.
+- **Impact:** Training now spends less time overfitting to dry windows and uses a BCE weighting scheme that matches the real class imbalance of each fold, which should give validation F1 a better chance to improve.
+- **Timestamp:** March 23, 2026
