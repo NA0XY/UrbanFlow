@@ -1,28 +1,28 @@
 """
 UrbanFlow ST-GNN Model Architecture  (Steps 56-58)
-───────────────────────────────────────────────────
+â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 Multi-headed Spatio-Temporal Graph Neural Network for
 urban flood prediction.
 
-🏗 Compute requirement:  **GPU (16 GB VRAM recommended)**
+ðŸ— Compute requirement:  **GPU (16 GB VRAM recommended)**
 
 Architecture
-────────────
-  Static features ──┐
-                     ├─▶ [ GCNConv × 2 ] ──▶ [ GRU ] ──▶ Multi-Head Output
-  Dynamic features ──┘
+â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  Static features â”€â”€â”
+                     â”œâ”€â–¶ [ GCNConv Ã— 2 ] â”€â”€â–¶ [ GRU ] â”€â”€â–¶ Multi-Head Output
+  Dynamic features â”€â”€â”˜
 
 Multi-Head Outputs
-──────────────────
-  1. Classification Head (Sigmoid)  → binary flood probability [0, 1]
-  2. Hazard Head (Linear)           → standing water depth (mm)
-  3. Risk Head (Linear)             → human-impact score (prob × pop)
-  4. Graph Head (Mean Pool)         → city-wide flooded-hex count
+â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  1. Classification Head (Sigmoid)  â†’ binary flood probability [0, 1]
+  2. Hazard Head (Linear)           â†’ standing water depth (mm)
+  3. Risk Head (Linear)             â†’ human-impact score (prob Ã— pop)
+  4. Graph Head (Add Pool)          â†’ city-wide flooded-hex count
 """
 
 import torch
 import torch.nn as nn
-from torch_geometric.nn import GCNConv, GATv2Conv, global_mean_pool
+from torch_geometric.nn import GATv2Conv, GCNConv, global_add_pool
 
 
 class SpatialBlock(nn.Module):
@@ -52,7 +52,7 @@ class SpatialBlock(nn.Module):
         """
         x          : (N, in_dim)
         edge_index : (2, E)
-        edge_attr  : (E, 1) – slope weights (optional)
+        edge_attr  : (E, 1) â€“ slope weights (optional)
         """
         if self.use_gat:
             h = self.conv1(x, edge_index, edge_attr=edge_attr)
@@ -88,10 +88,10 @@ class TemporalBlock(nn.Module):
 
     def forward(self, x_seq):
         """
-        x_seq : (B, T, D)   – batch of temporal sequences
-        returns : (B, D)    – last hidden state
+        x_seq : (B, T, D)   â€“ batch of temporal sequences
+        returns : (B, D)    â€“ last hidden state
         """
-        out, _ = self.gru(x_seq)      # (B, T, D)
+        out, _ = self.gru(x_seq)         # (B, T, D)
         return self.norm(out[:, -1, :])  # last timestep
 
 
@@ -101,11 +101,13 @@ class UrbanFlowSTGNN(nn.Module):
 
     Parameters
     ----------
-    static_dim  : int – number of static features per hex
-    dynamic_dim : int – number of dynamic features per timestep
-    hidden_dim  : int – latent embedding size (default 128)
-    seq_len     : int – GRU window length in hours (default 6)
-    use_gat     : bool – use GATv2 instead of GCN for spatial block
+    static_dim  : int  â€“ number of static features per hex
+    dynamic_dim : int  â€“ number of dynamic features per timestep
+    hidden_dim  : int  â€“ latent embedding size (default 128)
+    seq_len     : int  â€“ GRU window length in hours (default 6)
+    use_gat     : bool â€“ use GATv2 instead of GCN for spatial block
+    gat_heads   : int  â€“ attention heads when use_gat=True
+    dropout     : float â€“ dropout probability
     """
 
     def __init__(self, static_dim: int, dynamic_dim: int,
@@ -115,23 +117,23 @@ class UrbanFlowSTGNN(nn.Module):
         super().__init__()
         self.seq_len = seq_len
 
-        # ── Feature projections ──
+        # â”€â”€ Feature projections â”€â”€
         self.static_proj  = nn.Linear(static_dim, hidden_dim)
         self.dynamic_proj = nn.Linear(dynamic_dim, hidden_dim)
 
-        # ── Spatial encoder ──
+        # â”€â”€ Spatial encoder â”€â”€
         self.spatial = SpatialBlock(
             in_dim=hidden_dim, hidden_dim=hidden_dim,
             dropout=dropout, use_gat=use_gat, heads=gat_heads,
         )
 
-        # ── Temporal encoder ──
+        # â”€â”€ Temporal encoder â”€â”€
         self.temporal = TemporalBlock(
             input_dim=hidden_dim, hidden_dim=hidden_dim,
             num_layers=2, dropout=dropout,
         )
 
-        # ── Multi-Head Outputs ──
+        # â”€â”€ Multi-Head Outputs â”€â”€
         # 1. Classification: binary flood probability
         self.head_flood = nn.Sequential(
             nn.Linear(hidden_dim, 64),
@@ -141,7 +143,8 @@ class UrbanFlowSTGNN(nn.Module):
             nn.Sigmoid(),
         )
 
-        # 2. Hazard: continuous water depth (mm)
+        # 2. Hazard: continuous water depth (mm).
+        #    Placeholder until depth labels exist; disabled in loss via w_mse=0.0.
         self.head_hazard = nn.Sequential(
             nn.Linear(hidden_dim, 64),
             nn.ELU(),
@@ -149,8 +152,9 @@ class UrbanFlowSTGNN(nn.Module):
             nn.Linear(64, 1),
         )
 
-        # 3. Risk: human-impact score (prob × pop) – population multiplied
-        #    externally; this head learns a risk embedding
+        # 3. Risk: human-impact score (prob Ã— pop).
+        #    Population is multiplied externally; placeholder until risk labels exist.
+        #    Disabled in loss via w_risk=0.0.
         self.head_risk = nn.Sequential(
             nn.Linear(hidden_dim, 64),
             nn.ELU(),
@@ -158,7 +162,9 @@ class UrbanFlowSTGNN(nn.Module):
             nn.Linear(64, 1),
         )
 
-        # 4. Graph-level: total flooded-hex count (mean-pool → scalar)
+        # 4. Graph-level: total flooded-hex count.
+        #    Uses add-pool (not mean-pool) to preserve absolute scale,
+        #    since the target is a raw count not a mean.
         self.head_graph = nn.Sequential(
             nn.Linear(hidden_dim, 32),
             nn.ELU(),
@@ -171,10 +177,10 @@ class UrbanFlowSTGNN(nn.Module):
         Parameters
         ----------
         x_static       : (N, static_dim)
-        x_dynamic_seq  : (N, T, dynamic_dim) or (B, N, T, dynamic_dim)
+        x_dynamic_seq  : (N, T, dynamic_dim)  or  (B, N, T, dynamic_dim)
         edge_index     : (2, E)
-        edge_attr      : (E, 1) optional slope weights
-        batch          : (N,) optional batch vector for graph-level pooling
+        edge_attr      : (E, 1)  optional slope weights
+        batch          : (N,)   optional batch vector for graph-level pooling
 
         Returns
         -------
@@ -184,40 +190,40 @@ class UrbanFlowSTGNN(nn.Module):
         batched = x_dynamic_seq.dim() == 4
         B = x_dynamic_seq.size(0) if batched else 1
 
-        # Project static features and pass through spatial GNN
-        h_static = self.static_proj(x_static)            # (N, H)
-        h_spatial = self.spatial(h_static, edge_index, edge_attr)  # (N, H)
+        # Project static features â†’ spatial GNN embedding
+        h_static  = self.static_proj(x_static)                        # (N, H)
+        h_spatial = self.spatial(h_static, edge_index, edge_attr)     # (N, H)
 
-        # For each timestep, fuse spatial embedding + dynamic features
-        # then run through GRU
+        # Fuse spatial embedding with dynamic features across the time window,
+        # then encode the sequence with the GRU.
         if batched:
             _, _, T, _ = x_dynamic_seq.shape
             h_dynamic = self.dynamic_proj(x_dynamic_seq)               # (B, N, T, H)
-            h_fused = h_dynamic + h_spatial.unsqueeze(0).unsqueeze(2) # (B, N, T, H)
-            h_temp = self.temporal(h_fused.reshape(B * N, T, -1)).reshape(B, N, -1)
+            h_fused   = h_dynamic + h_spatial.unsqueeze(0).unsqueeze(2)  # (B, N, T, H)
+            h_temp    = self.temporal(h_fused.reshape(B * N, T, -1)).reshape(B, N, -1)
         else:
             T = x_dynamic_seq.size(1)
-            h_dynamic = self.dynamic_proj(x_dynamic_seq)     # (N, T, H)
+            h_dynamic = self.dynamic_proj(x_dynamic_seq)               # (N, T, H)
+            h_fused   = h_dynamic + h_spatial.unsqueeze(1)             # (N, T, H)
+            h_temp    = self.temporal(h_fused)                         # (N, H)
 
-            # Add spatial context to every timestep
-            h_fused = h_dynamic + h_spatial.unsqueeze(1)     # (N, T, H)
+        # â”€â”€ Per-node heads â”€â”€
+        flood_prob = self.head_flood(h_temp).squeeze(-1)   # (N,) or (B, N)
+        hazard_mm  = self.head_hazard(h_temp).squeeze(-1)
+        risk_score = self.head_risk(h_temp).squeeze(-1)
 
-            # Temporal encoding
-            h_temp = self.temporal(h_fused)                  # (N, H)
-
-        # ── Heads ──
-        flood_prob  = self.head_flood(h_temp).squeeze(-1)   # (N,)
-        hazard_mm   = self.head_hazard(h_temp).squeeze(-1)  # (N,)
-        risk_score  = self.head_risk(h_temp).squeeze(-1)    # (N,)
-
-        # Graph-level aggregation
+        # â”€â”€ Graph-level head (add-pool preserves count scale) â”€â”€
         if batch is None:
             if batched:
-                batch = torch.arange(B, dtype=torch.long, device=h_temp.device).repeat_interleave(N)
+                batch = torch.arange(B, dtype=torch.long,
+                                     device=h_temp.device).repeat_interleave(N)
             else:
                 batch = torch.zeros(N, dtype=torch.long, device=h_temp.device)
-        h_pool = global_mean_pool(h_temp.reshape(-1, h_temp.size(-1)), batch)  # (B, H)
-        graph_total = self.head_graph(h_pool).squeeze(-1)   # (B,)
+        h_pool = global_add_pool(
+            h_temp.reshape(-1, h_temp.size(-1)).float(),
+            batch,
+        )  # (B, H)
+        graph_total = self.head_graph(h_pool).squeeze(-1).float()      # (B,)
 
         return {
             "flood_prob":  flood_prob,
@@ -231,19 +237,27 @@ class UrbanFlowLoss(nn.Module):
     """
     Combined multi-task loss (Step 59).
 
-    L_total = w_bce * WeightedBCE(flood_prob, y_flood)
-            + w_mse * MSE(hazard_mm, y_hazard)
-            + w_risk * MSE(risk_score, y_risk)
+    L_total = w_bce  * WeightedBCE(flood_prob, y_flood)
+            + w_mse  * MSE(hazard_mm,  y_hazard)   # set w_mse=0.0 until labels exist
+            + w_risk * MSE(risk_score, y_risk)      # set w_risk=0.0 until labels exist
             + w_graph * MAE(graph_total, y_graph)
+
+    Parameters
+    ----------
+    pos_weight : float â€“ BCE weight applied to positive (flooded) samples.
+                         Set dynamically per fold from the class-imbalance ratio.
+    w_bce      : float â€“ loss weight for the classification head (default 1.0)
+    w_mse      : float â€“ loss weight for the hazard depth head.  Pass 0.0 when
+                         depth labels are not available (placeholder training).
+    w_risk     : float â€“ loss weight for the risk head.  Pass 0.0 when risk
+                         labels are not available.
+    w_graph    : float â€“ loss weight for the graph-level count head (default 0.1)
     """
 
     def __init__(self, pos_weight: float = 20.0,
-                 w_bce: float = 1.0, w_mse: float = 1.0,
-                 w_risk: float = 1.0, w_graph: float = 0.1):
+                 w_bce: float = 1.0, w_mse: float = 0.0,
+                 w_risk: float = 0.0, w_graph: float = 0.1):
         super().__init__()
-        self.bce = nn.BCELoss(
-            weight=None  # per-sample weighting handled below
-        )
         self.mse  = nn.MSELoss()
         self.mae  = nn.L1Loss()
         self.pos_weight = pos_weight
@@ -254,22 +268,35 @@ class UrbanFlowLoss(nn.Module):
         self.w_graph = w_graph
 
     def forward(self, preds: dict, targets: dict) -> torch.Tensor:
-        # Weighted BCE — punish missed floods heavily
-        weight = torch.where(
-            targets["flood_label"] == 1,
-            torch.tensor(self.pos_weight, device=targets["flood_label"].device),
-            torch.tensor(1.0, device=targets["flood_label"].device),
-        )
+        # â”€â”€ Weighted BCE â€” penalise missed floods heavily â”€â”€
+        # Use full_like / ones_like to avoid constructing scalar tensors
+        # on every call, which causes unnecessary device synchronisation.
+        pos_weight  = torch.full_like(targets["flood_label"], self.pos_weight)
+        base_weight = torch.ones_like(targets["flood_label"])
+        weight = torch.where(targets["flood_label"] == 1, pos_weight, base_weight)
+        flood_prob = preds["flood_prob"].float().clamp(1e-6, 1.0 - 1e-6)
         bce_loss = nn.functional.binary_cross_entropy(
-            preds["flood_prob"], targets["flood_label"].float(),
+            flood_prob,
+            targets["flood_label"].float(),
             weight=weight,
         )
 
-        mse_loss = self.mse(preds["hazard_mm"], targets["hazard_mm"])
-        risk_loss = self.mse(preds["risk_score"], targets["risk_score"])
-        graph_loss = self.mae(preds["graph_total"], targets["graph_total"])
+        total = self.w_bce * bce_loss
 
-        return (self.w_bce * bce_loss
-                + self.w_mse * mse_loss
-                + self.w_risk * risk_loss
-                + self.w_graph * graph_loss)
+        # Only compute auxiliary losses if the corresponding weight is non-zero,
+        # skipping the MSE forward passes entirely while labels are unavailable.
+        if self.w_mse > 0.0:
+            total = total + self.w_mse * self.mse(
+                preds["hazard_mm"], targets["hazard_mm"]
+            )
+        if self.w_risk > 0.0:
+            total = total + self.w_risk * self.mse(
+                preds["risk_score"], targets["risk_score"]
+            )
+
+        total = total + self.w_graph * self.mae(
+            preds["graph_total"], targets["graph_total"]
+        )
+        return total
+
+
