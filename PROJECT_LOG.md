@@ -1376,3 +1376,14 @@
     - Revalidated both the Python API and the new React Native files through syntax parsing/compilation.
 - **Impact:** The monitor now exposes both live operational activity and full checkpoint history, which makes it much closer to a usable remote training cockpit rather than a static score dashboard.
 - **Timestamp:** March 24, 2026
+
+---
+## Step 89: Rebuild Updated Android APK Through EAS
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** After the monitoring UI gained the live ops panel, event timeline, event feed, and full epoch browser, a fresh Android artifact was required so the device build matched the latest app code.
+- **Fixes Applied:**
+    - Revalidated the Expo app config and JSX entry points locally before submitting a new cloud build.
+    - Submitted a new `preview` Android build through EAS for the updated `hpc-monitor-app`.
+    - Waited for the queued cloud job to finish and captured the resulting APK artifact URL and build ID for direct installation/testing.
+- **Impact:** There is now a freshly rebuilt APK corresponding to the latest monitoring UI, so on-device testing can proceed against the new live visualization and epoch-browsing features.
+- **Timestamp:** March 24, 2026
