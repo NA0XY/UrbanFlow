@@ -30,13 +30,23 @@ def coerce_metrics_payload(payload):
     return {}
 
 
-def read_last_valid_jsonl_line(path: Path):
+def to_number_or_none(value):
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def read_all_valid_jsonl(path: Path):
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
-        return {}
+        return []
 
-    for line in reversed(lines):
+    records = []
+    for line in lines:
         line = line.strip()
         if not line:
             continue
@@ -45,8 +55,103 @@ def read_last_valid_jsonl_line(path: Path):
         except json.JSONDecodeError:
             continue
         if isinstance(parsed, dict):
+            records.append(parsed)
+    return records
+
+
+def read_last_valid_jsonl_line(path: Path):
+    for parsed in reversed(read_all_valid_jsonl(path)):
+        if isinstance(parsed, dict):
             return parsed
     return {}
+
+
+def derive_status(raw_status, latest_event, latest_batch_event):
+    status_value = (raw_status or "").lower()
+    event_name = (latest_event.get("event") if latest_event else "") or ""
+    phase_name = (latest_batch_event.get("phase") if latest_batch_event else "") or ""
+
+    if status_value == "completed" or event_name == "run_completed":
+        return "done"
+    if status_value in {"interrupted", "failed"}:
+        return "error"
+    if phase_name == "val":
+        return "evaluating"
+    if event_name == "epoch_checkpoint_saved":
+        return "checkpointing"
+    if phase_name == "train" or status_value == "running":
+        return "training"
+    return raw_status or None
+
+
+def build_history(epoch_events):
+    return {
+        "train_loss": [
+            value for value in (to_number_or_none(event.get("train_loss")) for event in epoch_events) if value is not None
+        ],
+        "val_loss": [
+            value for value in (to_number_or_none(event.get("val_loss")) for event in epoch_events) if value is not None
+        ],
+        "train_f1": [],
+        "val_f1": [
+            value for value in (to_number_or_none(event.get("f1")) for event in epoch_events) if value is not None
+        ],
+    }
+
+
+def normalize_payload(metrics_path: Path, payload: dict):
+    raw = coerce_metrics_payload(payload)
+    runtime_log_path = metrics_path if metrics_path.suffix.lower() == ".jsonl" else metrics_path.with_name("training_runtime_log.jsonl")
+    runtime_records = read_all_valid_jsonl(runtime_log_path) if runtime_log_path.exists() else []
+    batch_events = [record for record in runtime_records if record.get("event") == "batch_progress"]
+    epoch_events = [record for record in runtime_records if record.get("event") == "epoch_checkpoint_saved"]
+    latest_event = runtime_records[-1] if runtime_records else raw
+    latest_batch_event = batch_events[-1] if batch_events else {}
+    latest_epoch_event = epoch_events[-1] if epoch_events else {}
+    history = build_history(epoch_events)
+
+    best_val_loss = None
+    best_epoch = None
+    epoch_loss_pairs = []
+    for event in epoch_events:
+        val_loss = to_number_or_none(event.get("val_loss"))
+        epoch_number = to_number_or_none(event.get("epoch"))
+        if val_loss is not None and epoch_number is not None:
+            epoch_loss_pairs.append((val_loss, int(epoch_number)))
+    if epoch_loss_pairs:
+        best_val_loss, best_epoch = min(epoch_loss_pairs, key=lambda item: item[0])
+
+    normalized = {
+        "epoch": raw.get("epoch") or latest_batch_event.get("epoch") or latest_epoch_event.get("epoch") or raw.get("next_epoch"),
+        "total_epochs": raw.get("total_epochs") or latest_batch_event.get("total_epochs") or raw.get("config", {}).get("epochs"),
+        "batch": raw.get("batch") or latest_batch_event.get("batch_idx"),
+        "total_batches": raw.get("total_batches") or latest_batch_event.get("num_batches"),
+        "train_loss": raw.get("train_loss"),
+        "val_loss": raw.get("val_loss"),
+        "train_f1": raw.get("train_f1"),
+        "val_f1": raw.get("val_f1"),
+        "best_val_loss": raw.get("best_val_loss"),
+        "best_epoch": raw.get("best_epoch"),
+        "lr": raw.get("lr"),
+        "status": derive_status(raw.get("status"), latest_event, latest_batch_event),
+        "history": history,
+    }
+
+    if normalized["train_loss"] is None:
+        normalized["train_loss"] = latest_epoch_event.get("train_loss") or latest_batch_event.get("avg_loss")
+    if normalized["val_loss"] is None:
+        normalized["val_loss"] = latest_epoch_event.get("val_loss")
+    if normalized["val_f1"] is None:
+        normalized["val_f1"] = latest_epoch_event.get("f1") or raw.get("best_f1")
+    if normalized["best_val_loss"] is None:
+        normalized["best_val_loss"] = best_val_loss
+    if normalized["best_epoch"] is None:
+        normalized["best_epoch"] = best_epoch
+
+    return {
+        **raw,
+        **normalized,
+    }
 
 
 def read_metrics_file(path: Path):
@@ -55,10 +160,11 @@ def read_metrics_file(path: Path):
 
     try:
         if path.suffix.lower() == ".jsonl":
-            return coerce_metrics_payload(read_last_valid_jsonl_line(path)), True
+            raw_payload = coerce_metrics_payload(read_last_valid_jsonl_line(path))
+            return normalize_payload(path, raw_payload), True
 
         parsed = json.loads(path.read_text(encoding="utf-8"))
-        return coerce_metrics_payload(parsed), True
+        return normalize_payload(path, coerce_metrics_payload(parsed)), True
     except (OSError, json.JSONDecodeError, TypeError, ValueError):
         return {}, True
 
