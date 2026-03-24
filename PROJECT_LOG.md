@@ -1399,3 +1399,14 @@
     - Revalidated the trainer with `py_compile` after the numeric-precision patch.
 - **Impact:** The training statistics path is now much less likely to overflow on large or low-precision weather columns, so those runtime warnings should disappear once the updated script is deployed and the run is restarted.
 - **Timestamp:** March 24, 2026
+
+---
+## Step 91: Persist Step-Level Training Logs From the Server Wrapper
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The training orchestrator previously streamed subprocess output to the notebook UI but did not persist a per-step log file, which made `FAILED (code 1)` events hard to diagnose after the fact.
+- **Fixes Applied:**
+    - Extended `run_streamed_command(...)` in `UrbanFlow_Training_Server.py` with an optional `log_path` parameter and tee-style file writing.
+    - Updated `TrainingTask.execute()` so each step now writes to `logs/training_steps/step_<NN>.log` and prints that path before execution starts.
+    - Revalidated the updated server script with `py_compile`.
+- **Impact:** Future Step 55 failures on the HPC server will leave a durable traceback log, making root-cause debugging much faster than relying on the transient streamed notebook output.
+- **Timestamp:** March 24, 2026

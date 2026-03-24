@@ -270,12 +270,17 @@ def stop_training_dashboard():
     _TRAINING_DASHBOARD['thread'] = None
     _TRAINING_DASHBOARD['stop_event'] = None
 
-def run_streamed_command(command, label, cwd=None, env=None, heartbeat_seconds=10, display_key=None, shell=False):
+def run_streamed_command(command, label, cwd=None, env=None, heartbeat_seconds=10, display_key=None, shell=False, log_path=None):
     display_id = display_key or f"cmd_{label.lower().replace(' ', '_')}_{int(time.time())}"
     display('', display_id=display_id)
     started = time.time()
     last_line = ''
     last_update = started
+    log_file = None
+    if log_path is not None:
+        log_path = Path(log_path)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_file = log_path.open('w', encoding='utf-8')
     proc = subprocess.Popen(
         command,
         cwd=cwd,
@@ -308,6 +313,9 @@ def run_streamed_command(command, label, cwd=None, env=None, heartbeat_seconds=1
                 elif char == '\n':
                     if last_line.strip():
                         print(f"   | {last_line}")
+                        if log_file is not None:
+                            log_file.write(last_line + '\n')
+                            log_file.flush()
                     last_line = ''
                     last_update = time.time()
                 else:
@@ -324,14 +332,22 @@ def run_streamed_command(command, label, cwd=None, env=None, heartbeat_seconds=1
                     last_update = time.time()
         if last_line.strip():
             print(f"   | {last_line}")
+            if log_file is not None:
+                log_file.write(last_line + '\n')
+                log_file.flush()
         elapsed = time.time() - started
         final_status = 'SUCCESS' if proc.returncode == 0 else f'FAILED ({proc.returncode})'
         final_body = f"{label} | {final_status} | elapsed {elapsed:.0f}s\n{format_resource_usage(sample_resource_usage())}"
         update_display(final_body, display_id=display_id)
         print(final_body)
+        if log_file is not None:
+            log_file.write('\n' + final_body + '\n')
+            log_file.flush()
         return proc.returncode, elapsed
     finally:
         selector.close()
+        if log_file is not None:
+            log_file.close()
 
 # ── 2. Configuration ────────────────────────────────────────────────────────
 TARGET_CITY = os.environ.get('TARGET_CITY', 'bengaluru').lower()
@@ -768,8 +784,10 @@ class TrainingTask:
 
     def execute(self):
         tag = self.compute
+        step_log_path = REPO_DIR / 'logs' / 'training_steps' / f'step_{self.step:02d}.log'
         print(f"\n{colored(f'⚙️  [{tag}] Step {self.step}:', 'cyan', attrs=['bold'])} {self.name}")
         print(f"   {colored('🚀 RUNNING:', 'yellow')} {self.script}")
+        print(f"   LOG: {step_log_path}")
         t0 = time.time()
         print_resource_snapshot(f'Pre-Task Snapshot: Step {self.step}')
 
@@ -786,6 +804,7 @@ class TrainingTask:
             cwd=str(REPO_DIR) if 'REPO_DIR' in globals() else None,
             heartbeat_seconds=10,
             display_key=f'train_task_{self.step}',
+            log_path=step_log_path,
         )
         print_resource_snapshot(f'Post-Task Snapshot: Step {self.step}')
 
