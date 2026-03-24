@@ -1387,3 +1387,15 @@
     - Waited for the queued cloud job to finish and captured the resulting APK artifact URL and build ID for direct installation/testing.
 - **Impact:** There is now a freshly rebuilt APK corresponding to the latest monitoring UI, so on-device testing can proceed against the new live visualization and epoch-browsing features.
 - **Timestamp:** March 24, 2026
+
+---
+## Step 90: Fix Overflow Warnings in Training Statistics Pass
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The HPC run started emitting pandas/numpy overflow warnings during statistics reduction, which pointed to low-precision weather/static values being reduced directly during scaler fitting and median imputation.
+- **Fixes Applied:**
+    - Updated the static-feature median path in `model_training/train_gnn.py` to compute medians from finite `float64` values instead of relying on the source dtype.
+    - Added a `finite_float64(...)` helper and rewired the dynamic scaler fit/apply logic to compute `mean` and `std` in `float64`.
+    - Replaced the scaler’s fill/transform path with a NumPy `float64` route so invalid values are handled explicitly before casting back to `float32`.
+    - Revalidated the trainer with `py_compile` after the numeric-precision patch.
+- **Impact:** The training statistics path is now much less likely to overflow on large or low-precision weather columns, so those runtime warnings should disappear once the updated script is deployed and the run is restarted.
+- **Timestamp:** March 24, 2026

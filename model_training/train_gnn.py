@@ -216,7 +216,9 @@ def load_static_features(data_dir: Path, city: str):
         if static_frame[col].isna().any():
             missing_flag = f"{col}_missing"
             static_frame[missing_flag] = static_frame[col].isna().astype(np.float32)
-            median_value = pd.to_numeric(static_frame[col], errors="coerce").median()
+            finite_values = pd.to_numeric(static_frame[col], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+            finite_values = finite_values[np.isfinite(finite_values)]
+            median_value = float(np.median(finite_values)) if finite_values.size else np.nan
             if pd.isna(median_value):
                 print(f"⚠️ Static feature '{col}' is fully missing; filling with 0.0 and keeping {missing_flag}.", flush=True)
             static_frame[col] = static_frame[col].fillna(0.0 if pd.isna(median_value) else median_value)
@@ -291,6 +293,11 @@ def load_dynamic_features(data_dir: Path, city: str, years: list[int] = None):
     return df
 
 
+def finite_float64(values) -> np.ndarray:
+    numeric = pd.to_numeric(values, errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+    return numeric[np.isfinite(numeric)]
+
+
 def fit_dynamic_scaler(dynamic_df: pd.DataFrame, train_years: list[int]) -> tuple[list[str], dict[str, float], dict[str, float]]:
     value_cols = [c for c in dynamic_df.columns if c not in ("timestamp", "hex_id", "weather_node_id")]
     train_mask = dynamic_df["timestamp"].dt.year.isin(train_years)
@@ -298,9 +305,9 @@ def fit_dynamic_scaler(dynamic_df: pd.DataFrame, train_years: list[int]) -> tupl
     means = {}
     stds = {}
     for col in value_cols:
-        numeric = pd.to_numeric(train_frame[col], errors="coerce")
-        mean = float(numeric.mean()) if numeric.notna().any() else 0.0
-        std = float(numeric.std(ddof=0)) if numeric.notna().any() else 1.0
+        finite_values = finite_float64(train_frame[col])
+        mean = float(finite_values.mean(dtype=np.float64)) if finite_values.size else 0.0
+        std = float(finite_values.std(ddof=0, dtype=np.float64)) if finite_values.size else 1.0
         means[col] = mean
         stds[col] = std if np.isfinite(std) and std > 1e-6 else 1.0
     return value_cols, means, stds
@@ -309,8 +316,10 @@ def fit_dynamic_scaler(dynamic_df: pd.DataFrame, train_years: list[int]) -> tupl
 def apply_dynamic_scaler(dynamic_df: pd.DataFrame, value_cols: list[str], means: dict[str, float], stds: dict[str, float]) -> pd.DataFrame:
     scaled_df = dynamic_df.copy()
     for col in value_cols:
-        numeric = pd.to_numeric(scaled_df[col], errors="coerce")
-        numeric = numeric.fillna(means[col])
+        numeric = pd.to_numeric(scaled_df[col], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+        invalid_mask = ~np.isfinite(numeric)
+        if invalid_mask.any():
+            numeric[invalid_mask] = means[col]
         scaled_df[col] = ((numeric - means[col]) / stds[col]).astype(np.float32)
     return scaled_df
 
