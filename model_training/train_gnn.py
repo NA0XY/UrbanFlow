@@ -82,7 +82,40 @@ def save_resume_state(path: Path, state: dict) -> None:
 def load_resume_state(path: Path) -> Optional[dict]:
     if not path.exists():
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def find_latest_fold_checkpoint(checkpoints_dir: Path, fold_idx: int, max_epoch: Optional[int] = None) -> Optional[Path]:
+
+    pattern = f"fold_{fold_idx + 1:02d}_epoch_*.pt"
+
+    candidates = []
+
+    for checkpoint_path in checkpoints_dir.glob(pattern):
+
+        stem_parts = checkpoint_path.stem.split("_")
+
+        try:
+
+            epoch = int(stem_parts[-1])
+
+        except (TypeError, ValueError):
+
+            continue
+
+        if max_epoch is not None and epoch > max_epoch:
+
+            continue
+
+        candidates.append((epoch, checkpoint_path))
+
+    if not candidates:
+
+        return None
+
+    candidates.sort(key=lambda item: item[0])
+
+    return candidates[-1][1]
 
 
 def configure_streams() -> None:
@@ -839,20 +872,40 @@ def main():
         start_epoch = 1
         if fold_idx == resume_fold_idx and saved_state:
             checkpoint_path = checkpoints_dir / f"fold_{fold_idx + 1:02d}_epoch_{resume_epoch:03d}.pt"
-            if checkpoint_path.exists():
+            if not checkpoint_path.exists():
+
+                checkpoint_path = find_latest_fold_checkpoint(
+
+                    checkpoints_dir,
+
+                    fold_idx,
+
+                    max_epoch=resume_epoch,
+
+                )
+
+            if checkpoint_path and checkpoint_path.exists():
                 checkpoint = torch.load(checkpoint_path, map_location=device)
                 model.load_state_dict(checkpoint["model_state"])
                 optimizer.load_state_dict(checkpoint["optimizer_state"])
                 scheduler.load_state_dict(checkpoint["scheduler_state"])
                 best_f1 = float(checkpoint.get("best_f1", 0.0))
                 stale_epochs = int(checkpoint.get("stale_epochs", 0))
-                start_epoch = min(int(checkpoint.get("epoch", 0)) + 1, args.epochs)
+                start_epoch = min(int(checkpoint.get("epoch", 0)) + 1, args.epochs)
                 print(
                     f"   â†ª Loaded checkpoint {checkpoint_path.name}; resuming at epoch {start_epoch}",
                     flush=True,
                 )
             else:
-                start_epoch = max(1, resume_epoch)
+                start_epoch = 1
+
+                print(
+
+                    f"   ↪ Resume state found for fold {fold_idx + 1}, but no checkpoint exists yet; restarting fold from epoch 1",
+
+                    flush=True,
+
+                )
         pbar_epoch = tqdm(range(start_epoch, args.epochs + 1), desc=f"Fold {fold_idx+1}", unit="epoch", leave=False, disable=not use_tqdm)
         for epoch in pbar_epoch:
             runtime_state["fold_idx"] = fold_idx
@@ -981,7 +1034,7 @@ def main():
                 "created_at": saved_state.get("created_at") if saved_state else utc_now_iso(),
                 "updated_at": utc_now_iso(),
                 "current_fold_idx": fold_idx,
-                "next_epoch": epoch,
+                "next_epoch": min(epoch + 1, args.epochs),
                 "all_metrics": all_metrics,
                 "batch_size": current_batch_size,
                 "best_f1": best_f1,
