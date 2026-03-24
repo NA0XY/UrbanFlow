@@ -1410,3 +1410,14 @@
     - Revalidated the updated server script with `py_compile`.
 - **Impact:** Future Step 55 failures on the HPC server will leave a durable traceback log, making root-cause debugging much faster than relying on the transient streamed notebook output.
 - **Timestamp:** March 24, 2026
+
+---
+## Step 92: Revert Incorrect Rain-Window Index Patch After Runtime Traceback
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The persisted Step 55 traceback showed a tensor-shape mismatch inside `FloodWindowDataset` after a prior attempt to extend the rolling rain window to the terminal timestep.
+- **Fixes Applied:**
+    - Reverted the rolling rain cumsum slice back to `cumsum_rain[seq_len:T] - cumsum_rain[:T - seq_len]`.
+    - Restored the matching mask assignment to `rain_mask[seq_len:T]`, which aligns with the dataset’s valid label indices and produces exactly `T - seq_len` windows.
+    - Revalidated the trainer with `py_compile` after the fix.
+- **Impact:** Step 55 should now get past fold tensor construction again instead of crashing on a size mismatch inside the rain-window filter.
+- **Timestamp:** March 24, 2026

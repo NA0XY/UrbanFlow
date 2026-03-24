@@ -417,10 +417,10 @@ class FloodWindowDataset(torch.utils.data.Dataset):
             # Fast rolling window sum using cumsum
             pad_rain = torch.cat([torch.zeros(1, device=hourly_max.device), hourly_max])
             cumsum_rain = pad_rain.cumsum(dim=0)
-            rolling_rain_sum = cumsum_rain[seq_len:] - cumsum_rain[:T]
+            rolling_rain_sum = cumsum_rain[seq_len:T] - cumsum_rain[:T - seq_len]
             
             # Threshold: Only keep if the heaviest localized rain was > 5.0mm over 6 hours
-            rain_mask[seq_len:] = (rolling_rain_sum > 5.0)
+            rain_mask[seq_len:T] = (rolling_rain_sum > 5.0)
         else:
             rain_mask[:] = True  # Fallback
             
