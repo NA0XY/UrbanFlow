@@ -22,7 +22,7 @@ Multi-Head Outputs
 
 import torch
 import torch.nn as nn
-from torch_geometric.nn import GCNConv, GATv2Conv, global_mean_pool
+from torch_geometric.nn import GATv2Conv, GCNConv, global_add_pool
 
 
 class SpatialBlock(nn.Module):
@@ -141,7 +141,7 @@ class UrbanFlowSTGNN(nn.Module):
             nn.Sigmoid(),
         )
 
-        # 2. Hazard: continuous water depth (mm)
+        # 2. Hazard: continuous water depth (mm); placeholder until labels exist.
         self.head_hazard = nn.Sequential(
             nn.Linear(hidden_dim, 64),
             nn.ELU(),
@@ -150,7 +150,7 @@ class UrbanFlowSTGNN(nn.Module):
         )
 
         # 3. Risk: human-impact score (prob × pop) – population multiplied
-        #    externally; this head learns a risk embedding
+        #    externally; placeholder until risk labels exist.
         self.head_risk = nn.Sequential(
             nn.Linear(hidden_dim, 64),
             nn.ELU(),
@@ -158,7 +158,7 @@ class UrbanFlowSTGNN(nn.Module):
             nn.Linear(64, 1),
         )
 
-        # 4. Graph-level: total flooded-hex count (mean-pool → scalar)
+        # 4. Graph-level: total flooded-hex count (add-pool preserves scale)
         self.head_graph = nn.Sequential(
             nn.Linear(hidden_dim, 32),
             nn.ELU(),
@@ -216,7 +216,7 @@ class UrbanFlowSTGNN(nn.Module):
                 batch = torch.arange(B, dtype=torch.long, device=h_temp.device).repeat_interleave(N)
             else:
                 batch = torch.zeros(N, dtype=torch.long, device=h_temp.device)
-        h_pool = global_mean_pool(h_temp.reshape(-1, h_temp.size(-1)), batch)  # (B, H)
+        h_pool = global_add_pool(h_temp.reshape(-1, h_temp.size(-1)), batch)  # (B, H)
         graph_total = self.head_graph(h_pool).squeeze(-1)   # (B,)
 
         return {
@@ -241,9 +241,6 @@ class UrbanFlowLoss(nn.Module):
                  w_bce: float = 1.0, w_mse: float = 1.0,
                  w_risk: float = 1.0, w_graph: float = 0.1):
         super().__init__()
-        self.bce = nn.BCELoss(
-            weight=None  # per-sample weighting handled below
-        )
         self.mse  = nn.MSELoss()
         self.mae  = nn.L1Loss()
         self.pos_weight = pos_weight
@@ -255,11 +252,9 @@ class UrbanFlowLoss(nn.Module):
 
     def forward(self, preds: dict, targets: dict) -> torch.Tensor:
         # Weighted BCE — punish missed floods heavily
-        weight = torch.where(
-            targets["flood_label"] == 1,
-            torch.tensor(self.pos_weight, device=targets["flood_label"].device),
-            torch.tensor(1.0, device=targets["flood_label"].device),
-        )
+        pos_weight = torch.full_like(targets["flood_label"], self.pos_weight)
+        base_weight = torch.ones_like(targets["flood_label"])
+        weight = torch.where(targets["flood_label"] == 1, pos_weight, base_weight)
         bce_loss = nn.functional.binary_cross_entropy(
             preds["flood_prob"], targets["flood_label"].float(),
             weight=weight,

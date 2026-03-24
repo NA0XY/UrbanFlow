@@ -22,6 +22,9 @@ import BatchProgress from './src/components/BatchProgress';
 import MetricCard from './src/components/MetricCard';
 import LossChart from './src/components/LossChart';
 import F1Chart from './src/components/F1Chart';
+import LiveTimeline from './src/components/LiveTimeline';
+import EventFeed from './src/components/EventFeed';
+import EpochResults from './src/components/EpochResults';
 
 const STORAGE_KEY = 'hpc-monitor:last-url';
 
@@ -35,6 +38,10 @@ function toNumberOrNull(value) {
 
 function ensureArray(value) {
   return Array.isArray(value) ? value.map((item) => toNumberOrNull(item)).filter((item) => item !== null) : [];
+}
+
+function ensureObjectArray(value) {
+  return Array.isArray(value) ? value.filter((item) => item && typeof item === 'object') : [];
 }
 
 function normalizeMetrics(payload) {
@@ -51,8 +58,25 @@ function normalizeMetrics(payload) {
     val_f1: toNumberOrNull(payload?.val_f1),
     best_val_loss: toNumberOrNull(payload?.best_val_loss),
     best_epoch: toNumberOrNull(payload?.best_epoch),
+    best_f1: toNumberOrNull(payload?.best_f1),
+    best_threshold: toNumberOrNull(payload?.best_threshold),
+    f1_at_0_5: toNumberOrNull(payload?.f1_at_0_5),
     lr: toNumberOrNull(payload?.lr),
     status: payload?.status || null,
+    cluster_host: payload?.cluster_host || null,
+    current_fold: toNumberOrNull(payload?.current_fold),
+    runtime_seconds: toNumberOrNull(payload?.runtime_seconds),
+    checkpoint_count: toNumberOrNull(payload?.checkpoint_count),
+    batch_size: toNumberOrNull(payload?.batch_size),
+    train_years: payload?.train_years || null,
+    val_years: payload?.val_years || null,
+    last_event: payload?.last_event || null,
+    last_event_time: payload?.last_event_time || null,
+    metrics_file: payload?.metrics_file || null,
+    server_time: payload?.server_time || null,
+    file_found: payload?.file_found ?? null,
+    recent_events: ensureObjectArray(payload?.recent_events),
+    epoch_results: ensureObjectArray(payload?.epoch_results),
     history: {
       train_loss: ensureArray(history?.train_loss),
       val_loss: ensureArray(history?.val_loss),
@@ -81,6 +105,83 @@ function bestValF1(history, current) {
     return null;
   }
   return Math.max(...values);
+}
+
+function formatDuration(totalSeconds) {
+  if (totalSeconds === null || totalSeconds === undefined) {
+    return '--';
+  }
+
+  const value = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(value / 3600);
+  const minutes = Math.floor((value % 3600) / 60);
+  const seconds = value % 60;
+
+  if (hours > 0) {
+    return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+  }
+
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+function formatEventTime(value) {
+  if (!value) {
+    return '--';
+  }
+
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    return '--';
+  }
+
+  return parsed.toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit'
+  });
+}
+
+function formatRelativeTime(value) {
+  if (!value) {
+    return '--';
+  }
+
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    return '--';
+  }
+
+  const diffSeconds = Math.max(0, Math.floor((Date.now() - parsed.getTime()) / 1000));
+  if (diffSeconds < 60) {
+    return `${diffSeconds}s ago`;
+  }
+
+  const diffMinutes = Math.floor(diffSeconds / 60);
+  if (diffMinutes < 60) {
+    return `${diffMinutes}m ago`;
+  }
+
+  const diffHours = Math.floor(diffMinutes / 60);
+  if (diffHours < 24) {
+    return `${diffHours}h ago`;
+  }
+
+  const diffDays = Math.floor(diffHours / 24);
+  return `${diffDays}d ago`;
+}
+
+function truncatePath(value) {
+  if (!value) {
+    return '--';
+  }
+
+  const normalized = String(value).replace(/\\/g, '/');
+  const parts = normalized.split('/').filter(Boolean);
+  if (parts.length <= 3) {
+    return normalized;
+  }
+
+  return `.../${parts.slice(-3).join('/')}`;
 }
 
 function SkeletonBlock({ height }) {
@@ -115,6 +216,7 @@ export default function App() {
   const [fontsLoaded] = useFonts({ ShareTechMono_400Regular });
   const [inputUrl, setInputUrl] = useState('');
   const [connectedUrl, setConnectedUrl] = useState('');
+  const [runtimeTick, setRuntimeTick] = useState(0);
   const { data, previousData, loading, failCount, lastSuccessAt, offline } = usePoller(connectedUrl, 5000);
 
   useEffect(() => {
@@ -135,6 +237,16 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setRuntimeTick((value) => value + 1);
+    }, 1000);
+
+    return () => {
+      clearInterval(timer);
+    };
+  }, []);
+
   const metrics = useMemo(() => normalizeMetrics(data || {}), [data]);
   const previousMetrics = useMemo(() => normalizeMetrics(previousData || {}), [previousData]);
   const activeFont = fontsLoaded ? typography.mono : typography.fallbackMono;
@@ -149,6 +261,17 @@ export default function App() {
   const trainLossDelta = computeDelta(metrics.history.train_loss, metrics.train_loss, previousMetrics.train_loss);
   const valLossDelta = computeDelta(metrics.history.val_loss, metrics.val_loss, previousMetrics.val_loss);
   const bestKnownValF1 = bestValF1(metrics.history, metrics.val_f1);
+  const lastSuccessTimestamp = lastSuccessAt ? new Date(lastSuccessAt).getTime() : null;
+  const secondsSinceLastPoll =
+    lastSuccessTimestamp && !Number.isNaN(lastSuccessTimestamp)
+      ? Math.max(0, Math.floor((Date.now() - lastSuccessTimestamp) / 1000))
+      : 0;
+  const liveRuntime = metrics.runtime_seconds !== null ? metrics.runtime_seconds + secondsSinceLastPoll : null;
+  const splitLabel = [metrics.train_years, metrics.val_years].some(Boolean)
+    ? `${metrics.train_years || '--'} -> ${metrics.val_years || '--'}`
+    : null;
+  const eventAge = formatRelativeTime(metrics.last_event_time);
+  const serverAge = formatRelativeTime(metrics.server_time);
 
   return (
     <SafeAreaView style={styles.safeArea}>
@@ -197,7 +320,101 @@ export default function App() {
         ) : (
           <>
             <EpochCounter epoch={metrics.epoch} totalEpochs={metrics.total_epochs} lr={metrics.lr} />
+            <View style={styles.liveCard}>
+              <View style={styles.liveHeaderRow}>
+                <Text style={[styles.liveTitle, { fontFamily: activeFont }]}>CLUSTER LIVE OPS</Text>
+                <Text style={[styles.liveSync, { fontFamily: activeFont }]}>
+                  {metrics.file_found === false ? 'FILE MISSING' : `SYNC ${serverAge}`}
+                </Text>
+              </View>
+
+              <View style={styles.liveRow}>
+                <View style={styles.liveMetric}>
+                  <Text style={[styles.liveLabel, { fontFamily: activeFont }]}>NODE</Text>
+                  <Text style={[styles.liveValue, { fontFamily: activeFont }]} numberOfLines={1}>
+                    {metrics.cluster_host || '--'}
+                  </Text>
+                </View>
+                <View style={styles.liveMetric}>
+                  <Text style={[styles.liveLabel, { fontFamily: activeFont }]}>RUNTIME</Text>
+                  <Text style={[styles.liveValue, { fontFamily: activeFont }]}>
+                    {formatDuration(liveRuntime)}
+                  </Text>
+                </View>
+              </View>
+
+              <View style={styles.liveRow}>
+                <View style={styles.liveMetric}>
+                  <Text style={[styles.liveLabel, { fontFamily: activeFont }]}>FOLD</Text>
+                  <Text style={[styles.liveValue, { fontFamily: activeFont }]}>
+                    {metrics.current_fold !== null ? String(metrics.current_fold) : '--'}
+                  </Text>
+                </View>
+                <View style={styles.liveMetric}>
+                  <Text style={[styles.liveLabel, { fontFamily: activeFont }]}>SPLIT</Text>
+                  <Text style={[styles.liveValue, { fontFamily: activeFont }]} numberOfLines={1}>
+                    {splitLabel || '--'}
+                  </Text>
+                </View>
+              </View>
+
+              <View style={styles.liveRow}>
+                <View style={styles.liveMetric}>
+                  <Text style={[styles.liveLabel, { fontFamily: activeFont }]}>LAST EVENT</Text>
+                  <Text style={[styles.liveValue, { fontFamily: activeFont }]} numberOfLines={1}>
+                    {metrics.last_event || '--'}
+                  </Text>
+                </View>
+                <View style={styles.liveMetric}>
+                  <Text style={[styles.liveLabel, { fontFamily: activeFont }]}>EVENT TIME</Text>
+                  <Text style={[styles.liveValue, { fontFamily: activeFont }]}>
+                    {formatEventTime(metrics.last_event_time)}
+                  </Text>
+                </View>
+              </View>
+
+              <View style={styles.liveRow}>
+                <View style={styles.liveMetric}>
+                  <Text style={[styles.liveLabel, { fontFamily: activeFont }]}>EVENT AGE</Text>
+                  <Text style={[styles.liveValue, { fontFamily: activeFont }]}>
+                    {eventAge}
+                  </Text>
+                </View>
+                <View style={styles.liveMetric}>
+                  <Text style={[styles.liveLabel, { fontFamily: activeFont }]}>SERVER</Text>
+                  <Text style={[styles.liveValue, { fontFamily: activeFont }]}>
+                    {formatEventTime(metrics.server_time)}
+                  </Text>
+                </View>
+              </View>
+            </View>
+
+            <View style={styles.opsCard}>
+              <Text style={[styles.liveTitle, { fontFamily: activeFont }]}>RUN STATE</Text>
+              <View style={styles.liveRow}>
+                <View style={styles.liveMetric}>
+                  <Text style={[styles.liveLabel, { fontFamily: activeFont }]}>BATCH SIZE</Text>
+                  <Text style={[styles.liveValue, { fontFamily: activeFont }]}>
+                    {metrics.batch_size !== null ? String(metrics.batch_size) : '--'}
+                  </Text>
+                </View>
+                <View style={styles.liveMetric}>
+                  <Text style={[styles.liveLabel, { fontFamily: activeFont }]}>CHECKPOINTS</Text>
+                  <Text style={[styles.liveValue, { fontFamily: activeFont }]}>
+                    {metrics.checkpoint_count !== null ? String(metrics.checkpoint_count) : '--'}
+                  </Text>
+                </View>
+              </View>
+
+              <View style={styles.liveMetric}>
+                <Text style={[styles.liveLabel, { fontFamily: activeFont }]}>METRICS FILE</Text>
+                <Text style={[styles.liveValueSmall, { fontFamily: activeFont }]} numberOfLines={2}>
+                  {truncatePath(metrics.metrics_file)}
+                </Text>
+              </View>
+            </View>
             <BatchProgress batch={metrics.batch} totalBatches={metrics.total_batches} />
+            <LiveTimeline events={metrics.recent_events} />
 
             <View style={styles.grid}>
               <MetricCard
@@ -223,12 +440,24 @@ export default function App() {
                 value={metrics.val_f1}
                 delta={null}
                 trend="higher-is-better"
-                subtitle={bestKnownValF1 !== null ? `BEST: ${bestKnownValF1.toFixed(3)}` : ''}
+                subtitle={
+                  bestKnownValF1 !== null || metrics.f1_at_0_5 !== null || metrics.best_threshold !== null
+                    ? [
+                        bestKnownValF1 !== null ? `BEST ${bestKnownValF1.toFixed(3)}` : null,
+                        metrics.f1_at_0_5 !== null ? `F1@0.50 ${metrics.f1_at_0_5.toFixed(3)}` : null,
+                        metrics.best_threshold !== null ? `THR ${metrics.best_threshold.toFixed(2)}` : null
+                      ]
+                        .filter(Boolean)
+                        .join('  |  ')
+                    : ''
+                }
               />
             </View>
 
             <LossChart trainLoss={metrics.history.train_loss} valLoss={metrics.history.val_loss} />
             <F1Chart trainF1={metrics.history.train_f1} valF1={metrics.history.val_f1} />
+            <EpochResults epochs={metrics.epoch_results} />
+            <EventFeed events={metrics.recent_events} />
 
             {offline ? <Text style={[styles.footerText, { fontFamily: activeFont }]}>OFFLINE after {failCount} failed polls.</Text> : null}
           </>
@@ -288,6 +517,62 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: spacing.md,
     marginBottom: spacing.md
+  },
+  liveCard: {
+    backgroundColor: colors.card,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginBottom: spacing.md,
+    ...glow(colors.cyberBlue)
+  },
+  opsCard: {
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginBottom: spacing.md
+  },
+  liveHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: spacing.sm
+  },
+  liveTitle: {
+    color: colors.neonGreen,
+    fontSize: 13,
+    letterSpacing: 1
+  },
+  liveSync: {
+    color: colors.cyberBlue,
+    fontSize: 11,
+    letterSpacing: 1
+  },
+  liveRow: {
+    flexDirection: 'row',
+    gap: spacing.md,
+    marginBottom: spacing.sm
+  },
+  liveMetric: {
+    flex: 1
+  },
+  liveLabel: {
+    color: colors.muted,
+    fontSize: 11,
+    letterSpacing: 1,
+    marginBottom: 6
+  },
+  liveValue: {
+    color: colors.text,
+    fontSize: 14
+  },
+  liveValueSmall: {
+    color: colors.text,
+    fontSize: 12,
+    lineHeight: 18
   },
   skeleton: {
     backgroundColor: colors.shimmer,

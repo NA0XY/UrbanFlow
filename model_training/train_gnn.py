@@ -14,7 +14,8 @@ Usage
 
 import argparse
 import gc
-import json
+import json
+import shutil
 import os
 import signal
 import sys
@@ -209,11 +210,23 @@ def load_static_features(data_dir: Path, city: str):
         if c not in _EXCLUDE
         and pd.api.types.is_numeric_dtype(gdf[c])
     ]
-    hex_ids = gdf["hex_id"].tolist()
+    static_frame = gdf[feature_cols].copy()
+    missing_cols = []
+    for col in feature_cols:
+        if static_frame[col].isna().any():
+            missing_flag = f"{col}_missing"
+            static_frame[missing_flag] = static_frame[col].isna().astype(np.float32)
+            median_value = pd.to_numeric(static_frame[col], errors="coerce").median()
+            if pd.isna(median_value):
+                print(f"⚠️ Static feature '{col}' is fully missing; filling with 0.0 and keeping {missing_flag}.", flush=True)
+            static_frame[col] = static_frame[col].fillna(0.0 if pd.isna(median_value) else median_value)
+            missing_cols.append(missing_flag)
+
+    hex_ids = gdf["hex_id"].tolist()
     X_static = torch.tensor(
-        gdf[feature_cols].fillna(0).values, dtype=torch.float32
+        static_frame.values, dtype=torch.float32
     )
-    return X_static, hex_ids, feature_cols
+    return X_static, hex_ids, feature_cols + missing_cols
 
 
 def load_hazard_labels(data_dir: Path, city: str, source: str, years: list[int] = None):
@@ -272,13 +285,37 @@ def load_dynamic_features(data_dir: Path, city: str, years: list[int] = None):
         del table
 
     df["timestamp"] = pd.to_datetime(df["timestamp"])
-    value_cols = [c for c in df.columns if c not in ("timestamp", "hex_id")]
+    value_cols = [c for c in df.columns if c not in ("timestamp", "hex_id", "weather_node_id")]
     if value_cols:
         df[value_cols] = df[value_cols].apply(pd.to_numeric, errors="coerce")
     return df
 
 
-def load_hex_weather_mapping(data_dir: Path, city: str, hex_ids: list[str]) -> pd.DataFrame:
+def fit_dynamic_scaler(dynamic_df: pd.DataFrame, train_years: list[int]) -> tuple[list[str], dict[str, float], dict[str, float]]:
+    value_cols = [c for c in dynamic_df.columns if c not in ("timestamp", "hex_id", "weather_node_id")]
+    train_mask = dynamic_df["timestamp"].dt.year.isin(train_years)
+    train_frame = dynamic_df.loc[train_mask, value_cols]
+    means = {}
+    stds = {}
+    for col in value_cols:
+        numeric = pd.to_numeric(train_frame[col], errors="coerce")
+        mean = float(numeric.mean()) if numeric.notna().any() else 0.0
+        std = float(numeric.std(ddof=0)) if numeric.notna().any() else 1.0
+        means[col] = mean
+        stds[col] = std if np.isfinite(std) and std > 1e-6 else 1.0
+    return value_cols, means, stds
+
+
+def apply_dynamic_scaler(dynamic_df: pd.DataFrame, value_cols: list[str], means: dict[str, float], stds: dict[str, float]) -> pd.DataFrame:
+    scaled_df = dynamic_df.copy()
+    for col in value_cols:
+        numeric = pd.to_numeric(scaled_df[col], errors="coerce")
+        numeric = numeric.fillna(means[col])
+        scaled_df[col] = ((numeric - means[col]) / stds[col]).astype(np.float32)
+    return scaled_df
+
+
+def load_hex_weather_mapping(data_dir: Path, city: str, hex_ids: list[str]) -> pd.DataFrame:
     """Load hex->weather-node mapping aligned to the static hex ordering."""
     mapping_path = (
         data_dir / "processed" / city / "weather_high_res"
@@ -371,10 +408,10 @@ class FloodWindowDataset(torch.utils.data.Dataset):
             # Fast rolling window sum using cumsum
             pad_rain = torch.cat([torch.zeros(1, device=hourly_max.device), hourly_max])
             cumsum_rain = pad_rain.cumsum(dim=0)
-            rolling_max_sum = cumsum_rain[seq_len:T] - cumsum_rain[:T - seq_len]
+            rolling_rain_sum = cumsum_rain[seq_len:] - cumsum_rain[:T]
             
             # Threshold: Only keep if the heaviest localized rain was > 5.0mm over 6 hours
-            rain_mask[seq_len:T] = (rolling_max_sum > 5.0)
+            rain_mask[seq_len:] = (rolling_rain_sum > 5.0)
         else:
             rain_mask[:] = True  # Fallback
             
@@ -408,21 +445,28 @@ class FloodWindowDataset(torch.utils.data.Dataset):
 
 # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ Training Loop â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
-def train_epoch(model, loader, criterion, optimizer, x_static,
-                edge_index, edge_attr, device,
+def build_targets(y_flood: torch.Tensor) -> dict:
+    return {
+        "flood_label": y_flood,
+        "hazard_mm": torch.zeros_like(y_flood),
+        "risk_score": torch.zeros_like(y_flood),
+        "graph_total": y_flood.sum(dim=1),
+    }
+
+
+# Deprecated notebook-derived path retained only temporarily for diff safety.
+def _legacy_train_epoch_unused(model, loader, criterion, optimizer, x_static,
+                edge_index, edge_attr, device, scaler=None, amp_enabled: bool = False,
                 fold_idx=None, epoch_idx=None, total_epochs=None,
                 log_every_batches=25, progress_callback=None):
     model.train()
     total_loss = 0.0
     epoch_start = time.time()
     num_batches = max(len(loader), 1)
-    x_static = x_static.to(device)
-    edge_index = edge_index.to(device)
-    edge_attr = edge_attr.to(device) if edge_attr is not None else None
 
     for batch_idx, (x_dyn, y_flood) in enumerate(loader, start=1):
-        x_dyn   = x_dyn.to(device=device, dtype=torch.float32)    # (B, T, N, D)
-        y_flood = y_flood.to(device=device, dtype=torch.float32)  # (B, N)
+        x_dyn = x_dyn.to(device=device, dtype=torch.float32, non_blocking=True)    # (B, T, N, D)
+        y_flood = y_flood.to(device=device, dtype=torch.float32, non_blocking=True)  # (B, N)
 
         preds = model(
             x_static,
@@ -437,8 +481,8 @@ def train_epoch(model, loader, criterion, optimizer, x_static,
             "graph_total":  y_flood.sum(dim=1),
         }
 
-        loss = criterion(preds, targets)
-        optimizer.zero_grad()
+        loss = criterion(preds, build_targets(y_flood))
+        optimizer.zero_grad(set_to_none=True)
         loss.backward()
         nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
@@ -473,7 +517,7 @@ def train_epoch(model, loader, criterion, optimizer, x_static,
 
 
 @torch.no_grad()
-def eval_epoch(model, loader, criterion, x_static,
+def _legacy_eval_epoch_unused(model, loader, criterion, x_static,
                edge_index, edge_attr, device,
                fold_idx=None, epoch_idx=None, total_epochs=None,
                log_every_batches=25, progress_callback=None, exp_dir=None, hex_ids=None):
@@ -482,9 +526,6 @@ def eval_epoch(model, loader, criterion, x_static,
     all_preds, all_labels = [], []
     eval_start = time.time()
     num_batches = max(len(loader), 1)
-    x_static = x_static.to(device)
-    edge_index = edge_index.to(device)
-    edge_attr = edge_attr.to(device) if edge_attr is not None else None
 
     for batch_idx, (x_dyn, y_flood) in enumerate(loader, start=1):
         x_dyn   = x_dyn.to(device=device, dtype=torch.float32)
@@ -511,7 +552,7 @@ def eval_epoch(model, loader, criterion, x_static,
             "risk_score":  torch.zeros_like(y_flood),
             "graph_total": y_flood.sum(dim=1),
         }
-        total_loss += criterion(preds, targets).item()
+        total_loss += criterion(preds, build_targets(y_flood)).item()
         all_preds.append(preds["flood_prob"].reshape(-1).cpu())
         all_labels.append(y_flood.reshape(-1).cpu())
 
@@ -539,17 +580,209 @@ def eval_epoch(model, loader, criterion, x_static,
     fn = ((pred_cls == 0) & (all_labels == 1)).sum().item()
     precision = tp / (tp + fp + 1e-9)
     recall    = tp / (tp + fn + 1e-9)
-    f1        = 2 * precision * recall / (precision + recall + 1e-9)
+    f1        = 2 * precision * recall / (precision + recall + 1e-9)
+
+    baseline_metrics = {
+        "threshold": 0.5,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+    }
+
+    best_metrics = baseline_metrics
+    for threshold in np.linspace(0.10, 0.90, 17):
+        if abs(float(threshold) - 0.5) < 1e-9:
+            continue
+        pred_cls = (all_preds >= float(threshold)).float()
+        tp = ((pred_cls == 1) & (all_labels == 1)).sum().item()
+        fp = ((pred_cls == 1) & (all_labels == 0)).sum().item()
+        fn = ((pred_cls == 0) & (all_labels == 1)).sum().item()
+        precision_thr = tp / (tp + fp + 1e-9)
+        recall_thr = tp / (tp + fn + 1e-9)
+        f1_thr = 2 * precision_thr * recall_thr / (precision_thr + recall_thr + 1e-9)
+        if f1_thr > best_metrics["f1"]:
+            best_metrics = {
+                "threshold": float(threshold),
+                "precision": precision_thr,
+                "recall": recall_thr,
+                "f1": f1_thr,
+            }
 
     return {
         "loss": total_loss / max(len(loader), 1),
-        "precision": precision,
-        "recall": recall,
-        "f1": f1,
+        "precision": best_metrics["precision"],
+        "recall": best_metrics["recall"],
+        "f1": best_metrics["f1"],
+        "threshold": best_metrics["threshold"],
+        "f1_at_0_5": baseline_metrics["f1"],
     }
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ Expanding Window CV (Step 60) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+def train_epoch_v2(model, loader, criterion, optimizer, x_static,
+                   edge_index, edge_attr, device, scaler=None, amp_enabled: bool = False,
+                   fold_idx=None, epoch_idx=None, total_epochs=None,
+                   log_every_batches=25, progress_callback=None):
+    model.train()
+    total_loss = 0.0
+    epoch_start = time.time()
+    num_batches = max(len(loader), 1)
+
+    for batch_idx, (x_dyn, y_flood) in enumerate(loader, start=1):
+        x_dyn = x_dyn.to(device=device, dtype=torch.float32, non_blocking=True)
+        y_flood = y_flood.to(device=device, dtype=torch.float32, non_blocking=True)
+
+        optimizer.zero_grad(set_to_none=True)
+        with torch.cuda.amp.autocast(enabled=amp_enabled):
+            preds = model(
+                x_static,
+                x_dyn.permute(0, 2, 1, 3),
+                edge_index,
+                edge_attr,
+            )
+            loss = criterion(preds, build_targets(y_flood))
+
+        if scaler is not None and amp_enabled:
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+
+        total_loss += loss.item()
+
+        if (
+            batch_idx == 1
+            or batch_idx % max(log_every_batches, 1) == 0
+            or batch_idx == num_batches
+        ):
+            prefix = f"   [Fold {fold_idx} | Epoch {epoch_idx}/{total_epochs}]"
+            avg_loss = total_loss / batch_idx
+            elapsed = time.time() - epoch_start
+            print(
+                f"{prefix} train batch {batch_idx}/{num_batches} "
+                f"avg_loss={avg_loss:.4f} elapsed={elapsed:.0f}s",
+                flush=True,
+            )
+            if progress_callback is not None:
+                progress_callback({
+                    "phase": "train",
+                    "fold": fold_idx,
+                    "epoch": epoch_idx,
+                    "total_epochs": total_epochs,
+                    "batch_idx": batch_idx,
+                    "num_batches": num_batches,
+                    "avg_loss": avg_loss,
+                    "elapsed_seconds": elapsed,
+                })
+
+    return total_loss / max(len(loader), 1)
+
+
+@torch.no_grad()
+# Deprecated notebook-derived path retained only temporarily for diff safety.
+def eval_epoch_v2(model, loader, criterion, x_static,
+                  edge_index, edge_attr, device,
+                  fold_idx=None, epoch_idx=None, total_epochs=None,
+                  log_every_batches=25, progress_callback=None, exp_dir=None, hex_ids=None):
+    model.eval()
+    total_loss = 0.0
+    all_preds, all_labels = [], []
+    eval_start = time.time()
+    num_batches = max(len(loader), 1)
+    amp_enabled = device.type == "cuda"
+
+    for batch_idx, (x_dyn, y_flood) in enumerate(loader, start=1):
+        x_dyn = x_dyn.to(device=device, dtype=torch.float32, non_blocking=True)
+        y_flood = y_flood.to(device=device, dtype=torch.float32, non_blocking=True)
+
+        with torch.cuda.amp.autocast(enabled=amp_enabled):
+            preds = model(
+                x_static,
+                x_dyn.permute(0, 2, 1, 3),
+                edge_index,
+                edge_attr,
+            )
+            batch_loss = criterion(preds, build_targets(y_flood))
+
+        if batch_idx == 1 and exp_dir is not None:
+            try:
+                sample_probs = preds["flood_prob"][0]
+                viz_dir = Path(exp_dir) / "visualizations"
+                save_gnn_spatial_graph(edge_index, sample_probs, epoch_idx, str(viz_dir))
+            except Exception as e:
+                print(f"    ⚠️ Could not generate graph viz: {e}")
+
+        total_loss += batch_loss.item()
+        all_preds.append(preds["flood_prob"].reshape(-1).cpu())
+        all_labels.append(y_flood.reshape(-1).cpu())
+
+        if (
+            batch_idx == 1
+            or batch_idx % max(log_every_batches, 1) == 0
+            or batch_idx == num_batches
+        ):
+            prefix = f"   [Fold {fold_idx} | Epoch {epoch_idx}/{total_epochs}]"
+            avg_loss = total_loss / batch_idx
+            elapsed = time.time() - eval_start
+            print(
+                f"{prefix} val batch {batch_idx}/{num_batches} "
+                f"avg_loss={avg_loss:.4f} elapsed={elapsed:.0f}s",
+                flush=True,
+            )
+
+    all_preds = torch.cat(all_preds)
+    all_labels = torch.cat(all_labels)
+
+    pred_cls = (all_preds >= 0.5).float()
+    tp = ((pred_cls == 1) & (all_labels == 1)).sum().item()
+    fp = ((pred_cls == 1) & (all_labels == 0)).sum().item()
+    fn = ((pred_cls == 0) & (all_labels == 1)).sum().item()
+    precision = tp / (tp + fp + 1e-9)
+    recall = tp / (tp + fn + 1e-9)
+    f1 = 2 * precision * recall / (precision + recall + 1e-9)
+
+    baseline_metrics = {
+        "threshold": 0.5,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+    }
+
+    best_metrics = baseline_metrics
+    for thr in np.linspace(0.10, 0.90, 17):
+        thr = float(thr)
+        if abs(thr - 0.5) < 1e-9:
+            continue
+        pred_cls = (all_preds >= thr).float()
+        tp = ((pred_cls == 1) & (all_labels == 1)).sum().item()
+        fp = ((pred_cls == 1) & (all_labels == 0)).sum().item()
+        fn = ((pred_cls == 0) & (all_labels == 1)).sum().item()
+        precision_thr = tp / (tp + fp + 1e-9)
+        recall_thr = tp / (tp + fn + 1e-9)
+        f1_thr = 2 * precision_thr * recall_thr / (precision_thr + recall_thr + 1e-9)
+        if f1_thr > best_metrics["f1"]:
+            best_metrics = {
+                "threshold": thr,
+                "precision": precision_thr,
+                "recall": recall_thr,
+                "f1": f1_thr,
+            }
+
+    return {
+        "loss": total_loss / max(len(loader), 1),
+        "precision": best_metrics["precision"],
+        "recall": best_metrics["recall"],
+        "f1": best_metrics["f1"],
+        "threshold": best_metrics["threshold"],
+        "f1_at_0_5": baseline_metrics["f1"],
+    }
+
+
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ Expanding Window CV (Step 60) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 def expanding_window_splits(years, val_window=2):
     """
@@ -586,7 +819,11 @@ def main():
                         help="Progress rendering mode; auto disables tqdm in nohup/non-TTY runs")
     parser.add_argument("--min_batch_size", type=int, default=1,
                         help="Smallest batch size to fall back to after CUDA OOM")
-    parser.add_argument("--early_stop_patience", type=int, default=3,
+    parser.add_argument("--num_workers", type=int, default=4,
+
+                        help="DataLoader worker count; reduce to 2 on smaller machines")
+
+    parser.add_argument("--early_stop_patience", type=int, default=8,
                         help="Stop a fold if validation F1 does not improve for this many epochs")
     parser.add_argument("--early_stop_min_delta", type=float, default=1e-4,
                         help="Minimum validation F1 improvement to reset early stopping patience")
@@ -678,7 +915,7 @@ def main():
         "fold_idx": None,
         "epoch": None,
         "batch_size": args.batch_size,
-        "best_f1": 0.0,
+        "best_f1": 0.0,
         "stale_epochs": 0,
     }
 
@@ -733,7 +970,10 @@ def main():
 
     X_static, hex_ids, feat_cols = load_static_features(data_dir, city)
     hex_weather_mapping = load_hex_weather_mapping(data_dir, city, hex_ids)
-    edge_index, edge_attr = load_graph(data_dir, city, hex_ids=hex_ids)
+    edge_index, edge_attr = load_graph(data_dir, city, hex_ids=hex_ids)
+    X_static = X_static.to(device)
+    edge_index = edge_index.to(device)
+    edge_attr = edge_attr.to(device) if edge_attr is not None else None
 
     # â”€â”€ Resolve years â”€â”€
     weather_path = (data_dir / "processed" / city / "weather_high_res"
@@ -762,7 +1002,9 @@ def main():
         seq_len=args.seq_len,
         use_gat=args.use_gat,
     ).to(device)
-    print(f"ðŸ“Š Expanding-window splits: {len(splits)} folds")
+    best_fold_checkpoint_path = None
+    best_fold_f1 = float("-inf")
+    print(f"ðŸ“Š Expanding-window splits: {len(splits)} folds")
 
     pbar_split = tqdm(splits, desc="Overall CV Progress", unit="fold", disable=not use_tqdm)
     for fold_idx, (train_years, val_years) in enumerate(pbar_split):
@@ -788,7 +1030,9 @@ def main():
         print(f"ðŸ“‚ Loading data for years: {fold_years}")
 
         hazard_df = load_hazard_labels(data_dir, city, args.source, years=fold_years)
-        dynamic_df = load_dynamic_features(data_dir, city, years=fold_years)
+        dynamic_df = load_dynamic_features(data_dir, city, years=fold_years)
+        scale_cols, dyn_means, dyn_stds = fit_dynamic_scaler(dynamic_df, train_years)
+        dynamic_df = apply_dynamic_scaler(dynamic_df, scale_cols, dyn_means, dyn_stds)
 
         # â”€â”€ Build fold-specific tensors â”€â”€
         print("ðŸ”¨ Building fold tensors â€¦")
@@ -816,7 +1060,8 @@ def main():
         train_ds = FloodWindowDataset(
             dynamic_tensor[train_mask], label_tensor[train_mask], args.seq_len, dyn_cols=dyn_cols, keep_dry_ratio=0.10
         )
-        val_ds = FloodWindowDataset(
+        # Validation keeps every eligible window so metrics stay unbiased.
+        val_ds = FloodWindowDataset(
             dynamic_tensor[val_mask], label_tensor[val_mask], args.seq_len, dyn_cols=dyn_cols, keep_dry_ratio=1.0
         )
 
@@ -835,17 +1080,36 @@ def main():
             dynamic_pos_weight = 20.0
             
         print(f"    âš–ï¸ Calculated pos_weight for BCE Loss: {dynamic_pos_weight:.2f}")
-        criterion = UrbanFlowLoss(pos_weight=dynamic_pos_weight).to(device)
+        criterion = UrbanFlowLoss(
+            pos_weight=dynamic_pos_weight,
+            # Hazard/risk labels are not available yet, so keep these heads dormant
+            # instead of training them against fake zeros.
+            w_mse=0.0,
+            w_risk=0.0,
+        ).to(device)
 
         current_batch_size = int(saved_state.get("batch_size", args.batch_size)) if saved_state else args.batch_size
         current_batch_size = max(args.min_batch_size, current_batch_size)
 
-        def make_loaders(batch_size: int):
+        def make_loaders(batch_size: int):
+            pin_memory = device.type == "cuda"
+            persistent_workers = args.num_workers > 0
             train_loader_local = torch.utils.data.DataLoader(
-                train_ds, batch_size=batch_size, shuffle=True, drop_last=True
+                train_ds,
+                batch_size=batch_size,
+                shuffle=True,
+                drop_last=True,
+                num_workers=args.num_workers,
+                pin_memory=pin_memory,
+                persistent_workers=persistent_workers
             )
             val_loader_local = torch.utils.data.DataLoader(
-                val_ds, batch_size=batch_size, shuffle=False
+                val_ds,
+                batch_size=batch_size,
+                shuffle=False,
+                num_workers=args.num_workers,
+                pin_memory=pin_memory,
+                persistent_workers=persistent_workers
             )
             return train_loader_local, val_loader_local
 
@@ -865,7 +1129,9 @@ def main():
         # Reset model + optimizer each fold
         model.apply(lambda m: m.reset_parameters() if hasattr(m, "reset_parameters") else None)
         optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-        scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs)
+        scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs)
+        amp_enabled = device.type == "cuda"
+        scaler = torch.cuda.amp.GradScaler(enabled=amp_enabled)
 
         best_f1 = 0.0
         stale_epochs = 0
@@ -921,9 +1187,10 @@ def main():
                     flush=True,
                 )
                 try:
-                    train_loss = train_epoch(
+                    train_loss = train_epoch_v2(
                         model, train_loader, criterion, optimizer,
-                        X_static, edge_index, edge_attr, device,
+                        X_static, edge_index, edge_attr, device,
+                        scaler=scaler, amp_enabled=amp_enabled,
                         fold_idx=fold_idx + 1,
                         epoch_idx=epoch,
                         total_epochs=args.epochs,
@@ -932,7 +1199,7 @@ def main():
                     )
                     scheduler.step()
 
-                    val_metrics = eval_epoch(
+                    val_metrics = eval_epoch_v2(
                         model, val_loader, criterion,
                         X_static, edge_index, edge_attr, device,
                         fold_idx=fold_idx + 1,
@@ -995,7 +1262,8 @@ def main():
                 f"val_loss={val_metrics['loss']:.4f} | "
                 f"precision={val_metrics['precision']:.4f} | "
                 f"recall={val_metrics['recall']:.4f} | "
-                f"f1={val_metrics['f1']:.4f}",
+                f"f1={val_metrics['f1']:.4f} | thr={val_metrics['threshold']:.2f} "
+                f"(f1@0.50={val_metrics['f1_at_0_5']:.4f})",
                 flush=True,
             )
 
@@ -1025,7 +1293,10 @@ def main():
                 "scheduler_state": scheduler.state_dict(),
                 "val_metrics": val_metrics,
                 "train_loss": train_loss,
-            }, checkpoint_path)
+            }, checkpoint_path)
+            if improved and val_metrics["f1"] > best_fold_f1:
+                best_fold_f1 = val_metrics["f1"]
+                best_fold_checkpoint_path = checkpoint_path
             state = {
                 "run_id": run_id,
                 "exp_dir": str(exp_dir),
@@ -1051,7 +1322,9 @@ def main():
                 "val_loss": val_metrics["loss"],
                 "precision": val_metrics["precision"],
                 "recall": val_metrics["recall"],
-                "f1": val_metrics["f1"],
+                "f1": val_metrics["f1"],
+                "best_threshold": val_metrics["threshold"],
+                "f1_at_0_5": val_metrics["f1_at_0_5"],
                 "elapsed_seconds": elapsed,
                 "checkpoint_path": str(checkpoint_path),
             })
@@ -1116,7 +1389,13 @@ def main():
     exp_dir.mkdir(parents=True, exist_ok=True)
 
     # Model weights
-    torch.save(model.state_dict(), exp_dir / "model.pt")
+    # Export the single best epoch from the single best CV fold as the serving model.
+    if best_fold_checkpoint_path and best_fold_checkpoint_path.exists():
+        best_checkpoint = torch.load(best_fold_checkpoint_path, map_location="cpu")
+        torch.save(best_checkpoint["model_state"], exp_dir / "model.pt")
+        shutil.copy2(best_fold_checkpoint_path, exp_dir / "best_fold_checkpoint.pt")
+    else:
+        torch.save(model.state_dict(), exp_dir / "model.pt")
 
     # Metrics
     with open(exp_dir / "metrics.json", "w") as f:
@@ -1141,8 +1420,8 @@ def main():
         "current_fold_idx": len(splits),
         "next_epoch": 1,
         "all_metrics": all_metrics,
-        "batch_size": current_batch_size if 'current_batch_size' in locals() else args.batch_size,
-        "best_f1": 0.0,
+        "batch_size": current_batch_size if 'current_batch_size' in locals() else args.batch_size,
+        "best_f1": best_fold_f1 if best_fold_f1 != float("-inf") else 0.0,
         "stale_epochs": 0,
     })
     append_jsonl(runtime_log_path, {

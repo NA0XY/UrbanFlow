@@ -1294,3 +1294,85 @@
     - Verified that local APK generation is still blocked by environment constraints outside the code itself: no local Android SDK/`adb` installation was found, and `eas build` cannot proceed without an Expo login or `EXPO_TOKEN`.
 - **Impact:** The mobile monitor code is now cleaner from a lifecycle/memory perspective and Expo-ready, with the remaining APK blocker isolated to missing build credentials/tooling rather than app defects.
 - **Timestamp:** March 24, 2026
+
+---
+## Step 83: Add Live Cluster Telemetry and Fix Threshold-Based Validation F1
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The phone app needed more operational context than the base epoch/loss view, and the current validation F1 signal was misleading because it was effectively being judged at a fixed `0.50` threshold under class imbalance.
+- **Fixes Applied:**
+    - Extended the mobile monitor normalization/render path so the app can display cluster host, live runtime, current fold, train/validation year split, last event name, and last event timestamp from the API payload.
+    - Added a new live telemetry card to the Expo app between the epoch section and batch progress, keeping the existing cyberpunk styling while surfacing HPC execution context in a phone-readable layout.
+    - Enriched the Val F1 card subtitle to show the best observed validation F1, the baseline `F1@0.50`, and the selected threshold so low-F1 situations are easier to diagnose from the handset.
+    - Fixed the validation metric block in `model_training/train_gnn.py` so baseline metrics are computed correctly, then sweep thresholds from `0.10` to `0.90` and report the best validation F1 instead of relying only on `0.50`.
+    - Persisted the selected validation threshold and `f1_at_0_5` into the runtime checkpoint log so the API/app can expose both the optimized and baseline views of model quality.
+    - Re-ran syntax validation for `train_gnn.py`, `hpc-monitor-api/api.py`, and `hpc-monitor-app/App.js` after the changes.
+- **Impact:** The mobile monitor now reads like a live HPC ops panel instead of a bare metric dashboard, and the reported F1 is more defensible because it reflects threshold selection rather than a single arbitrary cutoff.
+- **Timestamp:** March 24, 2026
+
+---
+## Step 84: Correct Trainer Export Semantics and Reduce Label/Loss Mismatch
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** A code review of the ST-GNN trainer surfaced several correctness issues: auxiliary heads were being optimized against placeholder zero targets, the graph-count head pooled with the wrong semantics, fold export saved the last fold instead of the best one, and preprocessing was vulnerable to leakage and misleading imputations.
+- **Fixes Applied:**
+    - Updated `UrbanFlowLoss` usage in the trainer to disable the unsupported hazard/risk losses (`w_mse=0.0`, `w_risk=0.0`) until real labels exist, so those heads no longer spend gradient budget collapsing toward zero.
+    - Switched the graph-level pooling path in `model_training/models.py` from `global_mean_pool` to `global_add_pool` so the count head preserves graph scale when predicting flooded-hex totals.
+    - Reworked static feature imputation in `load_static_features(...)` to fill numeric gaps with per-column medians and append explicit missingness indicators instead of forcing all missing values to physical zero.
+    - Added fold-local dynamic feature standardization using statistics fit only on training years, then applied those statistics before tensor construction to avoid feature-scale imbalance and validation leakage.
+    - Raised the default early-stopping patience from `3` to `8` and enabled configurable `DataLoader` workers with pinned memory for better training stability and throughput on GPU machines.
+    - Tracked the best fold checkpoint across the CV run and now export `model.pt` from that best checkpoint rather than whatever weights happened to remain in memory after the final fold reset.
+    - Preserved the threshold-swept validation F1 output and ensured the trainer still compiles after the refactor.
+- **Impact:** The exported model artifact now corresponds to the best observed fold rather than the last trained fold, the loss no longer optimizes unsupported auxiliary targets, and both preprocessing and graph-level prediction semantics are materially safer for future training runs.
+- **Timestamp:** March 24, 2026
+
+---
+## Step 85: Add Mixed Precision Runtime Path and Non-Blocking Batch Transfers
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** After the correctness pass, the next target was GPU throughput. The notebook-derived train/eval loops still ran in full FP32, kept dead placeholder-target code in the hot path, and did not take advantage of the newly enabled pinned-memory data loading.
+- **Fixes Applied:**
+    - Added clean `train_epoch_v2(...)` and `eval_epoch_v2(...)` runtime paths in `model_training/train_gnn.py` and switched the main training loop to call them instead of the older notebook-converted functions.
+    - Wrapped forward/loss evaluation in CUDA autocast and used `GradScaler` during training so GPU runs can benefit from mixed precision safely.
+    - Enabled non-blocking host-to-device transfers for dynamic windows and labels so pinned-memory DataLoader batches can overlap more effectively with compute.
+    - Removed the dead placeholder target construction from the active runtime path by routing both train and eval through the shared `build_targets(...)` helper.
+    - Preserved the validation threshold sweep and visualization hook in the new eval path so monitoring/log outputs remain compatible with the mobile app and API.
+- **Impact:** The active training path is now materially closer to a production GPU loop: less wasted host/device synchronization, proper AMP support, and no dead auxiliary-target logic in the hot path.
+- **Timestamp:** March 24, 2026
+
+---
+## Step 86: Fix Rain Window Edge Case and Clarify Active Training Semantics
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** A follow-up review identified an off-by-one bug in the cloudburst window logic plus several places where the current training strategy needed clearer in-code intent to avoid future regressions.
+- **Fixes Applied:**
+    - Corrected the rolling rain window indices in `FloodWindowDataset` so the last eligible timestep is evaluated instead of being skipped.
+    - Added an explicit warning when a static feature column is entirely missing and therefore falls back to `0.0` after median imputation fails.
+    - Renamed the threshold loop variable in `eval_epoch_v2(...)` to avoid shadowing and make the threshold-sweep logic easier to read.
+    - Renamed the older notebook-converted train/eval functions to `_legacy_*_unused` so the active `*_v2` runtime path is unambiguous in the file.
+    - Added inline comments documenting three intentional choices: validation keeps all eligible windows, hazard/risk losses are disabled until labels exist, and `model.pt` exports the best epoch from the best fold rather than the final fold.
+- **Impact:** The window sampler no longer drops the terminal rain case, and the trainer code now communicates its active semantics much more clearly to future readers.
+- **Timestamp:** March 24, 2026
+
+---
+## Step 87: Expand Mobile Monitor Into a Live HPC Ops View
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The phone app already showed core metrics, but the final monitoring pass needed a more operational view so the user could understand cluster state, sync freshness, checkpoint progress, and file health at a glance during long HPC runs.
+- **Fixes Applied:**
+    - Extended `hpc-monitor-app/App.js` normalization to consume `checkpoint_count`, `batch_size`, `metrics_file`, `server_time`, and `file_found` from the API payload.
+    - Added relative-time helpers so the app can display server sync age and last-event age instead of only raw timestamps.
+    - Upgraded the live panel into a `CLUSTER LIVE OPS` section that now shows node, runtime, fold, train/val split, last event, event time, event age, and server sync state.
+    - Added a separate `RUN STATE` card that surfaces batch size, checkpoint count, and the active metrics file path, plus a visible `FILE MISSING` state if the backend cannot find the requested log source.
+    - Revalidated the updated React Native app by parsing `App.js` successfully with Babel.
+- **Impact:** The mobile app now behaves more like a remote HPC operations dashboard than a simple metric viewer, which is much closer to the intended final monitoring experience.
+- **Timestamp:** March 24, 2026
+
+---
+## Step 88: Add Live Event Visualization and Full Epoch Result Browsing
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The final app stretch required two missing capabilities: a genuinely live visualization of runtime activity and a way to inspect every epoch checkpoint/result instead of only aggregate charts.
+- **Fixes Applied:**
+    - Extended `hpc-monitor-api/api.py` to emit `recent_events` and `epoch_results` arrays derived from the runtime JSONL log and checkpoint events.
+    - Added `LiveTimeline.js` to visualize the latest runtime events as a horizontal colored activity strip.
+    - Added `EventFeed.js` to show a readable recent event log with timestamps, epoch IDs, and batch progress.
+    - Added `EpochResults.js` with a `SHOW ALL` / `SHOW LATEST` toggle so the phone app can browse all recorded epoch outputs, including train loss, validation loss, F1, selected threshold, and `F1@0.50`.
+    - Wired the new payload fields into `App.js` and inserted the new sections into the main screen beneath the batch progress and charts.
+    - Revalidated both the Python API and the new React Native files through syntax parsing/compilation.
+- **Impact:** The monitor now exposes both live operational activity and full checkpoint history, which makes it much closer to a usable remote training cockpit rather than a static score dashboard.
+- **Timestamp:** March 24, 2026

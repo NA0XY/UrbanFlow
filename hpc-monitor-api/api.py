@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import signal
+import socket
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -37,6 +38,23 @@ def to_number_or_none(value):
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def parse_iso_datetime(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def format_year_range(value):
+    if isinstance(value, list) and value:
+        return f"{value[0]}-{value[-1]}"
+    if value is None:
+        return None
+    return str(value)
 
 
 def read_all_valid_jsonl(path: Path):
@@ -99,6 +117,41 @@ def build_history(epoch_events):
     }
 
 
+def build_epoch_results(epoch_events):
+    results = []
+    for event in epoch_events:
+        results.append({
+            "epoch": event.get("epoch"),
+            "train_loss": to_number_or_none(event.get("train_loss")),
+            "val_loss": to_number_or_none(event.get("val_loss")),
+            "f1": to_number_or_none(event.get("f1")),
+            "best_threshold": to_number_or_none(event.get("best_threshold")),
+            "f1_at_0_5": to_number_or_none(event.get("f1_at_0_5")),
+            "elapsed_seconds": to_number_or_none(event.get("elapsed_seconds")),
+            "checkpoint_path": event.get("checkpoint_path"),
+            "timestamp": event.get("timestamp"),
+        })
+    return results
+
+
+def build_recent_events(runtime_records, limit=18):
+    events = []
+    for record in runtime_records[-limit:]:
+        events.append({
+            "event": record.get("event"),
+            "phase": record.get("phase"),
+            "timestamp": record.get("timestamp"),
+            "fold": record.get("fold"),
+            "epoch": record.get("epoch"),
+            "batch_idx": record.get("batch_idx"),
+            "num_batches": record.get("num_batches"),
+            "avg_loss": to_number_or_none(record.get("avg_loss")),
+            "val_loss": to_number_or_none(record.get("val_loss")),
+            "f1": to_number_or_none(record.get("f1")),
+        })
+    return events
+
+
 def normalize_payload(metrics_path: Path, payload: dict):
     raw = coerce_metrics_payload(payload)
     runtime_log_path = metrics_path if metrics_path.suffix.lower() == ".jsonl" else metrics_path.with_name("training_runtime_log.jsonl")
@@ -108,7 +161,16 @@ def normalize_payload(metrics_path: Path, payload: dict):
     latest_event = runtime_records[-1] if runtime_records else raw
     latest_batch_event = batch_events[-1] if batch_events else {}
     latest_epoch_event = epoch_events[-1] if epoch_events else {}
+    latest_split_event = next(
+        (
+            record for record in reversed(runtime_records)
+            if record.get("train_years") is not None or record.get("val_years") is not None
+        ),
+        {},
+    )
     history = build_history(epoch_events)
+    epoch_results = build_epoch_results(epoch_events)
+    recent_events = build_recent_events(runtime_records)
 
     best_val_loss = None
     best_epoch = None
@@ -120,6 +182,17 @@ def normalize_payload(metrics_path: Path, payload: dict):
             epoch_loss_pairs.append((val_loss, int(epoch_number)))
     if epoch_loss_pairs:
         best_val_loss, best_epoch = min(epoch_loss_pairs, key=lambda item: item[0])
+
+    best_val_f1 = max(history["val_f1"]) if history["val_f1"] else to_number_or_none(raw.get("best_f1"))
+    start_timestamp = None
+    if runtime_records:
+        start_timestamp = parse_iso_datetime(runtime_records[0].get("timestamp"))
+    if start_timestamp is None:
+        start_timestamp = parse_iso_datetime(raw.get("created_at"))
+    last_event_timestamp = parse_iso_datetime(latest_event.get("timestamp")) if latest_event else None
+    runtime_seconds = None
+    if start_timestamp is not None:
+        runtime_seconds = max(0, int((datetime.now(timezone.utc) - start_timestamp).total_seconds()))
 
     normalized = {
         "epoch": raw.get("epoch") or latest_batch_event.get("epoch") or latest_epoch_event.get("epoch") or raw.get("next_epoch"),
@@ -135,6 +208,21 @@ def normalize_payload(metrics_path: Path, payload: dict):
         "lr": raw.get("lr"),
         "status": derive_status(raw.get("status"), latest_event, latest_batch_event),
         "history": history,
+        "epoch_results": epoch_results,
+        "recent_events": recent_events,
+        "cluster_host": socket.gethostname(),
+        "metrics_file": str(metrics_path),
+        "current_fold": raw.get("current_fold") or latest_event.get("fold") or ((raw.get("current_fold_idx") + 1) if raw.get("current_fold_idx") is not None else None),
+        "train_years": format_year_range(latest_split_event.get("train_years")),
+        "val_years": format_year_range(latest_split_event.get("val_years")),
+        "last_event": latest_event.get("event"),
+        "last_event_time": latest_event.get("timestamp"),
+        "runtime_seconds": runtime_seconds,
+        "checkpoint_count": len(epoch_events),
+        "best_f1": raw.get("best_f1") or best_val_f1,
+        "batch_size": raw.get("batch_size"),
+        "best_threshold": latest_epoch_event.get("best_threshold"),
+        "f1_at_0_5": latest_epoch_event.get("f1_at_0_5"),
     }
 
     if normalized["train_loss"] is None:
