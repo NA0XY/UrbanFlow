@@ -1421,3 +1421,15 @@
     - Revalidated the trainer with `py_compile` after the fix.
 - **Impact:** Step 55 should now get past fold tensor construction again instead of crashing on a size mismatch inside the rain-window filter.
 - **Timestamp:** March 24, 2026
+
+---
+## Step 93: Fix AMP/BCE Interaction in the Active Training Loop
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** After fold construction succeeded, the next runtime traceback showed `binary_cross_entropy(...)` failing inside the first training step because the loss was being evaluated inside an autocast region.
+- **Fixes Applied:**
+    - Added a `cast_prediction_dict(...)` helper so the loss sees full `float32` prediction tensors.
+    - Narrowed `torch.amp.autocast(...)` to the model forward pass only and moved loss computation outside autocast.
+    - Updated the AMP API usage from deprecated `torch.cuda.amp.*` calls to `torch.amp.autocast(...)` and `torch.amp.GradScaler(...)`.
+    - Revalidated the trainer with `py_compile` after the AMP patch.
+- **Impact:** The active `train_epoch_v2(...)` and `eval_epoch_v2(...)` paths should now run mixed precision safely without tripping BCE’s autocast restrictions on the first batch.
+- **Timestamp:** March 24, 2026

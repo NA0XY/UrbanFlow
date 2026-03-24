@@ -463,6 +463,13 @@ def build_targets(y_flood: torch.Tensor) -> dict:
     }
 
 
+def cast_prediction_dict(preds: dict) -> dict:
+    return {
+        key: value.float() if torch.is_tensor(value) else value
+        for key, value in preds.items()
+    }
+
+
 # Deprecated notebook-derived path retained only temporarily for diff safety.
 def _legacy_train_epoch_unused(model, loader, criterion, optimizer, x_static,
                 edge_index, edge_attr, device, scaler=None, amp_enabled: bool = False,
@@ -641,14 +648,14 @@ def train_epoch_v2(model, loader, criterion, optimizer, x_static,
         y_flood = y_flood.to(device=device, dtype=torch.float32, non_blocking=True)
 
         optimizer.zero_grad(set_to_none=True)
-        with torch.cuda.amp.autocast(enabled=amp_enabled):
+        with torch.amp.autocast(device_type="cuda", enabled=amp_enabled):
             preds = model(
                 x_static,
                 x_dyn.permute(0, 2, 1, 3),
                 edge_index,
                 edge_attr,
             )
-            loss = criterion(preds, build_targets(y_flood))
+        loss = criterion(cast_prediction_dict(preds), build_targets(y_flood))
 
         if scaler is not None and amp_enabled:
             scaler.scale(loss).backward()
@@ -708,14 +715,14 @@ def eval_epoch_v2(model, loader, criterion, x_static,
         x_dyn = x_dyn.to(device=device, dtype=torch.float32, non_blocking=True)
         y_flood = y_flood.to(device=device, dtype=torch.float32, non_blocking=True)
 
-        with torch.cuda.amp.autocast(enabled=amp_enabled):
+        with torch.amp.autocast(device_type="cuda", enabled=amp_enabled):
             preds = model(
                 x_static,
                 x_dyn.permute(0, 2, 1, 3),
                 edge_index,
                 edge_attr,
             )
-            batch_loss = criterion(preds, build_targets(y_flood))
+        batch_loss = criterion(cast_prediction_dict(preds), build_targets(y_flood))
 
         if batch_idx == 1 and exp_dir is not None:
             try:
@@ -1140,7 +1147,7 @@ def main():
         optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
         scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs)
         amp_enabled = device.type == "cuda"
-        scaler = torch.cuda.amp.GradScaler(enabled=amp_enabled)
+        scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
 
         best_f1 = 0.0
         stale_epochs = 0
