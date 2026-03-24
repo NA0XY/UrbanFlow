@@ -1254,3 +1254,17 @@
     - Kept `DATA_ROOT` as the highest-priority override, so explicit environment configuration still works.
 - **Impact:** Server-side `nohup` runs now pick up the staged data cache by default and no longer require a separate `DATA_ROOT` export just to find fetched training inputs.
 - **Timestamp:** March 23, 2026
+
+---
+## Step 80: Fix Resume Recovery and Restore Backend H3 Map Serving
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The notebook-derived training script had been added as a plain `.py` entrypoint, but resume behavior in `train_gnn.py` was still unsafe when the exact target checkpoint was missing. At the same time, the frontend H3 map was failing because the FastAPI backend was not wiring the prediction router and the route itself still used older H3 APIs.
+- **Fixes Applied:**
+    - Updated `model_training/train_gnn.py` resume logic to fall back to the latest available checkpoint for the current fold when the requested checkpoint file is missing.
+    - Prevented resumed folds from jumping to a later epoch number with freshly reset weights by explicitly restarting from epoch 1 when no usable checkpoint exists.
+    - Corrected the persisted `next_epoch` state after each successful epoch so resume targets the next epoch instead of the one that already finished.
+    - Updated `UrbanFlow_Training_Server.py` so the live dashboard watches the same `_resume_*_fast_run` directory that the launched training command actually uses.
+    - Rewired `backend/app/main.py` to include the API router and enable local frontend CORS.
+    - Replaced deprecated H3 calls in `backend/app/api/routes.py` with the installed H3 v4 API and emitted valid closed GeoJSON polygons for Leaflet.
+- **Impact:** Training resume is now materially safer for long-running server sessions, and the frontend map can fetch and render H3 polygons again from the backend.
+- **Timestamp:** March 24, 2026
