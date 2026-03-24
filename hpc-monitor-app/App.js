@@ -59,6 +59,7 @@ function normalizeMetrics(payload) {
     best_val_loss: toNumberOrNull(payload?.best_val_loss),
     best_epoch: toNumberOrNull(payload?.best_epoch),
     best_f1: toNumberOrNull(payload?.best_f1),
+    best_thr_f1: toNumberOrNull(payload?.best_thr_f1),
     best_threshold: toNumberOrNull(payload?.best_threshold),
     f1_at_0_5: toNumberOrNull(payload?.f1_at_0_5),
     lr: toNumberOrNull(payload?.lr),
@@ -441,9 +442,10 @@ export default function App() {
                 delta={null}
                 trend="higher-is-better"
                 subtitle={
-                  bestKnownValF1 !== null || metrics.f1_at_0_5 !== null || metrics.best_threshold !== null
+                  bestKnownValF1 !== null || metrics.best_thr_f1 !== null || metrics.f1_at_0_5 !== null || metrics.best_threshold !== null
                     ? [
                         bestKnownValF1 !== null ? `BEST ${bestKnownValF1.toFixed(3)}` : null,
+                        metrics.best_thr_f1 !== null ? `BEST-THR ${metrics.best_thr_f1.toFixed(3)}` : null,
                         metrics.f1_at_0_5 !== null ? `F1@0.50 ${metrics.f1_at_0_5.toFixed(3)}` : null,
                         metrics.best_threshold !== null ? `THR ${metrics.best_threshold.toFixed(2)}` : null
                       ]
@@ -587,3 +589,6 @@ const styles = StyleSheet.create({
     marginTop: spacing.sm
   }
 });
+
+
+

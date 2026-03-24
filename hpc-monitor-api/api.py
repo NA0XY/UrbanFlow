@@ -40,6 +40,14 @@ def to_number_or_none(value):
         return None
 
 
+def event_metric(event, *keys):
+    for key in keys:
+        value = to_number_or_none(event.get(key))
+        if value is not None:
+            return value
+    return None
+
+
 def parse_iso_datetime(value):
     if not value:
         return None
@@ -112,7 +120,12 @@ def build_history(epoch_events):
         ],
         "train_f1": [],
         "val_f1": [
-            value for value in (to_number_or_none(event.get("f1")) for event in epoch_events) if value is not None
+            value
+            for value in (
+                event_metric(event, "f1_at_0_5", "best_thr_f1", "f1")
+                for event in epoch_events
+            )
+            if value is not None
         ],
     }
 
@@ -124,7 +137,7 @@ def build_epoch_results(epoch_events):
             "epoch": event.get("epoch"),
             "train_loss": to_number_or_none(event.get("train_loss")),
             "val_loss": to_number_or_none(event.get("val_loss")),
-            "f1": to_number_or_none(event.get("f1")),
+            "f1": event_metric(event, "best_thr_f1", "f1", "f1_at_0_5"),
             "best_threshold": to_number_or_none(event.get("best_threshold")),
             "f1_at_0_5": to_number_or_none(event.get("f1_at_0_5")),
             "elapsed_seconds": to_number_or_none(event.get("elapsed_seconds")),
@@ -147,7 +160,7 @@ def build_recent_events(runtime_records, limit=18):
             "num_batches": record.get("num_batches"),
             "avg_loss": to_number_or_none(record.get("avg_loss")),
             "val_loss": to_number_or_none(record.get("val_loss")),
-            "f1": to_number_or_none(record.get("f1")),
+            "f1": event_metric(record, "f1_at_0_5", "best_thr_f1", "f1"),
         })
     return events
 
@@ -184,6 +197,16 @@ def normalize_payload(metrics_path: Path, payload: dict):
         best_val_loss, best_epoch = min(epoch_loss_pairs, key=lambda item: item[0])
 
     best_val_f1 = max(history["val_f1"]) if history["val_f1"] else to_number_or_none(raw.get("best_f1"))
+    best_threshold_f1 = max(
+        (
+            value for value in (
+                event_metric(event, "best_thr_f1", "f1")
+                for event in epoch_events
+            )
+            if value is not None
+        ),
+        default=to_number_or_none(raw.get("best_thr_f1")),
+    )
     start_timestamp = None
     if runtime_records:
         start_timestamp = parse_iso_datetime(runtime_records[0].get("timestamp"))
@@ -223,6 +246,7 @@ def normalize_payload(metrics_path: Path, payload: dict):
         "batch_size": raw.get("batch_size"),
         "best_threshold": latest_epoch_event.get("best_threshold"),
         "f1_at_0_5": latest_epoch_event.get("f1_at_0_5"),
+        "best_thr_f1": latest_epoch_event.get("best_thr_f1") or best_threshold_f1,
     }
 
     if normalized["train_loss"] is None:
@@ -230,7 +254,7 @@ def normalize_payload(metrics_path: Path, payload: dict):
     if normalized["val_loss"] is None:
         normalized["val_loss"] = latest_epoch_event.get("val_loss")
     if normalized["val_f1"] is None:
-        normalized["val_f1"] = latest_epoch_event.get("f1") or raw.get("best_f1")
+        normalized["val_f1"] = event_metric(latest_epoch_event, "f1_at_0_5", "best_thr_f1", "f1") or raw.get("best_f1")
     if normalized["best_val_loss"] is None:
         normalized["best_val_loss"] = best_val_loss
     if normalized["best_epoch"] is None:
@@ -355,3 +379,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
