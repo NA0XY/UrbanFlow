@@ -1446,3 +1446,14 @@
     - Revalidated the trainer with `py_compile` after the AMP patch.
 - **Impact:** The active `train_epoch_v2(...)` and `eval_epoch_v2(...)` paths should now run mixed precision safely without tripping BCE’s autocast restrictions on the first batch.
 - **Timestamp:** March 24, 2026
+
+---
+## Step 96: Add Dedicated Project Guide and Refresh Root README
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The repo had grown well beyond the original README, and the user asked for a full explanation of the project, training flow, parameters, monitoring stack, and runtime artifacts in a maintainable repo document.
+- **Fixes Applied:**
+    - Added `docs/PROJECT_GUIDE.md` as a detailed operational guide covering the end-to-end pipeline, model structure, runtime files, resume behavior, training metrics, monitor stack, and current CLI parameters.
+    - Rewrote `README.md` into a cleaner front page that points directly to the detailed guide and the most important project entry points.
+    - Preserved the repo-specific references to the trainer, model, monitor API, mobile app, notebooks, and developer log so the docs remain actionable instead of generic.
+- **Impact:** The project now has a single detailed guide for onboarding and future maintenance, while the root README works as a concise navigation layer instead of trying to hold every detail itself.
+- **Timestamp:** March 24, 2026

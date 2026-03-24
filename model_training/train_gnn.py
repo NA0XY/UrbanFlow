@@ -704,7 +704,7 @@ def eval_epoch(
             try:
                 sample_probs = preds["flood_prob"][0]
                 viz_dir      = Path(exp_dir) / "visualizations"
-                save_gnn_spatial_graph(edge_index, sample_probs, epoch_idx, str(viz_dir))
+                save_gnn_spatial_graph(edge_index, sample_probs, epoch_idx, str(viz_dir), hex_ids=hex_ids)
             except Exception as exc:
                 print(f"    ??  Could not generate graph viz: {exc}", flush=True)
 
@@ -1459,5 +1459,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
