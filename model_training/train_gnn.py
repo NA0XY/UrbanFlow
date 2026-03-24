@@ -1,11 +1,11 @@
-﻿"""
+"""
 UrbanFlow ST-GNN Training Script  (Steps 55, 59-61)
-────────────────────────────────────────────────────
+----------------------------------------------------
 Constructs PyG tensors, runs Expanding-Window temporal CV,
 and exports all artifacts. Includes Vectorized Smart Downsampling
 and Spatial Graph Visualizations.
 
-🏗 Compute requirement:  **GPU (NVIDIA T4 / V100 — 16 GB VRAM)**
+?? Compute requirement:  **GPU (NVIDIA T4 / V100 � 16 GB VRAM)**
 
 Usage
 -----
@@ -47,7 +47,7 @@ from models import UrbanFlowSTGNN, UrbanFlowLoss
 from training_viz import save_geographic_h3_map, save_gnn_spatial_graph
 
 
-# ────────────────── Utilities ──────────────────
+# ------------------ Utilities ------------------
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -131,7 +131,7 @@ def should_use_tqdm(mode: str) -> bool:
     return bool(getattr(sys.stdout, "isatty", lambda: False)())
 
 
-# ────────────────── Reproducibility (Step 60) ──────────────────
+# ------------------ Reproducibility (Step 60) ------------------
 
 def seed_everything(seed: int = 42) -> None:
     """Lock all random sources for deterministic training."""
@@ -142,7 +142,7 @@ def seed_everything(seed: int = 42) -> None:
     torch.backends.cudnn.benchmark = False
 
 
-# ────────────────── Data Loading (Step 55) ──────────────────
+# ------------------ Data Loading (Step 55) ------------------
 
 def load_graph(data_dir: Path, city: str, hex_ids: list[str] = None):
     """Load directed adjacency (edge_index) and edge weights (slope)."""
@@ -222,7 +222,7 @@ def load_static_features(data_dir: Path, city: str):
         median = float(np.median(finite_vals)) if finite_vals.size else 0.0
         if not np.isfinite(median):
             print(
-                f"⚠️  Static feature '{col}' is fully missing; filling with 0.0.",
+                f"??  Static feature '{col}' is fully missing; filling with 0.0.",
                 flush=True,
             )
             median = 0.0
@@ -297,7 +297,7 @@ def load_dynamic_features(data_dir: Path, city: str, years: list[int] = None) ->
     return df
 
 
-# ────────────────── Feature Normalisation ──────────────────
+# ------------------ Feature Normalisation ------------------
 
 def _finite_float64(series) -> np.ndarray:
     arr = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
@@ -338,7 +338,7 @@ def apply_dynamic_scaler(
     """
     Apply z-score normalisation in-place (copy).
     NaN / inf values are replaced with the training mean (i.e. 0 after scaling)
-    before normalisation — never with literal 0 — so missingness is treated
+    before normalisation � never with literal 0 � so missingness is treated
     as a typical observation rather than an extreme value.
     """
     scaled = dynamic_df.copy()
@@ -348,17 +348,17 @@ def apply_dynamic_scaler(
         )
         invalid = ~np.isfinite(arr)
         if invalid.any():
-            arr[invalid] = means[col]  # → 0 after z-score
+            arr[invalid] = means[col]  # ? 0 after z-score
         scaled[col] = ((arr - means[col]) / stds[col]).astype(np.float32)
     return scaled
 
 
-# ────────────────── Graph / Label Tensor Builders ──────────────────
+# ------------------ Graph / Label Tensor Builders ------------------
 
 def load_hex_weather_mapping(
     data_dir: Path, city: str, hex_ids: list[str]
 ) -> pd.DataFrame:
-    """Load hex → weather-node mapping aligned to the static hex ordering."""
+    """Load hex ? weather-node mapping aligned to the static hex ordering."""
     mapping_path = (
         data_dir / "processed" / city / "weather_high_res"
         / f"{city}_hex_weather_mapping.parquet"
@@ -449,15 +449,15 @@ def build_label_tensor(
     return torch.from_numpy(labels_np)
 
 
-# ────────────────── Sliding Window Dataset (Vectorized Cloudburst) ──────────────────
+# ------------------ Sliding Window Dataset (Vectorized Cloudburst) ------------------
 
 class FloodWindowDataset(torch.utils.data.Dataset):
     """
     Sliding-window dataset over hourly flood data.
 
     Returns (x_window, y_label) pairs where:
-      x_window : (seq_len, N, D_dyn)  — dynamic features over the look-back window
-      y_label  : (N,)                 — binary flood label at the target timestep
+      x_window : (seq_len, N, D_dyn)  � dynamic features over the look-back window
+      y_label  : (N,)                 � binary flood label at the target timestep
 
     Applies Vectorized Cloudburst Downsampling to trim dry-weather windows
     while retaining 100 % of flooded timesteps and all rain-event windows.
@@ -483,14 +483,14 @@ class FloodWindowDataset(torch.utils.data.Dataset):
                 if "rain" in c.lower() or "precip" in c.lower()
             ]
 
-        print(f"    ⏳ Applying Vectorized Smart Downsampling "
+        print(f"    ? Applying Vectorized Smart Downsampling "
               f"(keep_dry_ratio={keep_dry_ratio})...", flush=True)
         T = dynamic_tensor.size(0)
 
-        # ── 1. Keep every timestep where at least one hex flooded ──
+        # -- 1. Keep every timestep where at least one hex flooded --
         flood_mask = self.labels.sum(dim=1) > 0  # (T,)
 
-        # ── 2. Keep every window where meaningful rain fell (cloudburst detection) ──
+        # -- 2. Keep every window where meaningful rain fell (cloudburst detection) --
         rain_mask = torch.zeros(T, dtype=torch.bool, device=self.labels.device)
         if rain_indices:
             # Max rain across all hexes for each hour, then rolling window sum.
@@ -503,10 +503,10 @@ class FloodWindowDataset(torch.utils.data.Dataset):
         else:
             rain_mask[:] = True  # fallback when no rain column present
 
-        # ── 3. Keep a random fraction of dry/non-rain windows ──
+        # -- 3. Keep a random fraction of dry/non-rain windows --
         random_mask = torch.rand(T, device=self.labels.device) < keep_dry_ratio
 
-        # ── 4. Combine and enforce minimum valid window length ──
+        # -- 4. Combine and enforce minimum valid window length --
         final_mask = flood_mask | rain_mask | random_mask
         final_mask[:seq_len] = False  # insufficient look-back
 
@@ -516,7 +516,7 @@ class FloodWindowDataset(torch.utils.data.Dataset):
         new_size = len(self.valid_t)
         reduction = 100.0 * (1.0 - new_size / original)
         print(
-            f"    📉 Downsampled: {original:,} → {new_size:,} "
+            f"    ?? Downsampled: {original:,} ? {new_size:,} "
             f"({reduction:.1f}% reduction)",
             flush=True,
         )
@@ -531,7 +531,7 @@ class FloodWindowDataset(torch.utils.data.Dataset):
         return x_window, y
 
 
-# ────────────────── Target / Prediction Helpers ──────────────────
+# ------------------ Target / Prediction Helpers ------------------
 
 def build_targets(y_flood: torch.Tensor) -> dict:
     """
@@ -554,9 +554,27 @@ def cast_prediction_dict(preds: dict) -> dict:
         k: v.float() if torch.is_tensor(v) else v
         for k, v in preds.items()
     }
+def summarize_batch_tensors(preds: dict, targets: dict) -> dict:
+    summary = {}
+    tensor_map = {
+        "flood_prob": preds.get("flood_prob"),
+        "graph_total_pred": preds.get("graph_total"),
+        "graph_total_target": targets.get("graph_total"),
+        "flood_label": targets.get("flood_label"),
+    }
+    for name, tensor in tensor_map.items():
+        if not torch.is_tensor(tensor):
+            continue
+        flat = tensor.detach().reshape(-1).float()
+        finite_mask = torch.isfinite(flat)
+        summary[name] = {
+            "finite_fraction": float(finite_mask.float().mean().item()) if flat.numel() else 1.0,
+            "min": float(flat[finite_mask].min().item()) if finite_mask.any() else None,
+            "max": float(flat[finite_mask].max().item()) if finite_mask.any() else None,
+        }
+    return summary
 
-
-# ────────────────── Training Loop ──────────────────
+# ------------------ Training Loop ------------------
 
 def train_epoch(
     model,
@@ -589,12 +607,19 @@ def train_epoch(
         with torch.amp.autocast(device_type="cuda", enabled=amp_enabled):
             preds = model(
                 x_static,
-                x_dyn.permute(0, 2, 1, 3),  # (B, T, N, D) → (B, N, T, D)
+                x_dyn.permute(0, 2, 1, 3),  # (B, T, N, D) ? (B, N, T, D)
                 edge_index,
                 edge_attr,
             )
         # Loss computed in float32 outside autocast for numerical stability.
-        loss = criterion(cast_prediction_dict(preds), build_targets(y_flood))
+        preds = cast_prediction_dict(preds)
+        targets = build_targets(y_flood)
+        loss = criterion(preds, targets)
+        if not torch.isfinite(loss):
+            raise RuntimeError(
+                f"Non-finite train loss at fold={fold_idx} epoch={epoch_idx} batch={batch_idx}: "
+                f"{json.dumps(summarize_batch_tensors(preds, targets))}"
+            )
 
         if scaler is not None and amp_enabled:
             scaler.scale(loss).backward()
@@ -674,18 +699,25 @@ def eval_epoch(
                 edge_attr,
             )
 
-        # ── Optional: spatial graph visualisation on first batch ──
+        # -- Optional: spatial graph visualisation on first batch --
         if batch_idx == 1 and exp_dir is not None:
             try:
                 sample_probs = preds["flood_prob"][0]
                 viz_dir      = Path(exp_dir) / "visualizations"
                 save_gnn_spatial_graph(edge_index, sample_probs, epoch_idx, str(viz_dir))
             except Exception as exc:
-                print(f"    ⚠️  Could not generate graph viz: {exc}", flush=True)
+                print(f"    ??  Could not generate graph viz: {exc}", flush=True)
 
-        batch_loss = criterion(cast_prediction_dict(preds), build_targets(y_flood))
+        preds = cast_prediction_dict(preds)
+        targets = build_targets(y_flood)
+        batch_loss = criterion(preds, targets)
+        if not torch.isfinite(batch_loss):
+            raise RuntimeError(
+                f"Non-finite val loss at fold={fold_idx} epoch={epoch_idx} batch={batch_idx}: "
+                f"{json.dumps(summarize_batch_tensors(preds, targets))}"
+            )
         total_loss += batch_loss.item()
-        all_preds.append(preds["flood_prob"].reshape(-1).cpu())
+        all_preds.append(preds["flood_prob"].clamp(0.0, 1.0).reshape(-1).cpu())
         all_labels.append(y_flood.reshape(-1).cpu())
 
         if (
@@ -705,8 +737,8 @@ def eval_epoch(
     all_preds  = torch.cat(all_preds)
     all_labels = torch.cat(all_labels)
 
-    # ── Fixed-threshold metrics (used for early stopping) ──
-    # Early stopping uses f1_at_0_5 — the honest, unoptimised metric.
+    # -- Fixed-threshold metrics (used for early stopping) --
+    # Early stopping uses f1_at_0_5 � the honest, unoptimised metric.
     # Threshold search is reported separately for analysis only; using the
     # best threshold from the val set for early stopping would inflate the
     # metric by overfitting the threshold to validation noise.
@@ -718,7 +750,7 @@ def eval_epoch(
     recall    = tp / (tp + fn + 1e-9)
     f1_at_0_5 = 2 * precision * recall / (precision + recall + 1e-9)
 
-    # ── Threshold search (informational only — not used for early stopping) ──
+    # -- Threshold search (informational only � not used for early stopping) --
     best_thr_metrics = {"threshold": 0.5, "precision": precision,
                         "recall": recall, "f1": f1_at_0_5}
     for thr in np.linspace(0.10, 0.90, 17):
@@ -746,13 +778,13 @@ def eval_epoch(
         "f1_at_0_5":      f1_at_0_5,
         "precision":      precision,
         "recall":         recall,
-        # best_threshold / best_f1 are informational — do not use for model selection.
+        # best_threshold / best_f1 are informational � do not use for model selection.
         "best_threshold": best_thr_metrics["threshold"],
         "best_f1":        best_thr_metrics["f1"],
     }
 
 
-# ────────────────── Expanding Window CV (Step 60) ──────────────────
+# ------------------ Expanding Window CV (Step 60) ------------------
 
 def expanding_window_splits(years, val_window: int = 2):
     """
@@ -761,7 +793,7 @@ def expanding_window_splits(years, val_window: int = 2):
     Example with val_window=2:
       train 2004-2012, val 2013-2014
       train 2004-2014, val 2015-2016
-      …
+      �
     """
     years = sorted(years)
     min_train = 5  # require at least 5 years of training history
@@ -769,7 +801,7 @@ def expanding_window_splits(years, val_window: int = 2):
         yield years[:i], years[i: i + val_window]
 
 
-# ────────────────── Main ──────────────────
+# ------------------ Main ------------------
 
 def main():
     parser = argparse.ArgumentParser(description="UrbanFlow ST-GNN Training")
@@ -809,7 +841,7 @@ def main():
     seed_everything(args.seed)
     device     = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp_enabled = (device.type == "cuda") and (not args.no_amp)
-    print(f"🔧 Device: {device}  |  AMP: {amp_enabled}", flush=True)
+    print(f"?? Device: {device}  |  AMP: {amp_enabled}", flush=True)
 
     city     = args.city.lower()
     use_tqdm = should_use_tqdm(args.progress_mode)
@@ -840,7 +872,7 @@ def main():
         resume_fold_idx = int(saved_state.get("current_fold_idx", 0))
         resume_epoch    = int(saved_state.get("next_epoch", 1))
         print(
-            f"♻️  Resuming run {run_id} from fold {resume_fold_idx + 1}, "
+            f"??  Resuming run {run_id} from fold {resume_fold_idx + 1}, "
             f"epoch {resume_epoch}",
             flush=True,
         )
@@ -877,13 +909,13 @@ def main():
         "config":    resume_config,
         "exp_dir":   str(exp_dir),
     })
-    print(f"📂 Training data root: {data_dir}", flush=True)
-    print(f"💾 Final artifact dir: {exp_dir}", flush=True)
-    print(f"♻️  Resume state dir:  {resume_dir}", flush=True)
-    print(f"🧱 Checkpoints dir:   {checkpoints_dir}", flush=True)
-    print(f"📟 Progress mode:      {'tqdm' if use_tqdm else 'plain'}", flush=True)
+    print(f"?? Training data root: {data_dir}", flush=True)
+    print(f"?? Final artifact dir: {exp_dir}", flush=True)
+    print(f"??  Resume state dir:  {resume_dir}", flush=True)
+    print(f"?? Checkpoints dir:   {checkpoints_dir}", flush=True)
+    print(f"?? Progress mode:      {'tqdm' if use_tqdm else 'plain'}", flush=True)
 
-    # ── Mutable runtime state (updated in signal handler) ──
+    # -- Mutable runtime state (updated in signal handler) --
     runtime_state = {
         "fold_idx":   None,
         "epoch":      None,
@@ -925,7 +957,7 @@ def main():
 
     def _signal_handler(signum, _frame):
         signame = signal.Signals(signum).name
-        print(f"\n⚠️  Received {signame}; saving resume state before exit.", flush=True)
+        print(f"\n??  Received {signame}; saving resume state before exit.", flush=True)
         persist_interrupted_state(signame)
         raise SystemExit(128 + signum)
 
@@ -940,7 +972,7 @@ def main():
             **payload,
         })
 
-    # ── Static data (loaded once; moved to GPU once) ──
+    # -- Static data (loaded once; moved to GPU once) --
     X_static, hex_ids, feat_cols = load_static_features(data_dir, city)
     hex_weather_mapping           = load_hex_weather_mapping(data_dir, city, hex_ids)
     edge_index, edge_attr         = load_graph(data_dir, city, hex_ids=hex_ids)
@@ -948,7 +980,7 @@ def main():
     edge_index = edge_index.to(device)
     edge_attr  = edge_attr.to(device) if edge_attr is not None else None
 
-    # ── Resolve available years ──
+    # -- Resolve available years --
     weather_path = (
         data_dir / "processed" / city / "weather_high_res"
         / f"{city}_hourly_weather_nodes.parquet"
@@ -960,7 +992,7 @@ def main():
     del ts_table
     gc.collect()
 
-    # ── Build CV splits ──
+    # -- Build CV splits --
     splits = list(expanding_window_splits(ts_years))
 
     # Probe one year to learn dynamic column names before entering fold loop.
@@ -984,20 +1016,20 @@ def main():
     best_fold_checkpoint_path: Optional[Path] = None
     best_fold_f1: float = float("-inf")
 
-    print(f"📊 Expanding-window splits: {len(splits)} folds", flush=True)
+    print(f"?? Expanding-window splits: {len(splits)} folds", flush=True)
 
     pbar_split = tqdm(
         splits, desc="Overall CV Progress", unit="fold", disable=not use_tqdm
     )
     for fold_idx, (train_years, val_years) in enumerate(pbar_split):
         if fold_idx < resume_fold_idx:
-            print(f"↪ Skipping completed fold {fold_idx + 1} from resumed state",
+            print(f"? Skipping completed fold {fold_idx + 1} from resumed state",
                   flush=True)
             continue
 
         print(f"\n{'=' * 50}")
         print(f"  FOLD {fold_idx + 1}: Train {train_years[0]}-{train_years[-1]}"
-              f" → Val {val_years[0]}-{val_years[-1]}")
+              f" ? Val {val_years[0]}-{val_years[-1]}")
         print(f"{'=' * 50}")
         append_jsonl(runtime_log_path, {
             "event":       "fold_started",
@@ -1008,9 +1040,9 @@ def main():
             "val_years":   val_years,
         })
 
-        # ── Load fold data ──
+        # -- Load fold data --
         fold_years = list(train_years) + list(val_years)
-        print(f"📂 Loading data for years: {fold_years}", flush=True)
+        print(f"?? Loading data for years: {fold_years}", flush=True)
         hazard_df  = load_hazard_labels(data_dir, city, args.source, years=fold_years)
         dynamic_df = load_dynamic_features(data_dir, city, years=fold_years)
 
@@ -1018,12 +1050,12 @@ def main():
         scale_cols, dyn_means, dyn_stds = fit_dynamic_scaler(dynamic_df, train_years)
         dynamic_df = apply_dynamic_scaler(dynamic_df, scale_cols, dyn_means, dyn_stds)
 
-        # ── Build tensors ──
-        print("🔨 Building fold tensors…", flush=True)
+        # -- Build tensors --
+        print("?? Building fold tensors�", flush=True)
         timestamps = sorted(hazard_df["timestamp"].unique())
         if args.smoke:
             timestamps = timestamps[:200]
-            print(f"   🔥 Smoke mode: {len(timestamps)} timesteps", flush=True)
+            print(f"   ?? Smoke mode: {len(timestamps)} timesteps", flush=True)
 
         dynamic_tensor, dyn_cols = build_dynamic_tensor(
             dynamic_df, timestamps, hex_ids, hex_weather_mapping
@@ -1032,7 +1064,7 @@ def main():
         del hazard_df, dynamic_df
         gc.collect()
 
-        # ── Split into train / val subsets ──
+        # -- Split into train / val subsets --
         ts_arr     = pd.DatetimeIndex(timestamps)
         train_mask = ts_arr.year.isin(train_years)
         val_mask   = ts_arr.year.isin(val_years)
@@ -1048,10 +1080,10 @@ def main():
         )
 
         if len(train_ds) == 0 or len(val_ds) == 0:
-            print("  ⚠️  Insufficient data for this fold, skipping.", flush=True)
+            print("  ??  Insufficient data for this fold, skipping.", flush=True)
             continue
 
-        # ── Dynamic BCE loss weighting ──
+        # -- Dynamic BCE loss weighting --
         total_samples = label_tensor[train_mask].numel()
         total_floods  = label_tensor[train_mask].sum().item()
         if total_floods > 0:
@@ -1059,7 +1091,7 @@ def main():
             dynamic_pos_weight = min(max(raw_weight, 20.0), 150.0)
         else:
             dynamic_pos_weight = 20.0
-        print(f"    ⚖️  pos_weight for BCE: {dynamic_pos_weight:.2f}", flush=True)
+        print(f"    ??  pos_weight for BCE: {dynamic_pos_weight:.2f}", flush=True)
 
         criterion = UrbanFlowLoss(
             pos_weight=dynamic_pos_weight,
@@ -1067,6 +1099,7 @@ def main():
             # to prevent the loss from training them against fake zero targets.
             w_mse=0.0,
             w_risk=0.0,
+            w_graph=0.0,
         ).to(device)
 
         current_batch_size = (
@@ -1103,7 +1136,7 @@ def main():
             flush=True,
         )
 
-        # ── Reset model + optimiser for this fold ──
+        # -- Reset model + optimiser for this fold --
         model.apply(lambda m: m.reset_parameters() if hasattr(m, "reset_parameters") else None)
         optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
         scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs)
@@ -1113,7 +1146,7 @@ def main():
         stale_epochs = 0
         start_epoch  = 1
 
-        # ── Resume checkpoint (if applicable) ──
+        # -- Resume checkpoint (if applicable) --
         if fold_idx == resume_fold_idx and saved_state:
             cp_path = checkpoints_dir / f"fold_{fold_idx + 1:02d}_epoch_{resume_epoch:03d}.pt"
             if not cp_path.exists():
@@ -1131,13 +1164,13 @@ def main():
                 stale_epochs = int(ckpt.get("stale_epochs", 0))
                 start_epoch  = min(int(ckpt.get("epoch", 0)) + 1, args.epochs)
                 print(
-                    f"   ↪ Loaded {cp_path.name}; resuming at epoch {start_epoch}",
+                    f"   ? Loaded {cp_path.name}; resuming at epoch {start_epoch}",
                     flush=True,
                 )
             else:
                 start_epoch = 1
                 print(
-                    f"   ↪ Resume state found for fold {fold_idx + 1} but no "
+                    f"   ? Resume state found for fold {fold_idx + 1} but no "
                     f"checkpoint exists; restarting from epoch 1",
                     flush=True,
                 )
@@ -1200,7 +1233,7 @@ def main():
                         raise
                     print(
                         f"   [Fold {fold_idx + 1}] CUDA OOM at epoch {epoch}; "
-                        f"reducing batch {current_batch_size} → {new_bs} and retrying",
+                        f"reducing batch {current_batch_size} ? {new_bs} and retrying",
                         flush=True,
                     )
                     append_jsonl(runtime_log_path, {
@@ -1250,7 +1283,7 @@ def main():
                 "f1@0.5":  f"{val_metrics['f1_at_0_5']:.4f}",
             })
 
-            # ── Early stopping: compare against f1_at_0_5 (honest metric) ──
+            # -- Early stopping: compare against f1_at_0_5 (honest metric) --
             improved = val_metrics["f1_at_0_5"] > (best_f1 + args.early_stop_min_delta)
             if improved:
                 best_f1      = val_metrics["f1_at_0_5"]
@@ -1260,7 +1293,7 @@ def main():
             runtime_state["best_f1"]      = best_f1
             runtime_state["stale_epochs"] = stale_epochs
 
-            # ── Checkpoint ──
+            # -- Checkpoint --
             cp_path = checkpoints_dir / f"fold_{fold_idx + 1:02d}_epoch_{epoch:03d}.pt"
             torch.save({
                 "run_id":         run_id,
@@ -1362,14 +1395,14 @@ def main():
         saved_state  = load_resume_state(resume_state_path)
         resume_epoch = 1
 
-        # ── Cleanup fold memory ──
+        # -- Cleanup fold memory --
         del train_ds, val_ds, train_loader, val_loader, dynamic_tensor, label_tensor
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         gc.collect()
 
-    # ────────────── Export Artifacts (Step 61) ──────────────────
-    print("\n💾 Exporting artifacts…", flush=True)
+    # -------------- Export Artifacts (Step 61) ------------------
+    print("\n?? Exporting artifacts�", flush=True)
     exp_dir.mkdir(parents=True, exist_ok=True)
 
     # Export the best epoch from the best CV fold as the serving model.
@@ -1420,9 +1453,11 @@ def main():
         "num_folds":  len(all_metrics),
     })
 
-    print(f"✅ Artifacts saved to: {exp_dir}", flush=True)
-    print("✅ Training complete.", flush=True)
+    print(f"? Artifacts saved to: {exp_dir}", flush=True)
+    print("? Training complete.", flush=True)
 
 
 if __name__ == "__main__":
     main()
+
+

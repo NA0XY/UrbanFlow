@@ -219,8 +219,11 @@ class UrbanFlowSTGNN(nn.Module):
                                      device=h_temp.device).repeat_interleave(N)
             else:
                 batch = torch.zeros(N, dtype=torch.long, device=h_temp.device)
-        h_pool      = global_add_pool(h_temp.reshape(-1, h_temp.size(-1)), batch)  # (B, H)
-        graph_total = self.head_graph(h_pool).squeeze(-1)              # (B,)
+        h_pool = global_add_pool(
+            h_temp.reshape(-1, h_temp.size(-1)).float(),
+            batch,
+        )  # (B, H)
+        graph_total = self.head_graph(h_pool).squeeze(-1).float()      # (B,)
 
         return {
             "flood_prob":  flood_prob,
@@ -271,8 +274,9 @@ class UrbanFlowLoss(nn.Module):
         pos_weight  = torch.full_like(targets["flood_label"], self.pos_weight)
         base_weight = torch.ones_like(targets["flood_label"])
         weight = torch.where(targets["flood_label"] == 1, pos_weight, base_weight)
+        flood_prob = preds["flood_prob"].float().clamp(1e-6, 1.0 - 1e-6)
         bce_loss = nn.functional.binary_cross_entropy(
-            preds["flood_prob"],
+            flood_prob,
             targets["flood_label"].float(),
             weight=weight,
         )
@@ -294,3 +298,5 @@ class UrbanFlowLoss(nn.Module):
             preds["graph_total"], targets["graph_total"]
         )
         return total
+
+
