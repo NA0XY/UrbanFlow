@@ -1268,6 +1268,19 @@
     - Replaced deprecated H3 calls in `backend/app/api/routes.py` with the installed H3 v4 API and emitted valid closed GeoJSON polygons for Leaflet.
 - **Impact:** Training resume is now materially safer for long-running server sessions, and the frontend map can fetch and render H3 polygons again from the backend.
 - **Timestamp:** March 24, 2026
+- 
+---
+## Step 94: Stabilize Non-Finite Losses in the Active ST-GNN Training Path
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The next HPC run no longer crashed on setup, but both train and validation loss drifted to `inf` mid-epoch while F1 remained finite, pointing to a numeric instability in the active loss path rather than a loader failure.
+- **Fixes Applied:**
+    - Forced the graph-count pooling/head path in `model_training/models.py` to run in `float32` so `global_add_pool(...)` does not overflow under AMP when summing thousands of node embeddings.
+    - Clamped `flood_prob` to `[1e-6, 1 - 1e-6]` before `binary_cross_entropy(...)` to avoid infinite BCE from exact `0` or `1` probabilities.
+    - Added `summarize_batch_tensors(...)` plus fail-fast non-finite checks in `train_epoch_v2(...)` and `eval_epoch_v2(...)` so the next bad batch raises immediately with tensor-range diagnostics instead of logging `avg_loss=inf` for hundreds of steps.
+    - Disabled the graph-count loss term for the current training phase with `w_graph=0.0`, keeping the head present but preventing an unstable auxiliary target from drowning the classifier.
+    - Revalidated `model_training/train_gnn.py` and `model_training/models.py` with `py_compile`.
+- **Impact:** The active training loop should now be much more resistant to AMP-related overflow, and any remaining numeric issue will surface with a focused diagnostic payload instead of silently corrupting the epoch.
+- **Timestamp:** March 24, 2026
 
 ---
 ## Step 81: Add HPC Metrics API and Android Expo Monitor App
