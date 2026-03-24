@@ -1268,3 +1268,29 @@
     - Replaced deprecated H3 calls in `backend/app/api/routes.py` with the installed H3 v4 API and emitted valid closed GeoJSON polygons for Leaflet.
 - **Impact:** Training resume is now materially safer for long-running server sessions, and the frontend map can fetch and render H3 polygons again from the backend.
 - **Timestamp:** March 24, 2026
+
+---
+## Step 81: Add HPC Metrics API and Android Expo Monitor App
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The project needed a lightweight way to monitor long-running PyTorch ST-GNN training jobs from an Android phone while the training process stays on a remote HPC server. The solution had to support both `resume_state.json` and `training_runtime_log.jsonl`, expose metrics through a public tunnel when needed, and ship as an APK-friendly Expo app.
+- **Fixes Applied:**
+    - Added `hpc-monitor-api/api.py`, a FastAPI service with open CORS, `/health`, `/metrics`, JSON vs JSONL auto-detection, ngrok startup support, and clean tunnel shutdown handling.
+    - Added `hpc-monitor-api/requirements.txt` and `hpc-monitor-api/README.md` with HPC launch steps, ngrok usage, and Android build instructions.
+    - Added `hpc-monitor-app/` as a standalone Expo React Native app with persisted URL input, 5-second polling, offline detection after repeated failures, cyberpunk-themed status and metric cards, and loss/F1 history charts.
+    - Added app-side null-safe metric normalization so missing keys from the training log never crash the UI.
+    - Added `hpc-monitor-app/eas.json` with a `preview` profile configured for `android.buildType = "apk"` so EAS preview builds generate an APK instead of an AAB.
+- **Impact:** The training job can now be surfaced through a small phone-friendly monitoring stack without modifying the core trainer, and the mobile client is structured for direct Expo/EAS APK builds.
+- **Timestamp:** March 24, 2026
+
+---
+## Step 82: Harden Expo Monitor Lifecycle and Validate Build Readiness
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** After the first mobile monitor scaffold landed, the next priority was to make it safer for repeated foreground/background use and to verify whether the environment could actually emit an Android APK.
+- **Fixes Applied:**
+    - Added cleanup for repeating `Animated.loop(...)` pulses and metric flash animations so they stop on component unmount instead of continuing indefinitely.
+    - Guarded the AsyncStorage bootstrap path in `App.js` so it does not attempt state updates after unmount.
+    - Upgraded Expo-managed dependency versions to the SDK 53-compatible set recommended by `expo-doctor`.
+    - Replaced the earlier charting dependency path with a `victory-native` configuration compatible with the installed Expo SDK, then revalidated the app until `expo-doctor` reported a clean 17/17 pass.
+    - Verified that local APK generation is still blocked by environment constraints outside the code itself: no local Android SDK/`adb` installation was found, and `eas build` cannot proceed without an Expo login or `EXPO_TOKEN`.
+- **Impact:** The mobile monitor code is now cleaner from a lifecycle/memory perspective and Expo-ready, with the remaining APK blocker isolated to missing build credentials/tooling rather than app defects.
+- **Timestamp:** March 24, 2026

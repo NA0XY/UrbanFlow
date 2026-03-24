@@ -1,0 +1,27 @@
+{
+  "expo": {
+    "name": "HPC Monitor",
+    "slug": "hpc-monitor-app",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "android": {
+      "package": "com.harshsinghal.hpcmonitor",
+      "permissions": [
+        "INTERNET"
+      ]
+    },
+    "plugins": [
+      "expo-asset"
+    ],
+    "assetBundlePatterns": [
+      "**/*"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "b107a0d8-529e-4372-b496-159d0f1c9ea4"
+      }
+    },
+    "owner": "na0xy"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "hpc-monitor-app",
+  "version": "1.0.0",
+  "private": true,
+  "main": "node_modules/expo/AppEntry.js",
+  "scripts": {
+    "start": "expo start",
+    "android": "expo run:android",
+    "web": "expo start --web"
+  },
+  "dependencies": {
+    "@expo-google-fonts/share-tech-mono": "^0.4.1",
+    "@react-native-async-storage/async-storage": "2.1.2",
+    "expo": "~53.0.20",
+    "expo-asset": "~11.1.7",
+    "expo-font": "~13.3.1",
+    "expo-status-bar": "~2.2.3",
+    "react": "19.0.0",
+    "react-native": "0.79.6",
+    "react-native-svg": "15.11.2",
+    "victory-native": "36.9.2"
+  }
+}
