@@ -1,416 +1,830 @@
-# 🌊 UrbanFlow: Developer Diary & Work Log
+# ð UrbanFlow: Developer Diary & Work Log
+
+
 
 **Use Case:** Spatio-Temporal Graph Neural Network for Urban Flood Prediction  
+
 **Last Updated:** March 6, 2026
 
+
+
 ---
 
-## 👥 Team & Roles
+
+
+## ð¥ Team & Roles
+
+
 
 | Role | Member | Responsibilities |
+
 | :--- | :--- | :--- |
+
 | **Lead Data Engineer & ML Architect** | **Harsh Singhal** | Backend Architecture, Data Pipelines, GNN Model, Hardware Optimization |
+
 | **Frontend Developer & UI/UX** | **Parinita** | React Interface, Mapbox/Deck.gl Visualization, User Experience |
+
+
 
 ---
 
-## 🏗️ 1. Project Overview
+
+
+## ðï¸ 1. Project Overview
+
+
 
 **Mission:** To build a robust, Spatio-Temporal Graph Neural Network (ST-GNN) capable of predicting urban flood risk at a hyper-local level.
 
+
+
 **Core Innovation:** Unlike traditional hydrological models that rely on slow, computationally expensive Partial Differential Equations (PDEs), **UrbanFlow** leverages Graph Neural Networks (GNNs) to learn the physics of water flow across complex urban topographies. This enables near **real-time inference** suitable for emergency response scenarios.
 
+
+
 ---
 
-## 🛠️ 2. Technology Stack (Selected by Harsh)
+
+
+## ð ï¸ 2. Technology Stack (Selected by Harsh)
+
+
 
 ### Core Backend & Machine Learning
+
 *   ![Python](https://img.shields.io/badge/Python-3.10+-blue?logo=python&logoColor=white) **Language:** Python 3.10+ (Testing compatibility with 3.14 via unpinned dependencies)
+
 *   ![FastAPI](https://img.shields.io/badge/FastAPI-0.104+-009688?logo=fastapi&logoColor=white) **Framework:** High-performance API layer.
+
 *   ![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-EE4C2C?logo=pytorch&logoColor=white) **Machine Learning:** PyTorch + PyTorch Geometric (PyG) for Graph Neural Networks.
+
 *   ![H3](https://img.shields.io/badge/Uber_H3-Resolution_9-black) **Spatial Indexing:** Hexagonal Hierarchical Spatial Index.
 
+
+
 ### Geospatial Data Engineering
+
 *   **GeoPandas & Shapely:** Vector data manipulation and spatial operations.
+
 *   **OSMnx:** Retrieval of OpenStreetMap street networks and building footprints.
+
 *   **Rasterio:** High-performance raster I/O (handling DEM/Satellite imagery).
+
 *   **Folium:** Interactive map visualization and QA debugging.
 
+
+
 ### Infrastructure & Operations
+
 *   **Data Format:** Parquet (Columnar storage for fast I/O) & GeoJSON (Interoperability).
+
 *   **Compute Strategy:** Hybrid CPU/GPU Architecture.
 
+
+
 ---
 
-## 📅 3. Architectural Decision Record (ADR) - Executed by Harsh
+
+
+## ð 3. Architectural Decision Record (ADR) - Executed by Harsh
+
+
 
 ### 3.1. Hybrid Compute Architecture Strategy [Feb 19, 22:45]
+
 *   **Author:** Harsh Singhal
+
 *   **Context:** Urban flood modeling requires two distinct compute profiles:
+
     1.  Memory-intensive spatial joins (e.g., mapping 100k buildings to 15k hexagons).
+
     2.  Compute-intensive matrix multiplications (GNN Message Passing).
+
 *   **Decision:** Harsh designed a decoupled pipeline:
+
     *   **Phase 1 & 2 (Data Engineering):** Runs entirely on **CPU**. Leverages vectorized operations in Pandas/GeoPandas.
+
     *   **Phase 3 (Model Training):** Runs on **NVIDIA T4 GPU (16GB VRAM)**. The data is pre-processed into lightweight Graph Batches to fit comfortably in VRAM.
+
 *   **Impact:** Enables development on standard laptops without requiring a GPU until the final training phase.
 
+
+
 ### 3.2. Config-Driven Multi-City Architecture [Feb 19, 23:15]
+
 *   **Author:** Harsh Singhal
+
 *   **Problem:** Hardcoding city coordinates (e.g., `lat=12.97`) makes code brittle and hard to scale.
+
 *   **Solution:** Harsh implemented a YAML-based configuration engine.
+
     *   **Configuration:** `configs/cities.yaml` is the single source of truth for all spatial metadata (CRS, Bounding Box, Resolution).
+
     *   **Dynamic Execution:** Scripts accept a `--city` CLI argument, allowing the same codebase to process Bengaluru, Mumbai, or Delhi without code changes.
 
+
+
 ### 3.3. Spatial Discretization (The H3 Grid) [Feb 19, 23:45]
+
 *   **Author:** Harsh Singhal
+
 *   **Choice:** Uber H3 Hexagonal Grid System.
+
 *   **Rationale:**
+
     *   **Uniform Adjacency:** Hexagons have 6 equidistant neighbors, simplifying Graph Convolution logic compared to squares (which have edge vs. corner neighbors).
-    *   **Resolution 9:** Harsh selected Resolution 9 (~0.1km² area, ~174m edge length) as the "Goldilocks" zone—fine enough to capture street-level flooding, but coarse enough to keep the graph size manageable (7k–15k nodes per city).
+
+    *   **Resolution 9:** Harsh selected Resolution 9 (~0.1kmÂ² area, ~174m edge length) as the "Goldilocks" zoneâfine enough to capture street-level flooding, but coarse enough to keep the graph size manageable (7kâ15k nodes per city).
+
+
 
 ### 3.4. The "Compute Masking" Strategy [Feb 20, 00:30]
+
 *   **Author:** Harsh Singhal
+
 *   **Context:** Flood waters ignore political boundaries. Simulating only inside official city limits (e.g., BBMP) is physically inaccurate because water flows in from upstream suburbs.
+
 *   **Innovation:** Harsh implemented a dual-layer spatial mask:
+
     1.  **Simulation Domain (Bounding Box):** A large rectangular region capturing the entire metropolitan catchment area. This is where physics happens.
+
     2.  **Visualization Domain (`is_core`):** A boolean mask derived from the city's natural boundary buffer.
+
         *   `is_core=1`: The "Official" city. Displayed prominently in the UI.
+
         *   `is_core=0`: The "Buffer" zone. Hidden in UI, but essential for the GNN to understand inflow/outflow.
 
+
+
 ### 3.5. Elevation Sampling Strategy (Rasterio vs. Rasterstats) [Feb 20, 01:50]
+
 *   **Author:** Harsh Singhal
+
 *   **Context:** The initial plan used `rasterstats` for zonal statistics. However, this library depends on `fiona` and `gdal`, which have complex compilation requirements on Windows (often failing with DLL errors).
+
 *   **Decision:** Harsh refactored the pipeline to use **Pure Rasterio**.
+
     *   **Technique:** Instead of calculating aggregate statistics (mean/median) for the entire hexagon polygon, the script calculates the **Centroid** of each hexagon and samples the elevation value at that exact point using `rasterio.sample()`.
+
 *   **Impact:** Removed vulnerable dependencies (`fiona`, `rasterstats`), significantly improving cross-platform compatibility and installation reliability.
 
+
+
 ---
 
-## 📂 4. Implementation Log (Code by Harsh)
+
+
+## ð 4. Implementation Log (Code by Harsh)
+
+
 
 ### Phase 1: Grid Generation
+
 *   **Script:** `data_pipeline/generate_hex_grid.py`
+
 *   **Features:** Config parsing, dynamic BBox handling, H3 polyfilling, spatial join for Core Masking.
+
 *   **Output:** `data/raw/{city}/{city}_hex_grid.geojson`
+
 *   **Timestamp:** Feb 19, 23:55
 
+
+
 ### Phase 2: Topography & Graph Construction
+
 *   **Script:** `data_pipeline/build_surface_edges.py`
+
 *   **Logic:**
+
     1.  Validates `dem.tif` covers the H3 grid.
+
     2.  **Elevation Sampling:** Calculates the centroid of every hexagon and samples the specific elevation value using `rasterio` (bypassing `rasterstats` dependencies).
-    3.  Constructs the **Graph Topology**: An edge exists from Hex A → Hex B if and only if:
+
+    3.  Constructs the **Graph Topology**: An edge exists from Hex A â Hex B if and only if:
+
         *   They are neighbors (k=1).
+
         *   Elevation(A) > Elevation(B) (Water flows downhill).
+
 *   **Output:** `data/processed/{city}/{city}_surface_edges.parquet`
+
 *   **Timestamp:** Feb 20, 01:55
 
+
+
 ### Quality Assurance Tools
+
 *   **Script:** `data_pipeline/visualize_hex.py`
+
 *   **Function:** Generates interactive HTML maps to visually verify:
+
     *   Grid coverage vs. Satellite imagery.
+
     *   Correctness of the `is_core` masking logic.
+
 *   **Timestamp:** Feb 20, 00:15
 
+
+
 ### Graph Connectivity Inspector
+
 *   **Script:** `data_pipeline/visualize_graph.py`
+
 *   **Function:** Interactive verification of flow direction.
+
     *   **Features:** Elevation Choropleth (YlOrRd) + Flow Vectors (`AntPath`).
+
     *   **Checks:** Verifies that edges strictly follow terrain gradients (Source > Target).
+
 *   **Timestamp:** Feb 20, 02:05
 
+
+
 ### Automated Graph Physics Auditor
+
 *   **Script:** `data_pipeline/validate_graph_physics.py`
+
 *   **Function:** Automated integrity check for the directed graph.
+
 *   **Test Suite:**
+
     *   **Gravity Law:** Ensures 100% of edges flow downhill (Elevation_Source > Elevation_Target).
+
     *   **Sink Analysis:** Identifies dead-end nodes (potential pits/lakes).
+
     *   **Orphan Check:** Verifies all edges connect to valid hexagons in the GeoJSON.
+
 *   **Timestamp:** Feb 20, 02:25
 
+
+
 ### Data Version Control (DVC) Integration
+
 *   **Tool:** `dvc` (Iterative.ai)
+
 *   **Purpose:** To manage large geospatial datasets (`.geojson`, `.parquet`, `.tif`) that cannot be stored in Git.
+
 *   **Configuration:**
+
     *   Initialize DVC in the repo.
+
     *   Track `data/` directory.
+
     *   Enable reproducible data pipelines.
+
 *   **Timestamp:** Feb 20, 13:15
 
+
+
 ### Temporal Data Acquisition (Climate-Scale Rainfall & Soil Moisture)
+
 *   **Script:** `data_pipeline/fetch_rainfall.py`
+
 *   **Source:** Open-Meteo Archive API (Historical).
+
 *   **Strategy:** 
+
     *   Fetches hourly `precipitation` and `soil_moisture` for the city's centroid from 2004 to 2025.
+
     *   **Chunking:** Loops in 2-year chunks to bypass API timeout limits.
+
     *   **Resilience:** Uses `retry-requests` with exponential backoff for stable long-running extraction.
+
     *   **Optimization:** Converts variables to `float32` in-memory.
+
 *   **Output:** `data/raw/{city}/{city}_rainfall.parquet` (~192,000 hours of data, Brotli compressed).
+
 *   **Timestamp:** Feb 20, 13:55
 
+
+
 ### Urban Infrastructure & Land Use Mapping (Phase 2.5)
+
 *   **Script:** `data_pipeline/map_urban_features.py`
+
 *   **Logic:**
+
     1.  **Node Features:** Extracts land-use polygons (`building`, `natural`) from OSM and performs a spatial join with the H3 Grid to set `impervious_score` (between 0.2 and 0.9) and flag water bodies as `is_sink=1`.
+
     2.  **Infrastructure Edges:** Extracts drainage lines and pipelines, establishing direct directed edges between source and target hexagons with a fast `velocity_multiplier` (2.0) to simulate underground pipes.
+
 *   **Cloud Architecture:** Because an OSMnx extraction over a metropolis like Bengaluru yields a massive geometry that chokes local RAM with recursive subdivision, the script is optimized with `ox.settings.max_query_area_size = 2500000000`. It is built to execute remotely on Google Cloud via the Antigravity Colab Extension while retaining local files.
+
 *   **Outputs:** 
+
     *   Enriched `data/raw/{city}/{city}_hex_grid.geojson`
+
     *   New `data/processed/{city}/{city}_infra_edges.parquet`
+
 *   **Timestamp:** Feb 20, 14:35
 
+
+
 ### Cloud-Hybrid Architecture (GitHub -> Colab -> Drive) (Step 14)
+
 *   **Role:** Senior Data Engineer
+
 *   **Context:** Shifting the compute workload of Phase 2.5 (Urban Features) from the local CPU/RAM to a Google Cloud Colab environment.
+
 *   **Execution Strategy:** 
+
     *   **Code:** Developed locally in VS Code and version-controlled via GitHub.
+
     *   **Compute:** The GitHub repository is cloned directly into a Google Colab notebook instance.
+
     *   **Storage:** Massive output files (Parquet/GeoJSON) bypass the ephemeral Colab storage and write directly to a mounted Google Drive (`/content/drive/MyDrive/UrbanFlow_Data`).
+
 *   **Path Resilience:** A new `config_utils.py` module was implemented. It detects if the environment is `google.colab` and dynamically routes file I/O to the mounted Google Drive, allowing scripts like `map_urban_features.py` to run seamlessly in both local and cloud contexts without modification.
+
 *   **Timestamp:** Feb 21, 22:35
 
+
+
 ### The Colab Master Orchestrator (Step 15)
+
 *   **Role:** Senior Data Engineer
+
 *   **Script:** `UrbanFlow_Colab_Master.ipynb`
+
 *   **Function:** A comprehensive UI execution engine for the Google Colab environment.
+
 *   **Core Mechanics:**
+
     1.  **Environment Sync:** Securely mounts Google Drive and prompts the user for a GitHub Personal Access Token to clone the private `Geospatial-Urban-Flood-Analytics` repository (branch: `harsh`).
+
     2.  **Dependency Handling:** Automatically installs heavyweight geospatial C-extensions (`osmnx`, `rasterio`, `h3`, etc.) onto the remote Ubuntu environment.
+
     3.  **Idempotent Execution Pipeline:** 
+
         *   Implements a custom `PipelineTask` class wrapping the python extraction scripts.
+
         *   **Caching Logic:** Before executing a costly script (like scraping 21 years of rainfall or querying Bengaluru's master OSM bounding box), the notebook scans the mounted `/content/drive/MyDrive/UrbanFlow_Data/...` paths.
-        *   If the target files (`.parquet`/`.geojson`) already exist, it prints `↪ CACHED` and gracefully skips the process, preventing redundant extraction and saving hours of cloud compute time.
+
+        *   If the target files (`.parquet`/`.geojson`) already exist, it prints `âª CACHED` and gracefully skips the process, preventing redundant extraction and saving hours of cloud compute time.
+
 *   **Timestamp:** Feb 21, 22:55
 
+
+
 ### Research-Grade Spatial Weather Engine (Step 16)
+
 *   **Role:** Senior Data Engineer
+
 *   **Object:** `data_pipeline/fetch_hourly_spatial_weather.py`
-*   **Context:** A single weather coordinate is insufficient for modeling flood dynamics across a 700km² metropolitan area like Bengaluru. We need localized rainfall variance.
+
+*   **Context:** A single weather coordinate is insufficient for modeling flood dynamics across a 700kmÂ² metropolitan area like Bengaluru. We need localized rainfall variance.
+
 *   **Execution Strategy:**
+
     1.  **Spatial Grid Generation:** The script reads the city's bounding box and generates a sweeping matrix of API coordinates spaced at `0.025` degrees (~2.5km resolution).
+
     2.  **Idempotent Bulk Fetching:** For each node in the grid, it downloads 21 years (2004-2025) of hourly precipitation and soil moisture, caching each node's history individually in `data/raw/{city}/weather_cache/` so interruptions don't cause data loss.
+
     3.  **The Hex-Link (cKDTree Nearest-Neighbor):** The script loads the 7,200 H3 hexagons. Using `scipy.spatial.cKDTree`, it performs blindingly fast nearest-neighbor lookups to map every single hexagon to its closest weather grid node.
+
     4.  **Massive DataFrame Explode:** The weather timelines are broadcast across the mapped hexagons, resulting in a >1.3 million row Multi-Index `[timestamp, hex_id]` DataFrame.
+
     5.  **Storage:** It utilizes `float16` precision for the meteorological variables to save RAM and writes the massive table directly to the persistent Google Drive mount as `hourly_spatial_weather.parquet`.
+
 *   **Timestamp:** Feb 21, 23:45
 
+
+
 ### Colab Subprocess Resilience & Progress Streaming (Step 17)
+
 *   **Role:** Senior Data Engineer
+
 *   **Context:** Stabilizing pipeline execution on Google Colab for large-scale extractions (e.g., Bengaluru's 250 billion sq meter bounding box & 21-year weather histories).
+
 *   **Key Fixes:**
+
     1.  **Subprocess Environment Detection:** Updated `config_utils.py` to check for the physical existence of `/content/drive` instead of relying on `sys.modules['google.colab']`, as detached subprocesses (launched by the Master Notebook) spawn in clean environments, inadvertently routing massive data dumps to ephemeral local storage. This ensures writes permanently persist to Drive.
+
     2.  **Unblocking Remote Standard Output (Stdout):** Replaced the silent `tqdm` progress loaders in `map_urban_features.py` with explicit, manual `sys.stdout.flush()` print statements, and added Background 30-Second Heartbeat Threads to `map_urban_features.py` and `fetch_hourly_spatial_weather.py`. Subprocesses parsing stdout (like Colab's orchestrator) notoriously buffer or hang on carriage returns (`\r`), appearing to completely freeze during 10+ minute operations. This guarantees visible, real-time logging.
+
     3.  **Open-Meteo Rate Limiting & Hibernation:** The Open-Meteo free tier imposes a strict 500-request/hour maximum. Because each of the 255 nodes requires 11 chunked API calls (2,805 total requests), the pipeline guarantees hitting this wall. Implemented a smart `RATE_LIMIT` detector that explicitly catches the "Hourly API request limit exceeded" JSON response. When triggered, the script suspends its heartbeat threads and enters a **20-minute hibernation block** (displaying a live countdown) to wait for the API quota to reset, before seamlessly auto-resuming the exact chunk it failed on.
+
     4.  **Colab Code 137 (OOM Killer) Fix:** Identified that exploding the 47-million row spatial weather matrix onto 7,200 overlapping hexagons was requiring >30GB of RAM due to a 1.32-billion row dataframe expansion. Refactored the architecture to output two memory-safe, highly compressed, relational parquets (`weather_nodes` and `hex_weather_mapping`) entirely bypassing Colab's 12.6GB memory ceiling.
-    5.  **OSMnx 2.0 Coordinate Mapping:** Fixed a critical bug where `ox.features_from_bbox` was receiving coordinates in the legacy `(north, south, east, west)` format. OSMnx 2.0+ silently requires `(left, bottom, right, top)` format. The mismatched bounds caused an infinite subdivision loop by accidentally requesting a 50-million km² bounding box spanning from India to Africa.
+
+    5.  **OSMnx 2.0 Coordinate Mapping:** Fixed a critical bug where `ox.features_from_bbox` was receiving coordinates in the legacy `(north, south, east, west)` format. OSMnx 2.0+ silently requires `(left, bottom, right, top)` format. The mismatched bounds caused an infinite subdivision loop by accidentally requesting a 50-million kmÂ² bounding box spanning from India to Africa.
+
 *   **Timestamp:** Feb 23, 09:43
 
+
+
 ### Distributed High-Resolution Spatial Weather Scraper (Phase 2.6)
+
 *   **Role:** Senior Data Engineer
+
 *   **Context:** While the 2.5km resolution extraction generated 255 unique weather nodes, it mapped onto 15,000 hexagons, resulting in a somewhat "chunky" distribution (~60 hexagons sharing identical meteorological data). To achieve true research-grade fidelity, the architecture was upgraded to a **1km spatial resolution**, resulting in **1,600 API nodes**.
+
 *   **Challenge & Strategy:** Extracting 21 years of hourly data across 1,600 points requires over 17,000 requests. Due to Open-Meteo's strict 500-request/hour rate limits, this extraction would take ~35 consecutive hours. To solve this, a distributed computing architecture was designed.
+
 *   **Execution Strategy (Feb 24 Data Scraping):**
+
     1. **Node Slicing (`fetch_hourly_weather_distributed.py`):** The scraper was rewritten to accept `--worker_id` and `--total_workers` arguments. When the 1,600 nodes are generated, the list is sliced mathematically so each Colab instance processes a distinct chunk independently.
+
     2. **Dual-Colab Orchestrator:** Designed `UrbanFlow_Colab_Distributed_Weather.ipynb`. Deployed as two concurrent tabs on Google Colab, Worker 1 processing nodes 1-800, and Worker 2 processing 801-1600 simultaneously to halve the extraction time.
+
     3. **Data Isolation:** All distributed cache parquets drop into a new, safe `.raw/{city}/weather_high_res_cache` drive folder, strictly separated from the Phase 2.5 architecture baseline.
+
     4. **Source Validation (`validate_weather_sources.py`):** Wrote an empirical data verification script connecting to the **NASA POWER** (Prediction of Worldwide Energy Resources) API, allowing the mathematical validation of Open-Meteo's intense flood curves against NASA's 0.5-degree resolution satellite empirical data sets.
+
 *   **Timestamp:** Feb 24, 23:45
 
+
+
 ### Out-Of-Memory (OOM) Spatial Mapping Refactor (Step 19)
+
 *   **Role:** Senior Data Engineer
+
 *   **Context:** While executing Phase 2.6 across multiple distributed workers, Colab triggered a Code 137 (OOM Error). The script was attempting to run `scipy.spatial.cKDTree` across 7,200 hexagons immediately after performing massive `pandas.concat()` multi-index assignments for 21 years of hourly data.
+
 *   **Distributed Overwrite Bug:** Furthermore, each worker shard was successfully pulling down its node slice, but inadvertently compiling and overwriting the exact same `_hourly_weather_nodes_raw.parquet` master file, continuously wiping out the other workers' multi-hour progress.
+
 *   **Execution Strategy (Feb 25 Hotfix):**
+
     1. **Decoupled Architecture:** Extracted the Heavy `Hex-Link` mapping operation out of the worker scripts entirely. Created a standalone `link_weather_to_hexagons.py` to act as the final, isolated joining step of the pipeline.
+
     2. **Shard Safety (`fetch_hourly_weather_distributed.py`):** Refactored the distributed script to output `worker_{id}.parquet` shards, guaranteeing concurrent Colab instances do not overwrite identical file pointers.
+
     3. **Compiler Script (`compile_distributed_weather.py`):** Built a dedicated compiler that sweeps the directory, loads all worker shard strings, deduplicates geospatial overlaps, re-assigns dense global Graph ID arrays in memory, and writes the definitive 1,476-node master dataset.
+
     4. **Orchestrator Update:** Regenerated `UrbanFlow_Colab_Master.ipynb` to cleanly execute the Compiler step first, followed immediately by the standalone `Hex-Link` mapper, establishing a fault-tolerant, fully idempotent, multi-machine scraper capable of hitting 1km spatial resolution parameters.
+
 *   **Timestamp:** Feb 25, 12:45
-### Pipeline OOM Hardening — Streaming Parquet Writes (Step 20)
+
+### Pipeline OOM Hardening â Streaming Parquet Writes (Step 20)
+
 *   **Author:** Harsh Singhal
+
 *   **Role:** Senior Data Engineer
+
 *   **Context:** After deploying the Step 19 decoupled architecture on Colab free tier (CPU runtime, ~12.6 GB RAM), both the compiler and the hex-link mapper were killed with **Code 137 (OOM)** on Bengaluru's dataset.
-    *   `compile_distributed_weather.py` — crashed during the final concat of all worker shards.
-    *   `link_weather_to_hexagons.py` — crashed when loading the full raw parquet for the KDTree step, then again during the multi-index set + write.
+
+    *   `compile_distributed_weather.py` â crashed during the final concat of all worker shards.
+
+    *   `link_weather_to_hexagons.py` â crashed when loading the full raw parquet for the KDTree step, then again during the multi-index set + write.
+
 *   **Root Cause Analysis:**
-    *   **Compiler:** `dfs.append(df_chunk)` accumulated every shard in RAM simultaneously, then `pd.concat(dfs)` created a second full copy before writing — peak usage = 2× full dataset.
+
+    *   **Compiler:** `dfs.append(df_chunk)` accumulated every shard in RAM simultaneously, then `pd.concat(dfs)` created a second full copy before writing â peak usage = 2Ã full dataset.
+
     *   **Hex-Link Mapper:** Three compounding pressure points: (1) `pd.read_parquet(...)` loaded the entire multi-GB raw file for coordinate extraction; (2) `.drop(columns=[...])` produced a full in-memory copy; (3) `.set_index(...).to_parquet(...)` materialised the entire final DataFrame before the write started.
-*   **GPU Note:** Switching to the Colab GPU runtime was considered and rejected — `cKDTree` and pandas are CPU/RAM-bound operations. GPU runtimes on Colab free tier allocate *less* system RAM to the process than the CPU runtime (GPU VRAM is isolated and unusable for DataFrames), making OOM more likely on GPU.
+
+*   **GPU Note:** Switching to the Colab GPU runtime was considered and rejected â `cKDTree` and pandas are CPU/RAM-bound operations. GPU runtimes on Colab free tier allocate *less* system RAM to the process than the CPU runtime (GPU VRAM is isolated and unusable for DataFrames), making OOM more likely on GPU.
+
 *   **Fixes Applied (March 4, 2026):**
-    *   1.  **`compile_distributed_weather.py` — Streaming Writer:** Removed `dfs` list accumulation and bulk `pd.concat()`. Replaced with a single `pq.ParquetWriter` opened before the shard loop. Each shard is processed sequentially: coordinates restored, IDs remapped, converted to an Arrow `Table`, and written immediately via `writer.write_table(table)`. Explicit `del df_chunk, table` after each iteration releases memory before the next shard is read. A `try/finally` block guarantees the writer is closed even on error. **Peak RAM: one shard at a time.**
-    *   2.  **`link_weather_to_hexagons.py` — Column Projection + Streaming Writer:**
-        *   **KDTree step:** Replaced full `pd.read_parquet(master_weather_path)` with `pd.read_parquet(..., columns=['weather_node_id', 'grid_lat', 'grid_lon'])` — loads only 3 columns. After extracting unique coordinates, `del coords_df` and `del unique_coords_df` free that memory before the KDTree or hex GeoJSON are loaded. KDTree arrays and mapping intermediates are also `del`'d immediately after use.
-        *   **Output step:** Replaced `master_weather_df.drop(...).set_index(...).to_parquet(...)` with `pq.ParquetFile.iter_batches(batch_size=500_000)` — reads the raw parquet 500k rows at a time. Each batch drops lat/lon, sets the multi-index, is converted to an Arrow Table, and stream-written to the output `ParquetWriter`. **Peak RAM: one 500k-row batch at a time instead of the full file.**
+
+    *   1.  **`compile_distributed_weather.py` â Streaming Writer:** Removed `dfs` list accumulation and bulk `pd.concat()`. Replaced with a single `pq.ParquetWriter` opened before the shard loop. Each shard is processed sequentially: coordinates restored, IDs remapped, converted to an Arrow `Table`, and written immediately via `writer.write_table(table)`. Explicit `del df_chunk, table` after each iteration releases memory before the next shard is read. A `try/finally` block guarantees the writer is closed even on error. **Peak RAM: one shard at a time.**
+
+    *   2.  **`link_weather_to_hexagons.py` â Column Projection + Streaming Writer:**
+
+        *   **KDTree step:** Replaced full `pd.read_parquet(master_weather_path)` with `pd.read_parquet(..., columns=['weather_node_id', 'grid_lat', 'grid_lon'])` â loads only 3 columns. After extracting unique coordinates, `del coords_df` and `del unique_coords_df` free that memory before the KDTree or hex GeoJSON are loaded. KDTree arrays and mapping intermediates are also `del`'d immediately after use.
+
+        *   **Output step:** Replaced `master_weather_df.drop(...).set_index(...).to_parquet(...)` with `pq.ParquetFile.iter_batches(batch_size=500_000)` â reads the raw parquet 500k rows at a time. Each batch drops lat/lon, sets the multi-index, is converted to an Arrow Table, and stream-written to the output `ParquetWriter`. **Peak RAM: one 500k-row batch at a time instead of the full file.**
+
 *   **Timestamp:** March 4, 2026
+
+
 
 ### PyArrow Stream Processing for Massive Parquets (Step 20)
+
 *   **Role:** Lead Data Engineer (Harsh)
+
 *   **Context:** Even after fixing the compiler logic, loading a fully joined 1.5GB Parquet file containing 284.6 million rows spanning 21 years of hourly weather data simply exceeded instantaneous memory limits during the final Multi-Index assignment.
+
 *   **The Streaming Architecture:** Harsh completely bypassed standard Pandas bulk-loading logic by implementing lower-level `pyarrow.parquet.ParquetFile.iter_batches()`.
+
     *   **Phase 1 (Lightweight Topology):** The script first reads *only* the spatial coordinate columns (dropping the heavy time series data temporarily) to build the `cKDTree` and perform the 15,548-hexagon spatial mapping. Memory is rapidly cleared via explicit garbage collection (`del tree, distances, indices`).
+
     *   **Phase 2 (Chunked Multi-Index Engine):** It loads the raw data in chunks of 500,000 rows at a time. Each chunk is locally optimized, re-indexed with `[weather_node_id, timestamp]`, converted to a PyArrow Table, and appended sequentially to disk via `pq.ParquetWriter()`.
+
 *   **Impact:** This streaming architecture successfully processed and indexed 284,667,264 distinct spatio-temporal rows using minimal RAM, establishing a true enterprise-grade geospatial pipeline backbone.
 
+
+
 ### Research-Grade Advanced Static Feature Mapper (Step 21)
+
 *   **Role:** Senior Geospatial Scientist & Data Engineer (Harsh)
+
 *   **Script:** `data_pipeline/map_advanced_features.py`
+
 *   **Context:** Before GNN training, the 15,548 H3 hexagons need comprehensive static knowledge beyond basic land-use classes. This script attaches four pillars of scientific and social intelligence to every hexagon.
+
 *   **Four Pillars:**
-    1.  **Hydrologic Soil Groups (SoilGrids REST API):** Queries `rest.isric.org` for Sand/Clay/Silt texture at every hex centroid (0-5cm depth, no deduplication — maximum fidelity). Classifies into USDA Hydrologic Soil Groups A-D. Cross-references with `impervious_score` to compute standard **USDA Curve Numbers** for runoff modelling.
+
+    1.  **Hydrologic Soil Groups (SoilGrids REST API):** Queries `rest.isric.org` for Sand/Clay/Silt texture at every hex centroid (0-5cm depth, no deduplication â maximum fidelity). Classifies into USDA Hydrologic Soil Groups A-D. Cross-references with `impervious_score` to compute standard **USDA Curve Numbers** for runoff modelling.
+
     2.  **Sentinel-2 Satellite Indices (STAC):** Connects to the Microsoft Planetary Computer via `pystac_client` to fetch the most recent cloud-free Sentinel-2 L2A scene. Calculates **NDVI** (vegetation index) and **NDBI** (built-up index) at each centroid. Satellite-derived NDBI **overwrites the OSM-based `impervious_score`** with a calibrated linear mapping for ground-truth accuracy.
+
     3.  **Population Density (WorldPop):** Downloads the WorldPop India 2020 constrained 100m population raster (~1.7GB GeoTIFF). Samples population count at every hex centroid using `rasterio.sample()` for constant-time lookup.
+
     4.  **Critical Infrastructure (OSMnx):** Queries OSM for hospitals, fire stations, police stations, and power plants. Tags hexagons as `is_critical=1` if they intersect any critical amenity for prioritised flood response modelling.
+
 *   **Output:** `data/raw/{city}/{city}_hex_grid_enriched.geojson` with new columns: `sand_pct`, `clay_pct`, `silt_pct`, `soil_group`, `curve_number`, `ndvi_mean`, `ndbi_mean`, `pop_count`, `is_critical`.
-*   **Resilience — Checkpoint Caching:** The SoilGrids pillar (15,548 API calls at 1 req/sec = ~4.3 hours) saves a checkpoint parquet to `data/raw/{city}/soil_cache/` every 100 hexagons. On Colab disconnect or crash, the script auto-resumes from the last checkpoint, preventing any data loss. An emergency `finally` block guarantees a checkpoint is written even on unexpected termination.
+
+*   **Resilience â Checkpoint Caching:** The SoilGrids pillar (15,548 API calls at 1 req/sec = ~4.3 hours) saves a checkpoint parquet to `data/raw/{city}/soil_cache/` every 100 hexagons. On Colab disconnect or crash, the script auto-resumes from the last checkpoint, preventing any data loss. An emergency `finally` block guarantees a checkpoint is written even on unexpected termination.
+
 *   **Timestamp:** March 4, 2026
+
+
 
 ### 100% Open-Source Empirical Ground Truth Validation (Step 22)
+
 *   **Role:** Senior AI / NLP Engineer (Harsh)
+
 *   **Script:** `data_pipeline/build_empirical_validation.py`
+
 *   **Context:** UrbanFlow's validation protocol is pivoting from a purely physics-based Synthetic Ground Truth (SCS-CN) to a real-world Empirical Ground Truth. Because the official KSNDMC flood CSV is not publicly available, and paid APIs (Gemini, X/Twitter) are restricted, this pipeline implements a fully zero-cost, open-source architecture to extract and map real flood events to the H3 grid.
+
 *   **Extraction Adapters:**
+
     1.  **BBMP Official Records:** Automatically downloads and ingests the "Flooding Locations in Bengaluru Urban" dataset published by the BBMP on OpenCity.in. Mapped 200+ officially recognized vulnerable street coordinates.
+
     2.  **DuckDuckGo News Web Scraper:** Scrapes the HTML-lite duckduckgo engine for news snippets matching `Bengaluru (flood OR waterlogged OR submerged)`. Uses `BeautifulSoup` to bypass dynamic JS blocks.
+
     3.  **HuggingFace NLP (NER):** Loads the `dslim/bert-base-NER` transformer model directly into Colab's GPU to scan news snippets for `LOC` entities (e.g., "Outer Ring Road"), completely replacing the need for a paid Gemini key.
+
 *   **Spatial Mapping:** Textual locations from the NLP pipeline are passed through OSM Nominatim (`osmnx.geocode`) to acquire Lat/Lon, and then all gathered coordinates are spatially joined (`sjoin`) to the 15,548 H3 hexagons.
+
 *   **Output:** `{city}_empirical_ground_truth.geojson` containing a subset of the hex grid that officially flooded (column: `empirical_flood_count > 0`), acting as the new primary target variable ($y$) for the upcoming GNN model.
+
 *   **Timestamp:** March 4, 2026
 
+
+
 ---
+
 ## Step 23: Mosaicing, Structural Debugging, and Scraper Repairs
+
 - **WorldPop Raster Repair:** Discovered the Colab machine hung onto a phantom 404 cache of the WorldPop raster. Implemented an automatic file size checker (< 1MB) that forcibly overrides and deletes corrupted partial downloads from Drive. 
+
 - **Satellite Mosaicing (10k+ Missing Pixel Fix):** Solved an issue where the clearest Sentinel-2 scene only captured an edge of the bounding box. Engineered a pipeline rewrite that loops over the top 4 clearest scenes, recursively filling the WGS84 hex pixels using `pyproj` CRS conversions and raster-stack patching.
+
 - **DuckDuckGo CSS Adaptation:** Swapped obsolete NLP news extraction tags from `result__snippet` to `result__body`.
+
 - **OpenCity KSNDMC/BBMP Pivot:** BBMP retired the target CSV source for vulnerable hotspots. Rewrote geopandas extraction adapter to use `fiona` KML drivers directly against the active OpenCity datastore. Found that OpenCity dynamically restricts/blocks KML endpoint access as well. Hardcoded a resilient 18-location BBMP fallback lookup dictionary directly into the script to preserve pipeline integrity against persistent 404 upstream blocks.
+
 - **Distributed Compile Skip:** Added logic to `compile_distributed_weather.py` to auto-skip execution if the master `.parquet` file has already been successfully compiled, guarding against scenarios where users proactively clean up local shard cache blocks.
+
 ---
+
 ## Step 24: Population Enrichment Robustness & Auto-Recovery
+
 - **Aggressive Corruption Detection:** Upgraded WorldPop TIFF validation from a simple 1MB size check to a multi-stage "Self-Healing" protocol. The script now performs a **lazy-open attempt** using `rasterio` and enforces a **500MB minimum threshold**. 
+
 - **Automated Recovery Fix:** If the file fails to open (corruption) or is significantly under the expected ~1.7GB size, the script now **automatically deletes the bad file** and triggers a fresh stream-download within the same execution cycle, eliminating manual user intervention.
+
 - **Enhanced Raster Diagnostics:** Integrated descriptive error logging into the `rasterio` sampling block. Instead of a generic "Read failed", the script now explicitly warns about potential file corruption and provides manual recovery instructions if the auto-recovery somehow fails.
+
 - **Sampling Boundary Safety:** Added boolean masking to the coordinate sampling loop to gracefully handle `NaN` values resulting from CRS projections, preventing downstream crashes in the `rasterio` batch sample engine.
+
 - **Timestamp:** March 6, 2026
+
 ---
+
 ## Step 25: Empirical Validation Pipeline (Phase 3.5)
+
 - **Real-World Ground Truth Extraction:** Implemented and executed `build_empirical_validation.py` to establish a verifiable "flooded" state for the H3 hex grid based on historical and recent evidence.
+
 - **Multi-Source Evidence Fusion:** Integrated official BBMP/KSNDMC vulnerable hotspot records (via a resilient hardcoded fallback) with dynamic media extraction.
+
 - **NLP News Processor:** Built a DuckDuckGo HTML news scraper combined with HuggingFace Transfomers (`dslim/bert-base-NER`) to extract specific geospatial entities from 11 verified news snippets.
+
 - **Spatial Mapping Engine:** Geocoded 31 text-extracted locations via Nominatim, filtering for municipal boundaries and mapping them to 19 unique high-risk hexagons in the Bengaluru grid.
+
 - **Milestone:** Successfully active Empirical Validation Framework for cross-referencing model predictions.
+
 - **Timestamp:** March 6, 2026
+
 ---
+
 ## Step 26: PathGuard & Environment Pre-Flight Utilities
+
 - **Role:** Lead Data Engineer (Harsh)
+
 - **New Files:** `utils/path_manager.py`, `utils/env_check.py`
+
 - **PathGuard:** Singleton class wrapping all file I/O to guarantee no script writes outside the allowed data root (`UrbanFlow_Data/`). Raises `PathGuardError` on escape attempts. Auto-detects Colab vs server vs local environments.
+
 - **Env Check:** Automated pre-flight checklist validating CUDA availability, RAM budget, critical library imports, and `smoke_mode` support. When `smoke_mode: true` is set in `cities.yaml`, all temporal loops are capped to January 2004 for rapid end-to-end pipeline testing.
+
 - **Timestamp:** March 11, 2026
+
 ---
+
 ## Step 27: SCS-CN Hydrologic Hazard Engine (Phase 5)
+
 - **Role:** Lead Data Engineer & Hydrologic Modeller (Harsh)
+
 - **Script:** `data_pipeline/hazard_engine.py`
+
 - **Context:** Translates raw meteorological rainfall and soil moisture into physically grounded standing-water hazards using the USDA Soil Conservation Service Curve Number (SCS-CN) method.
+
 - **Physics Pipeline (per-year, streaming):**
+
     1. **Dynamic Retention (S):** Scales the static Curve Number using hourly soil moisture to model saturated-soil runoff amplification.
-    2. **Initial Abstraction (Ia):** `Ia = 0.2 × S` — rain intercepted by canopy, evaporation, and surface depressions.
-    3. **SCS-CN Runoff (Q):** Non-linear formula `Q = (P - Ia)² / (P - Ia + S)` when `P > Ia`, else 0.
-    4. **Residual Decay:** Standing water accumulation with municipal drain clearance: `W_t = clamp(λ × W_{t-1} + Q_t, 0, 500)`.
+
+    2. **Initial Abstraction (Ia):** `Ia = 0.2 Ã S` â rain intercepted by canopy, evaporation, and surface depressions.
+
+    3. **SCS-CN Runoff (Q):** Non-linear formula `Q = (P - Ia)Â² / (P - Ia + S)` when `P > Ia`, else 0.
+
+    4. **Residual Decay:** Standing water accumulation with municipal drain clearance: `W_t = clamp(Î» Ã W_{t-1} + Q_t, 0, 500)`.
+
     5. **Binary Labels:** 95th-percentile threshold generates weak flood training labels.
+
 - **Memory Safety:** Processes year-by-year with explicit `gc.collect()` between years.
+
 - **Timestamp:** March 11, 2026
+
 ---
+
 ## Step 28: ST-GNN Model Architecture (Phase 7)
+
 - **Role:** ML Architect (Harsh)
+
 - **Script:** `model_training/models.py`
-- **Architecture:** `UrbanFlowSTGNN` — a multi-headed Spatio-Temporal Graph Neural Network:
+
+- **Architecture:** `UrbanFlowSTGNN` â a multi-headed Spatio-Temporal Graph Neural Network:
+
     - **SpatialBlock:** 2-layer GCNConv (or GATv2Conv with slope-weighted edge attention), LayerNorm, ELU activation.
+
     - **TemporalBlock:** 2-layer GRU with 6-hour sliding window capturing antecedent moisture accumulation.
+
     - **Multi-Head Outputs:**
-        1. Classification Head (Sigmoid) → binary flood probability
-        2. Hazard Head (Linear) → standing water depth in mm
-        3. Risk Head (Linear) → human-impact score
-        4. Graph Head (Mean Pool) → city-wide flooded-hex count
-- **Custom Loss (`UrbanFlowLoss`):** Combined weighted BCE (pos_weight=20 to punish missed floods) + MSE (hazard regression) + MSE (risk) + 0.1×MAE (graph-level).
+
+        1. Classification Head (Sigmoid) â binary flood probability
+
+        2. Hazard Head (Linear) â standing water depth in mm
+
+        3. Risk Head (Linear) â human-impact score
+
+        4. Graph Head (Mean Pool) â city-wide flooded-hex count
+
+- **Custom Loss (`UrbanFlowLoss`):** Combined weighted BCE (pos_weight=20 to punish missed floods) + MSE (hazard regression) + MSE (risk) + 0.1ÃMAE (graph-level).
+
 - **Timestamp:** March 11, 2026
+
 ---
+
 ## Step 29: Training Pipeline & Expanding-Window CV
+
 - **Role:** ML Engineer (Harsh)
+
 - **Script:** `model_training/train_gnn.py`
+
 - **Tensor Construction:** Builds PyG data bundles from static features, directed adjacency, slope edge weights, and 21-year hourly dynamic weather.
-- **Expanding-Window Cross-Validation (Step 60):** Strictly temporal — no random K-fold to prevent future-to-past data leakage. Example folds: Train 2004-2012 → Val 2013-2014; Train 2004-2014 → Val 2015-2016.
+
+- **Expanding-Window Cross-Validation (Step 60):** Strictly temporal â no random K-fold to prevent future-to-past data leakage. Example folds: Train 2004-2012 â Val 2013-2014; Train 2004-2014 â Val 2015-2016.
+
 - **Reproducibility:** Explicit `torch.manual_seed()`, `numpy.random.seed()`, `cudnn.deterministic = True`.
+
 - **Artifact Export:** Model weights (`model.pt`), metrics (`metrics.json`), config snapshot (`config_snapshot.yaml`), all under `experiments/model_outputs/{source}/{run_id}/`. Never overwrites previous runs.
+
 - **Smoke Mode:** `--smoke` flag caps to 200 timesteps for quick shape/logic validation.
+
 - **Timestamp:** March 11, 2026
+
 ---
+
 ## Step 30: Experiment Suite & Master Notebook Rewrite
+
 - **Role:** Senior Data Engineer (Harsh)
+
 - **Experiment Script:** `experiments/run_experiments.py`
+
     - **Source Comparison (Step 62):** Trains identical models on Open-Meteo vs IMERG labels.
+
     - **Feature Ablation (Step 63):** GCN vs GATv2 spatial block comparison.
-    - **Hazard Sensitivity (Step 64):** Sweeps decay factor λ ∈ {0.60, 0.75, 0.85}; re-generates hazard labels and retrains.
+
+    - **Hazard Sensitivity (Step 64):** Sweeps decay factor Î» â {0.60, 0.75, 0.85}; re-generates hazard labels and retrains.
+
     - **Extreme Event Evaluation (Step 65):** 99th-percentile 24h rainfall recall on 2022-2025 holdout.
+
 - **Master Notebook Rewrite:** `UrbanFlow_Colab_Master.ipynb`
-    - **Drive-Only Storage:** Hard requirement — raises `RuntimeError` if Drive is not mounted.
+
+    - **Drive-Only Storage:** Hard requirement â raises `RuntimeError` if Drive is not mounted.
+
     - **Server Jupyter Support:** Works on Colab (native `drive.mount()`) and server Jupyter (rclone pre-mount).
-    - **Data Staging:** Cell 4 copies required data from Drive → fast local `/tmp/urbanflow_local/` before GPU training. Cell 6 syncs results back to Drive.
-    - **Compute Annotations:** Every task tagged 🟢 CPU-Light / 🟡 CPU-Heavy / 🔴 GPU.
+
+    - **Data Staging:** Cell 4 copies required data from Drive â fast local `/tmp/urbanflow_local/` before GPU training. Cell 6 syncs results back to Drive.
+
+    - **Compute Annotations:** Every task tagged ð¢ CPU-Light / ð¡ CPU-Heavy / ð´ GPU.
+
     - **Crash-Recovery:** `logs/run_state.json` tracks completed steps; resumes on disconnect.
+
 - **Timestamp:** March 11, 2026
+
 ---
+
 ## Step 31: Model Interpretability & Uncertainty (Phase 7.5)
+
 - **Role:** ML Architect (Harsh)
+
 - **Feature:** Uncertainty Quantification (UQ) via Monte Carlo Dropout.
+
 - **Implementation:** Updated `InferenceService` to support multiple forward passes with dropout active (`model.train()`). Returns mean flood probability and a standard deviation "Uncertainty Score" per hexagon.
+
 - **Feature:** Explainable AI (XAI) via Integrated Gradients.
+
 - **Implementation:** Integrated `captum` library into `InferenceService`. Uses a model forward wrapper to calculate feature attributions, identifying which specific hourly rainfall patterns contributed most to a predicted flood.
+
 - **Timestamp:** March 16, 2026
+
 ---
+
 ## Step 32: Data Pipeline Reliability & GEE Fixes
+
 - **Role:** Senior Data Engineer (Harsh)
+
 - **Reliability:** Created `utils/retry_utils.py` providing an exponential backoff decorator with jitter. Applied to SoilGrids, Sentinel-2 (STAC), and IMERG (GEE) fetchers to handle transient 429/500 API errors.
+
 - **GEE Fix:** Resolved `ValueError` in `fetch_imerg_weather.py` by correctly traversing the `cities:` key in `cities.yaml`.
+
 - **Idempotency:** Hardened `compile_distributed_weather.py` to skip processing if the final master parquet already exists, preventing crashes during pipeline restarts where intermediate shards were deleted.
+
 - **Timestamp:** March 16, 2026
+
 ---
+
 ## Step 33: Notebook Specialization & Selective Fetching
+
 - **Role:** Senior Data Engineer (Harsh)
+
 - **Architecture:** Split monolithic notebook into `UrbanFlow_Extraction_Colab.ipynb` (Phases 1-6) and `UrbanFlow_Training_Server.ipynb` (Phases 7-8).
+
 - **Selective Fetching:** Implemented `rclone copy` logic in the Training notebook to pull only required model inputs (enriched grid, edges, weather, hazards) from Drive. Eliminates the need for slow FUSE mounts on remote Jupyter servers.
+
 - **Bug Fix:** Fixed `NameError: name 'sys' is not defined` in Colab environment check cells.
+
 - **Timestamp:** March 16, 2026
+
 ---
+
 ## Step 34: GEE Subprocess Auth Fix
+
 - **Role:** Senior Data Engineer (Harsh)
+
 - **Problem:** `ee.Authenticate()` crashed when called from a background subprocess in Colab.
+
 - **Fix:** Refactored auth flow. Added an interactive GEE auth cell to the Master Extraction notebook to persist credentials. Updated `fetch_imerg_weather.py` to use a non-interactive `init_gee()` that leverages existing environment credentials.
+
 - **Timestamp:** March 16, 2026
+
 ---
+
 ## Step 35: GEE Batching & Pipeline Memory Hardening
+
 - **Role:** Senior Data Engineer (Harsh)
+
 - **GEE Batching (Step 37):** Refactored `fetch_imerg_weather.py` to use monthly temporal loops and spatial hexagon chunks (2,000 hexes). This resolved "User memory limit exceeded" and "Computation timed out" errors in Google Earth Engine.
+
 - **IMERG V07 Update:** Switched from deprecated V06 to NASA GPM IMERG V07 and updated the calibrated precipitation band mapping.
+
 - **Hazard Engine (Step 43) Memory Fix:** Implemented a memory-safe subsampling method for calculating the 95th-percentile flood threshold in `hazard_engine.py`, preventing OOM crashes on multi-year, high-resolution datasets.
+
 - **CRS Accuracy:** Standardized centroid calculation by projecting to EPSG:3857 before computing centers in all spatial scripts, suppressing inaccurate geographic CRS warnings.
+
 - **Conflict Resolution:** Repaired corrupted git merge markers in `link_weather_to_hexagons.py` and optimized it for chunked Parquet processing.
+
 - **Notebook Fix:** Updated `UrbanFlow_Extraction_Colab.ipynb` to correctly pass the GEE `PROJECT_ID` to background subprocesses.
+
 - **Timestamp:** March 18, 2026
+
 ---
+
 ## Step 37 & 43: Temporal Chunking & Disk-Based Caching (Hotfix)
+
 - **Role:** Lead Data Engineer (Harsh)
-- **Context:** Large-scale metropolis extractions (15.5k hexagons × 21 years) triggered persistent OOM errors in GEE (Step 37) and local RAM (Step 43).
+
+- **Context:** Large-scale metropolis extractions (15.5k hexagons Ã 21 years) triggered persistent OOM errors in GEE (Step 37) and local RAM (Step 43).
+
 - **IMERG Fetch Refactor (Step 37):**
+
     - **Server-Side Aggregation:** Refactored GEE logic to perform hourly rainfall aggregation directly on Google's servers. This halved the memory footprint and resolved the "User memory limit exceeded" error.
+
     - **Parallel Multi-Window Fetch:** Implemented `concurrent.futures.ThreadPoolExecutor` to fire 5 simultaneous GEE requests. Increased batch window to **7 days (Weekly)**.
+
     - **Performance:** Achieved a documented **20x speedup** compared to the original serial implementation.
+
     - **Resumable Cache:** Granular chunk-level `.temp/` shards enable fault-tolerant resumes.
+
 - **Pipeline UI/UX Overhaul:**
+
     - **Interactive Progress:** Integrated `tqdm` bars across all extraction and training steps (IMERG, Hazard, GNN Training, OSM Mapping, WorldPop).
+
     - **Notebook Integration:** Engineered a custom real-time progress renderer in `UrbanFlow_Extraction_Colab.ipynb` and `UrbanFlow_Training_Server.ipynb` using `IPython.display`.
+
     - **Smoke Mode Toggle:** Added a global `USE_SMOKE_MODE` flag for easy pipeline testing.
+
 - **Timestamp:** March 19, 2026
+
 ---
-## 🔮 5. Future Roadmap
+
+## ð® 5. Future Roadmap
+
+
 
 *   **IMERG Integration (Step 37):** Fetch NASA GPM IMERG satellite rainfall via Google Earth Engine API for dual-source experimentation.
 *   **Multi-City Transfer:** Extend pipeline to Mumbai, Chennai, Delhi, Hyderabad using the config-driven architecture.
@@ -461,7 +875,7 @@
 ---
 ## Step 47: Env-Check Failure Visibility & UTF-8 Subprocess Hardening
 - **Role:** Senior Data Engineer (Harsh)
-- **Context:** After the venv and PyG wheel fixes, the remote Jupyter server still surfaced an opaque `CalledProcessError` in the notebook’s environment-check cell. The subprocess wrapper was hiding the real stderr, and server locales could still cause Unicode-heavy pipeline logs to fail noisily.
+- **Context:** After the venv and PyG wheel fixes, the remote Jupyter server still surfaced an opaque `CalledProcessError` in the notebookâs environment-check cell. The subprocess wrapper was hiding the real stderr, and server locales could still cause Unicode-heavy pipeline logs to fail noisily.
 - **Fixes Applied:**
     - Hardened `utils/env_check.py` so library validation now catches **all import-time exceptions**, not only `ImportError`. This prevents the pre-flight runner from crashing outright when a dependency is installed but misconfigured at import time.
     - Updated `UrbanFlow_Training_Server.ipynb` to launch the venv-backed env-check and training subprocesses with `PYTHONIOENCODING=utf-8` and `PYTHONUTF8=1`, making stdout/stderr handling deterministic on restrictive HPC/Jupyter locales.
@@ -504,7 +918,7 @@
     - Instrumented the venv install cell, `rclone` fetches, training execution, and sync-back steps to use the streamed command wrapper instead of silent `subprocess.run(...)` paths.
     - Enabled `rclone` progress output (`--progress --stats=10s --stats-one-line`) so file transfers show live throughput instead of appearing frozen.
     - Added CPU/RAM/GPU snapshots before and after long tasks, plus a live training monitor so GPU utilization and memory pressure are visible during model runs.
-- **Impact:** The server notebook now surfaces regular “still working” heartbeats and direct resource telemetry, making it much easier to distinguish genuine hangs from normal long-running work.
+- **Impact:** The server notebook now surfaces regular âstill workingâ heartbeats and direct resource telemetry, making it much easier to distinguish genuine hangs from normal long-running work.
 - **Timestamp:** March 22, 2026
 
 ---
@@ -518,7 +932,7 @@
         - lists configured remotes
         - explicitly tells the user when the required `gdrive` remote is still missing
     - Added a fetch-time guard so the data staging cell now fails immediately with a clear message if `gdrive` is not configured, instead of failing later in a less obvious `rclone copy` call.
-- **Impact:** The notebook now separates “binary installed” from “remote configured,” reducing setup ambiguity on server environments.
+- **Impact:** The notebook now separates âbinary installedâ from âremote configured,â reducing setup ambiguity on server environments.
 - **Timestamp:** March 22, 2026
 
 ---
@@ -526,7 +940,7 @@
 - **Role:** Senior Data Engineer (Harsh)
 - **Context:** The server training notebook was auto-running `git pull` from inside notebook cells. As soon as the notebook itself accumulated execution metadata or local edits, the repo became dirty and later cells crashed on pull conflicts against `UrbanFlow_Training_Server.ipynb`.
 - **Fixes Applied:**
-    - Updated the notebook’s `ensure_repo(...)` logic to check `git status --porcelain --untracked-files=no` before attempting a pull.
+    - Updated the notebookâs `ensure_repo(...)` logic to check `git status --porcelain --untracked-files=no` before attempting a pull.
     - If the repo is dirty, the notebook now **skips auto-pull with a warning** instead of raising a `CalledProcessError`.
 - **Impact:** Interactive notebook execution no longer self-breaks just because the `.ipynb` file has local execution-state changes.
 - **Timestamp:** March 22, 2026
@@ -710,3 +1124,133 @@
     - Replaced the old generic pulse with a progress-linked SVG board and real metric traces.
 - **Impact:** The server notebook visualization now reflects actual training state and metric movement instead of just a decorative animation.
 - **Timestamp:** March 22, 2026
+
+---
+## Step 69: Add Dry-Window Downsampling and Dynamic BCE Weighting
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The user proposed a targeted change to address weak F1 by training less on overwhelmingly dry windows and by computing BCE positive-class weight from the actual flood imbalance in each fold instead of relying on a static loss weight.
+- **Fixes Applied:**
+    - Extended `FloodWindowDataset` in `model_training/train_gnn.py` to support training-only dry-window downsampling via `keep_dry_ratio`.
+    - Configured the training split to keep all flood/rain windows and a 10% sample of dry windows, while validation still uses 100% of the windows for honest metrics.
+    - Added fold-specific dynamic `pos_weight` calculation for `UrbanFlowLoss`, clamped to `[20.0, 150.0]`.
+- **Impact:** Training now spends less time overfitting to dry windows and uses a BCE weighting scheme that matches the real class imbalance of each fold, which should give validation F1 a better chance to improve.
+- **Timestamp:** March 23, 2026
+
+---
+## Step 70: Introduce Named Training Spaces and Isolated Resume Targets
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The training workflow needed a way to run alternate experiment variants without colliding with the main checkpoint and resume directories. A separate training-space tag was required so fast or exploratory runs could stay isolated from the primary experiment state.
+- **Fixes Applied:**
+    - Added `--exp_name` support to `model_training/train_gnn.py`.
+    - Included `exp_name` in the saved resume config so resume compatibility checks reflect the chosen experiment space.
+    - Updated run naming and resume-directory naming so tagged runs write to separate `_resume_<city>_<source>_<exp_name>` paths.
+    - Kept `--no_resume` support available for intentionally fresh runs.
+- **Impact:** Multiple training variants can now coexist cleanly without overwriting each others checkpoints, runtime logs, or final artifact folders.
+- **Timestamp:** March 23, 2026
+
+---
+## Step 71: Replace Basic Downsampling with Vectorized Cloudburst Logic
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The first smart-downsampling pass still treated all rainy periods similarly. The training sampler needed a faster and more flood-relevant signal that preferentially preserves windows associated with concentrated heavy-rain events instead of only generic wet hours.
+- **Fixes Applied:**
+    - Reworked `FloodWindowDataset` in `model_training/train_gnn.py` into a vectorized masking path.
+    - Added rain-column discovery from `dyn_cols` so the sampler can detect precipitation/rain channels automatically.
+    - Replaced the earlier per-window logic with a cloudburst-oriented mask that preserves flood-positive windows, high-intensity recent-rain windows, and only a subset of easy dry negatives.
+    - Kept the dry-window retention control through `keep_dry_ratio` while making the selection logic substantially cheaper.
+- **Impact:** Training-set construction now focuses more on extreme-rain contexts and does so with lower Python overhead, which should improve both relevance and runtime of fold preparation.
+- **Timestamp:** March 23, 2026
+
+---
+## Step 72: Update Server Notebook for Fast Tagged Training Runs
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The server notebook needed to reflect the newer fast-training workflow so long runs could be launched with more informative progress output and a distinct experiment namespace instead of always resuming the primary run.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Training_Server.ipynb` to use the fast training command:
+      `model_training/train_gnn.py --city {C} --source openmeteo --epochs 30 --log_every_batches 5 --exp_name fast_run --no_resume`
+    - Kept the previous pipeline block in the notebook as commented reference under an `OLD PIPELINE` section.
+    - Preserved the streamed-command helpers that drive visible progress during setup, fetch, install, and training tasks.
+- **Impact:** Server launches now default to an explicitly tagged fast-run path with verbose batch logging, while still keeping the older command visible for comparison and rollback.
+- **Timestamp:** March 23, 2026
+
+---
+## Step 73: Expand Training Visualization into Spatial Graph and Dashboard Tooling
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The original training monitor was still too lightweight for extended server runs. The visualization layer needed to evolve from a simple progress board into something that could show both live dashboard state and graph-structured model outputs.
+- **Fixes Applied:**
+    - Expanded `utils/training_viz.py` into a larger visualization helper module.
+    - Added PyG graph export support that converts `edge_index` outputs into a NetworkX topological graph and saves rendered spatial-graph figures.
+    - Kept and extended the HTML training dashboard rendering path with richer cards, bars, animated topology elements, and run-state summaries.
+    - Cleaned out obsolete local cache/config artifacts during the surrounding visualization refactor.
+- **Impact:** Training visualization now covers both live dashboard monitoring and saved spatial graph views of model behavior, giving the server workflow a more substantial observability layer.
+- **Timestamp:** March 23, 2026
+
+
+---
+## Step 74: Make Training Script Nohup-Friendly for Background Runs
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The training workflow needed to run cleanly under `nohup` on the server without relying on interactive terminal rendering. Background runs also needed better protection against dropped terminals and manual termination so resume state would not be lost.
+- **Fixes Applied:**
+    - Added `--progress_mode {auto,tqdm,plain}` to `model_training/train_gnn.py`, with auto-selection intended for non-TTY / `nohup` runs.
+    - Added line-buffered stdout/stderr configuration so redirected `nohup.out` logs update promptly instead of appearing stalled.
+    - Disabled `tqdm` progress bars automatically in plain/non-interactive runs while keeping the existing plain-text batch logs active.
+    - Added signal handling for `SIGINT` and `SIGTERM` to persist an `interrupted` resume state and append a `run_interrupted` event to the runtime log before exit.
+- **Impact:** `train_gnn.py` can now run more cleanly under `nohup`, produce readable background logs, and preserve resumable state when the process is interrupted.
+- **Timestamp:** March 23, 2026
+
+
+---
+## Step 75: Add Geographic H3 Maps and Terminal Training Watcher
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The training visualizations were still split between notebook-only HTML output and static graph figures. The user wanted every validation epoch to emit a real-world H3 flood map and wanted a terminal-friendly watcher for `nohup` runs that continuously surfaces training progress, resource usage, and the newest visualization artifacts.
+- **Fixes Applied:**
+    - Added `save_geographic_h3_map(...)` to `utils/training_viz.py` using `pydeck`, `pandas`, and H3 cell centers to export interactive 3D H3 flood maps as HTML.
+    - Updated `model_training/train_gnn.py` so validation generates both the topological graph image and the geographic H3 map on the first validation batch of each epoch.
+    - Passed `hex_ids` into `eval_epoch(...)` so the geographic visualization can align predictions to the original H3 cells.
+    - Added `utils/watch_training.py`, a terminal dashboard for `nohup` runs that shows fold/epoch/batch progress, CPU/RAM/GPU usage, and the newest visualization files.
+    - Added `pydeck` to `requirements.txt`.
+- **Impact:** Background training runs now emit interactive map artifacts per epoch and can be monitored from a plain terminal without relying on the notebook UI.
+- **Timestamp:** March 23, 2026
+
+---
+## Step 76: Add Notebook-Based Visualization Viewer for Background Training
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The user decided to run `train_gnn.py` under `nohup` directly in the terminal and preferred a separate notebook for installing visualization dependencies and rendering the generated training artifacts, instead of maintaining a terminal watcher.
+- **Fixes Applied:**
+    - Added `UrbanFlow_Training_Visualizations.ipynb` to install `pydeck` and open the generated graph and H3 map artifacts inline.
+    - Added cells to resolve the latest run from the repo-local staged data directory, inspect available visualization files, and render either the latest or a specific epoch.
+    - Removed the temporary `utils/watch_training.py` watcher path from the workspace so the notebook-based flow is the only maintained visualization monitor.
+- **Impact:** Background training can now stay as a plain `nohup` process while visualization review happens in a dedicated notebook that is easier to use and maintain.
+- **Timestamp:** March 23, 2026
+
+---
+## Step 77: Bind Visualization Notebook to the Repo Venv
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** The new visualization notebook needed to avoid installing `pydeck` into the wrong interpreter. It had to reuse the same repo venv as the server training notebook so rendering dependencies and notebook imports stay consistent.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Training_Visualizations.ipynb` to resolve `.venvs/urbanflow-training-server` explicitly.
+    - Replaced the notebook-local `%pip` flow with a venv-targeted `subprocess` install path using `VENV_PYTHON -m pip`.
+    - Added an interpreter check that warns when the current notebook kernel is not `Python (UrbanFlow Training Server)`.
+- **Impact:** The visualization notebook now installs and renders against the same controlled environment as server training, which avoids kernel/package mismatches.
+- **Timestamp:** March 23, 2026
+
+---
+## Step 78: Convert Visualization Notebook into a Live Training Monitor
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** Static artifact viewing was not enough. The user wanted the notebook to show live training status while `train_gnn.py` runs under `nohup`, with ongoing metric/resource updates and the newest generated H3 map inline.
+- **Fixes Applied:**
+    - Rebuilt `UrbanFlow_Training_Visualizations.ipynb` around a polling monitor flow instead of one-off image rendering cells.
+    - Added helper code to read `resume_state.json`, runtime logs, GPU/CPU/RAM usage, and the latest generated H3 map on each refresh cycle.
+    - Embedded the existing HTML dashboard from `utils/training_viz.py` and the newest map artifact into a single auto-refreshing notebook panel.
+    - Kept the notebook bound to the repo venv so the live viewer uses the same controlled environment as server training.
+- **Impact:** The notebook now functions as a live training monitor rather than a static artifact browser, which better matches the `nohup`-based training workflow.
+- **Timestamp:** March 23, 2026
+
+---
+## Step 79: Make Server Nohup Training Prefer Repo-Local Staged Data
+- **Role:** Senior Data Engineer (Harsh)
+- **Context:** A `nohup` training run failed because `train_gnn.py` resolved the default repo `data/` directory instead of the staged server cache under `local_stage/data`, which is where the fetched training assets actually live.
+- **Fixes Applied:**
+    - Updated `data_pipeline/config_utils.py` so `get_data_dir()` now prefers `local_stage/data` automatically on non-Colab runs when that staged directory exists.
+    - Kept `DATA_ROOT` as the highest-priority override, so explicit environment configuration still works.
+- **Impact:** Server-side `nohup` runs now pick up the staged data cache by default and no longer require a separate `DATA_ROOT` export just to find fetched training inputs.
+- **Timestamp:** March 23, 2026
