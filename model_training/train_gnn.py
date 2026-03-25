@@ -5,7 +5,7 @@ Constructs PyG tensors, runs Expanding-Window temporal CV,
 and exports all artifacts. Includes Vectorized Smart Downsampling
 and Spatial Graph Visualizations.
 
-?? Compute requirement:  **GPU (NVIDIA T4 / V100 — 16 GB VRAM)**
+?? Compute requirement:  **GPU (NVIDIA T4 / V100 - 16 GB VRAM)**
 
 Usage
 -----
@@ -130,6 +130,18 @@ def should_use_tqdm(mode: str) -> bool:
         return False
     return bool(getattr(sys.stdout, "isatty", lambda: False)())
 
+
+
+def shutdown_dataloader(loader) -> None:
+    """Eagerly stop DataLoader workers so fold tensors can be reclaimed now."""
+    if loader is None:
+        return
+    iterator = getattr(loader, "_iterator", None)
+    if iterator is not None and hasattr(iterator, "_shutdown_workers"):
+        try:
+            iterator._shutdown_workers()
+        except Exception:
+            pass
 
 # ------------------ Reproducibility (Step 60) ------------------
 
@@ -338,7 +350,7 @@ def apply_dynamic_scaler(
     """
     Apply z-score normalisation in-place (copy).
     NaN / inf values are replaced with the training mean (i.e. 0 after scaling)
-    before normalisation — never with literal 0 — so missingness is treated
+    before normalisation - never with literal 0 - so missingness is treated
     as a typical observation rather than an extreme value.
     """
     scaled = dynamic_df.copy()
@@ -456,8 +468,8 @@ class FloodWindowDataset(torch.utils.data.Dataset):
     Sliding-window dataset over hourly flood data.
 
     Returns (x_window, y_label) pairs where:
-      x_window : (seq_len, N, D_dyn)  — dynamic features over the look-back window
-      y_label  : (N,)                 — binary flood label at the target timestep
+      x_window : (seq_len, N, D_dyn)  - dynamic features over the look-back window
+      y_label  : (N,)                 - binary flood label at the target timestep
 
     Applies Vectorized Cloudburst Downsampling to trim dry-weather windows
     while retaining 100 % of flooded timesteps and all rain-event windows.
@@ -738,7 +750,7 @@ def eval_epoch(
     all_labels = torch.cat(all_labels)
 
     # -- Fixed-threshold metrics (used for early stopping) --
-    # Early stopping uses f1_at_0_5 — the honest, unoptimised metric.
+    # Early stopping uses f1_at_0_5 - the honest, unoptimised metric.
     # Threshold search is reported separately for analysis only; using the
     # best threshold from the val set for early stopping would inflate the
     # metric by overfitting the threshold to validation noise.
@@ -750,7 +762,7 @@ def eval_epoch(
     recall    = tp / (tp + fn + 1e-9)
     f1_at_0_5 = 2 * precision * recall / (precision + recall + 1e-9)
 
-    # -- Threshold search (informational only — not used for early stopping) --
+    # -- Threshold search (informational only - not used for early stopping) --
     best_thr_metrics = {"threshold": 0.5, "precision": precision,
                         "recall": recall, "f1": f1_at_0_5}
     for thr in np.linspace(0.10, 0.90, 17):
@@ -778,7 +790,7 @@ def eval_epoch(
         "f1_at_0_5":      f1_at_0_5,
         "precision":      precision,
         "recall":         recall,
-        # best_threshold / best_f1 are informational — do not use for model selection.
+        # best_threshold / best_f1 are informational - do not use for model selection.
         "best_threshold": best_thr_metrics["threshold"],
         "best_f1":        best_thr_metrics["f1"],
     }
@@ -793,7 +805,7 @@ def expanding_window_splits(years, val_window: int = 2):
     Example with val_window=2:
       train 2004-2012, val 2013-2014
       train 2004-2014, val 2015-2016
-      …
+      ...
     """
     years = sorted(years)
     min_train = 5  # require at least 5 years of training history
@@ -817,6 +829,8 @@ def main():
     parser.add_argument("--use_gat",      action="store_true")
     parser.add_argument("--num_workers",  type=int,   default=4,
                         help="DataLoader worker count; set 0 for debugging")
+    parser.add_argument("--persistent_workers", action="store_true",
+                        help="Keep DataLoader workers alive across epochs for speed")
     parser.add_argument("--no_amp",       action="store_true",
                         help="Disable automatic mixed precision (AMP)")
     parser.add_argument("--log_every_batches", type=int, default=25,
@@ -1051,7 +1065,7 @@ def main():
         dynamic_df = apply_dynamic_scaler(dynamic_df, scale_cols, dyn_means, dyn_stds)
 
         # -- Build tensors --
-        print("?? Building fold tensors…", flush=True)
+        print("?? Building fold tensors...", flush=True)
         timestamps = sorted(hazard_df["timestamp"].unique())
         if args.smoke:
             timestamps = timestamps[:200]
@@ -1110,7 +1124,7 @@ def main():
 
         def make_loaders(batch_size: int):
             pin     = device.type == "cuda"
-            persist = args.num_workers > 0
+            persist = args.persistent_workers and args.num_workers > 0
             tl = torch.utils.data.DataLoader(
                 train_ds, batch_size=batch_size, shuffle=True, drop_last=True,
                 num_workers=args.num_workers, pin_memory=pin,
@@ -1396,13 +1410,19 @@ def main():
         resume_epoch = 1
 
         # -- Cleanup fold memory --
-        del train_ds, val_ds, train_loader, val_loader, dynamic_tensor, label_tensor
+        shutdown_dataloader(train_loader)
+        shutdown_dataloader(val_loader)
+        del (
+            train_ds, val_ds, train_loader, val_loader,
+            dynamic_tensor, label_tensor, criterion, optimizer,
+            scheduler, amp_scaler, val_metrics, train_loss
+        )
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         gc.collect()
 
     # -------------- Export Artifacts (Step 61) ------------------
-    print("\n?? Exporting artifacts…", flush=True)
+    print("\n?? Exporting artifacts...", flush=True)
     exp_dir.mkdir(parents=True, exist_ok=True)
 
     # Export the best epoch from the best CV fold as the serving model.
