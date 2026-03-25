@@ -15,6 +15,7 @@ Usage
 """
 
 import argparse
+import random
 import gc
 import json
 import os
@@ -32,7 +33,7 @@ import pandas as pd
 import torch
 import torch.nn as nn
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.optim.lr_scheduler import ReduceLROnPlateau, LambdaLR
 from tqdm.auto import tqdm
 import yaml
 
@@ -147,6 +148,7 @@ def shutdown_dataloader(loader) -> None:
 
 def seed_everything(seed: int = 42) -> None:
     """Lock all random sources for deterministic training."""
+    random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
@@ -707,7 +709,7 @@ def build_targets(y_flood: torch.Tensor) -> dict:
         "flood_label": y_flood,
         "hazard_mm":   torch.zeros_like(y_flood),
         "risk_score":  torch.zeros_like(y_flood),
-        "graph_total": y_flood.sum(dim=1),
+        "graph_total": y_flood.sum(dim=-1),
     }
 
 
@@ -935,12 +937,22 @@ def eval_epoch(
                 "f1":        f1_t,
             }
 
+    # -- AUC-PR: threshold-independent metric for imbalanced classification --
+    try:
+        from sklearn.metrics import average_precision_score
+        auc_pr = average_precision_score(
+            all_labels.numpy(), all_preds.numpy()
+        )
+    except Exception:
+        auc_pr = float("nan")
+
     return {
         "loss":           total_loss / num_batches,
         # f1_at_0_5 is the honest metric; drive early stopping with this.
         "f1_at_0_5":      f1_at_0_5,
         "precision":      precision,
         "recall":         recall,
+        "auc_pr":         auc_pr,
         # best_threshold / best_f1 are informational - do not use for model selection.
         "best_threshold": best_thr_metrics["threshold"],
         "best_f1":        best_thr_metrics["f1"],
@@ -1163,13 +1175,6 @@ def main():
     dyn_cols = get_dynamic_feature_columns(data_dir, city)
     gc.collect()
 
-    model = UrbanFlowSTGNN(
-        static_dim=X_static.shape[1],
-        dynamic_dim=len(dyn_cols),
-        hidden_dim=args.hidden,
-        seq_len=args.seq_len,
-        use_gat=args.use_gat,
-    ).to(device)
 
     # Track the single best (fold, epoch) pair across all CV folds.
     best_fold_checkpoint_path: Optional[Path] = None
@@ -1221,7 +1226,7 @@ def main():
 
         train_ds = FloodWindowDataset(
             dynamic_tensor[train_mask], label_tensor[train_mask],
-            seq_len=args.seq_len, dyn_cols=dyn_cols, keep_dry_ratio=0.10,
+            seq_len=args.seq_len, dyn_cols=dyn_cols, keep_dry_ratio=0.30,
         )
         # Validation keeps all eligible windows so metrics are unbiased.
         val_ds = FloodWindowDataset(
@@ -1238,7 +1243,7 @@ def main():
         total_floods  = label_tensor[train_mask].sum().item()
         if total_floods > 0:
             raw_weight      = (total_samples - total_floods) / total_floods
-            dynamic_pos_weight = min(max(raw_weight, 20.0), 150.0)
+            dynamic_pos_weight = min(max(raw_weight, 1.0), 150.0)
         else:
             dynamic_pos_weight = 20.0
         print(f"    ??  pos_weight for BCE: {dynamic_pos_weight:.2f}", flush=True)
@@ -1249,7 +1254,7 @@ def main():
             # to prevent the loss from training them against fake zero targets.
             w_mse=0.0,
             w_risk=0.0,
-            w_graph=0.0,
+            w_graph=0.05,
         ).to(device)
 
         current_batch_size = (
@@ -1286,14 +1291,45 @@ def main():
             flush=True,
         )
 
-        # -- Reset model + optimiser for this fold --
-        model.apply(lambda m: m.reset_parameters() if hasattr(m, "reset_parameters") else None)
-        optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-        scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs)
+        # -- Re-create model from scratch for this fold --
+        model = UrbanFlowSTGNN(
+            static_dim=X_static.shape[1],
+            dynamic_dim=len(dyn_cols),
+            hidden_dim=args.hidden,
+            seq_len=args.seq_len,
+            use_gat=args.use_gat,
+        ).to(device)
+
+        # Exclude biases and LayerNorm parameters from weight decay
+        decay_params = []
+        no_decay_params = []
+        for name, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if "bias" in name or "norm" in name:
+                no_decay_params.append(param)
+            else:
+                decay_params.append(param)
+        optimizer = AdamW([
+            {"params": decay_params, "weight_decay": 1e-4},
+            {"params": no_decay_params, "weight_decay": 0.0},
+        ], lr=args.lr)
+
+        # ReduceLROnPlateau: compatible with early stopping (not epoch-count)
+        scheduler = ReduceLROnPlateau(
+            optimizer, mode="max", factor=0.5, patience=3,
+        )
+        # Linear warmup over the first 5 epochs
+        warmup_epochs = 5
+        warmup_scheduler = LambdaLR(
+            optimizer,
+            lr_lambda=lambda ep: min(1.0, (ep + 1) / warmup_epochs),
+        )
         amp_scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
 
         best_f1      = 0.0
         stale_epochs = 0
+        cp_path      = None
         start_epoch  = 1
 
         # -- Resume checkpoint (if applicable) --
@@ -1304,10 +1340,12 @@ def main():
                     checkpoints_dir, fold_idx, max_epoch=resume_epoch
                 )
             if cp_path and cp_path.exists():
-                ckpt = torch.load(cp_path, map_location=device)
+                ckpt = torch.load(cp_path, map_location=device, weights_only=True)
                 model.load_state_dict(ckpt["model_state"])
                 optimizer.load_state_dict(ckpt["optimizer_state"])
                 scheduler.load_state_dict(ckpt["scheduler_state"])
+                if "warmup_scheduler_state" in ckpt:
+                    warmup_scheduler.load_state_dict(ckpt["warmup_scheduler_state"])
                 if "scaler_state" in ckpt and amp_enabled:
                     amp_scaler.load_state_dict(ckpt["scaler_state"])
                 best_f1      = float(ckpt.get("best_f1", 0.0))
@@ -1357,7 +1395,9 @@ def main():
                         log_every_batches=args.log_every_batches,
                         progress_callback=record_progress,
                     )
-                    scheduler.step()
+                    # Step warmup scheduler during warmup phase, then plateau scheduler
+                    if epoch <= warmup_epochs:
+                        warmup_scheduler.step()
 
                     val_metrics = eval_epoch(
                         model, val_loader, criterion,
@@ -1432,6 +1472,9 @@ def main():
                 "loss":    f"{train_loss:.4f}",
                 "f1@0.5":  f"{val_metrics['f1_at_0_5']:.4f}",
             })
+            # -- Step ReduceLROnPlateau after warmup --
+            if epoch > warmup_epochs:
+                scheduler.step(val_metrics["f1_at_0_5"])
 
             # -- Early stopping: compare against f1_at_0_5 (honest metric) --
             improved = val_metrics["f1_at_0_5"] > (best_f1 + args.early_stop_min_delta)
@@ -1443,26 +1486,28 @@ def main():
             runtime_state["best_f1"]      = best_f1
             runtime_state["stale_epochs"] = stale_epochs
 
-            # -- Checkpoint --
-            cp_path = checkpoints_dir / f"fold_{fold_idx + 1:02d}_epoch_{epoch:03d}.pt"
-            torch.save({
-                "run_id":         run_id,
-                "fold_idx":       fold_idx,
-                "epoch":          epoch,
-                "best_f1":        best_f1,
-                "stale_epochs":   stale_epochs,
-                "model_state":    model.state_dict(),
-                "optimizer_state": optimizer.state_dict(),
-                "scheduler_state": scheduler.state_dict(),
-                "scaler_state":   amp_scaler.state_dict(),
-                "val_metrics":    val_metrics,
-                "train_loss":     train_loss,
-            }, cp_path)
+            # -- Checkpoint (only on improvement to save disk I/O) --
+            if improved:
+                cp_path = checkpoints_dir / f"fold_{fold_idx + 1:02d}_epoch_{epoch:03d}.pt"
+                torch.save({
+                    "run_id":         run_id,
+                    "fold_idx":       fold_idx,
+                    "epoch":          epoch,
+                    "best_f1":        best_f1,
+                    "stale_epochs":   stale_epochs,
+                    "model_state":    model.state_dict(),
+                    "optimizer_state": optimizer.state_dict(),
+                    "scheduler_state": scheduler.state_dict(),
+                    "warmup_scheduler_state": warmup_scheduler.state_dict(),
+                    "scaler_state":   amp_scaler.state_dict(),
+                    "val_metrics":    val_metrics,
+                    "train_loss":     train_loss,
+                }, cp_path)
 
-            # Track the globally best (fold, epoch) for final model export.
-            if improved and val_metrics["f1_at_0_5"] > best_fold_f1:
-                best_fold_f1               = val_metrics["f1_at_0_5"]
-                best_fold_checkpoint_path  = cp_path
+                # Track the globally best (fold, epoch) for final model export.
+                if val_metrics["f1_at_0_5"] > best_fold_f1:
+                    best_fold_f1               = val_metrics["f1_at_0_5"]
+                    best_fold_checkpoint_path  = cp_path
 
             state = {
                 "run_id":            run_id,
@@ -1493,7 +1538,7 @@ def main():
                 "best_thr_f1":      val_metrics["best_f1"],
                 "best_threshold":   val_metrics["best_threshold"],
                 "elapsed_seconds":  elapsed,
-                "checkpoint_path":  str(cp_path),
+                "checkpoint_path":  str(cp_path) if cp_path else None,
             })
 
             if stale_epochs >= args.early_stop_patience:
@@ -1564,7 +1609,7 @@ def main():
     # Export the best epoch from the best CV fold as the serving model.
     # This avoids saving the last fold's weights (which may not be the best).
     if best_fold_checkpoint_path and best_fold_checkpoint_path.exists():
-        best_ckpt = torch.load(best_fold_checkpoint_path, map_location="cpu")
+        best_ckpt = torch.load(best_fold_checkpoint_path, map_location="cpu", weights_only=True)
         torch.save(best_ckpt["model_state"], exp_dir / "model.pt")
         shutil.copy2(best_fold_checkpoint_path, exp_dir / "best_fold_checkpoint.pt")
         print(
