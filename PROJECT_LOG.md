@@ -1457,3 +1457,15 @@
     - Preserved the repo-specific references to the trainer, model, monitor API, mobile app, notebooks, and developer log so the docs remain actionable instead of generic.
 - **Impact:** The project now has a single detailed guide for onboarding and future maintenance, while the root README works as a concise navigation layer instead of trying to hold every detail itself.
 - **Timestamp:** March 24, 2026
+
+---
+## Step 97: Stream Fold Loading to Avoid Step 55 Host-Side Kills
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** Step 55 continued failing on Fold 8 with exit code `-9` while loading years `2003-2023`, with no Python traceback and almost no GPU memory usage. That pattern pointed away from model execution and toward the fold-construction path materializing too much weather/hazard data in host memory at once.
+- **Fixes Applied:**
+    - Added fold-loading helpers in `model_training/train_gnn.py` to discover weather feature columns from parquet schema without loading a probe dataframe.
+    - Reworked fold tensor construction to stream hazard timestamps, scaler fitting, label loading, and weather loading year-by-year instead of concatenating the full fold into one large pandas dataframe first.
+    - Kept the earlier DataLoader safety changes in place so fold cleanup now explicitly shuts down workers before reclaiming tensors.
+    - Added more granular per-year progress prints during fold loading so future Step 55 failures can be localized to the exact stage/year in `logs/training_steps/step_55.log`.
+- **Impact:** Step 55 should now place much less transient pressure on host memory during later folds, especially Fold 8+, and the persisted step log should now reveal the precise loading phase if a server-side kill still occurs.
+- **Timestamp:** March 25, 2026

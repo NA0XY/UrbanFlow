@@ -309,6 +309,157 @@ def load_dynamic_features(data_dir: Path, city: str, years: list[int] = None) ->
     return df
 
 
+
+def get_weather_parquet_path(data_dir: Path, city: str) -> Path:
+    return (
+        data_dir / "processed" / city / "weather_high_res"
+        / f"{city}_hourly_weather_nodes.parquet"
+    )
+
+
+def get_dynamic_feature_columns(data_dir: Path, city: str) -> list[str]:
+    import pyarrow.parquet as pq
+
+    schema_names = pq.ParquetFile(get_weather_parquet_path(data_dir, city)).schema_arrow.names
+    return [
+        c for c in schema_names
+        if c not in ("timestamp", "hex_id", "weather_node_id")
+    ]
+
+
+def load_hazard_timestamps(
+    data_dir: Path, city: str, source: str, years: list[int]
+) -> list[pd.Timestamp]:
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    hazard_dir = data_dir / "hydrologic_components" / city / source
+    timestamps: list[pd.Timestamp] = []
+    for year in years:
+        path = hazard_dir / f"hazard_{year}.parquet"
+        if not path.exists():
+            continue
+        print(f"   -> Reading hazard timestamps for {year}", flush=True)
+        table = pq.read_table(path, columns=["timestamp"])
+        timestamps.extend(pd.to_datetime(pc.unique(table["timestamp"]).to_pylist()).tolist())
+        del table
+
+    if not timestamps:
+        raise FileNotFoundError(f"No hazard files found for years {years} in {hazard_dir}")
+
+    return sorted(pd.DatetimeIndex(timestamps).unique())
+
+
+def fit_dynamic_scaler_from_years(
+    data_dir: Path,
+    city: str,
+    train_years: list[int],
+    value_cols: list[str],
+) -> tuple[dict[str, float], dict[str, float]]:
+    sums = {col: 0.0 for col in value_cols}
+    sumsq = {col: 0.0 for col in value_cols}
+    counts = {col: 0 for col in value_cols}
+
+    for year in train_years:
+        print(f"   -> Fitting scaler on weather year {year}", flush=True)
+        year_df = load_dynamic_features(data_dir, city, years=[year])
+        for col in value_cols:
+            arr = pd.to_numeric(year_df[col], errors="coerce").to_numpy(
+                dtype=np.float64, na_value=np.nan
+            )
+            finite = arr[np.isfinite(arr)]
+            if finite.size == 0:
+                continue
+            sums[col] += float(finite.sum(dtype=np.float64))
+            sumsq[col] += float((finite * finite).sum(dtype=np.float64))
+            counts[col] += int(finite.size)
+        del year_df
+        gc.collect()
+
+    means: dict[str, float] = {}
+    stds: dict[str, float] = {}
+    for col in value_cols:
+        count = counts[col]
+        if count == 0:
+            means[col] = 0.0
+            stds[col] = 1.0
+            continue
+        mean = sums[col] / count
+        var = max((sumsq[col] / count) - (mean * mean), 0.0)
+        std = float(np.sqrt(var))
+        means[col] = float(mean)
+        stds[col] = std if np.isfinite(std) and std > 1e-6 else 1.0
+    return means, stds
+
+
+def load_fold_tensors(
+    data_dir: Path,
+    city: str,
+    source: str,
+    fold_years: list[int],
+    train_years: list[int],
+    hex_ids: list[str],
+    mapping_df: pd.DataFrame,
+) -> tuple[torch.Tensor, torch.Tensor, list[pd.Timestamp], list[str]]:
+    value_cols = get_dynamic_feature_columns(data_dir, city)
+    timestamps = load_hazard_timestamps(data_dir, city, source, fold_years)
+    ts_index = pd.DatetimeIndex(timestamps)
+    means, stds = fit_dynamic_scaler_from_years(data_dir, city, train_years, value_cols)
+
+    T, N, D = len(timestamps), len(hex_ids), len(value_cols)
+    dynamic_np = np.zeros((T, N, D), dtype=np.float16)
+    labels_np = np.zeros((T, N), dtype=np.uint8)
+    node_cats = pd.Index(mapping_df["weather_node_id"].dropna().unique())
+    hex_node_codes = pd.Categorical(mapping_df["weather_node_id"], categories=node_cats).codes
+    valid_hex = hex_node_codes >= 0
+
+    hazard_dir = data_dir / "hydrologic_components" / city / source
+    for year in fold_years:
+        hazard_path = hazard_dir / f"hazard_{year}.parquet"
+        if not hazard_path.exists():
+            continue
+        print(f"   -> Building label tensor from hazard year {year}", flush=True)
+        hazard_df = pd.read_parquet(hazard_path, columns=["timestamp", "hex_id", "flood_label"])
+        hazard_df["timestamp"] = pd.to_datetime(hazard_df["timestamp"])
+        ts_codes = ts_index.get_indexer(hazard_df["timestamp"])
+        hex_codes = pd.Categorical(hazard_df["hex_id"], categories=hex_ids, ordered=True).codes
+        values = pd.to_numeric(hazard_df["flood_label"], errors="coerce").fillna(0).to_numpy(dtype=np.uint8)
+        valid = (ts_codes >= 0) & (hex_codes >= 0)
+        labels_np[ts_codes[valid], hex_codes[valid]] = values[valid]
+        del hazard_df
+        gc.collect()
+
+        print(f"   -> Building dynamic tensor from weather year {year}", flush=True)
+        dynamic_df = load_dynamic_features(data_dir, city, years=[year])
+        dynamic_df["timestamp"] = pd.to_datetime(dynamic_df["timestamp"])
+        ts_codes = ts_index.get_indexer(dynamic_df["timestamp"])
+        if "hex_id" in dynamic_df.columns:
+            hex_codes = pd.Categorical(dynamic_df["hex_id"], categories=hex_ids, ordered=True).codes
+            valid_base = (ts_codes >= 0) & (hex_codes >= 0)
+            for i, col in enumerate(value_cols):
+                arr = pd.to_numeric(dynamic_df[col], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+                invalid = ~np.isfinite(arr)
+                if invalid.any():
+                    arr[invalid] = means[col]
+                scaled = ((arr - means[col]) / stds[col]).astype(np.float32)
+                dynamic_np[ts_codes[valid_base], hex_codes[valid_base], i] = scaled[valid_base].astype(np.float16)
+        else:
+            node_codes = pd.Categorical(dynamic_df["weather_node_id"], categories=node_cats).codes
+            valid_base = (ts_codes >= 0) & (node_codes >= 0)
+            for i, col in enumerate(value_cols):
+                arr = pd.to_numeric(dynamic_df[col], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+                invalid = ~np.isfinite(arr)
+                if invalid.any():
+                    arr[invalid] = means[col]
+                scaled = ((arr - means[col]) / stds[col]).astype(np.float32)
+                node_mat = np.zeros((T, len(node_cats)), dtype=np.float16)
+                node_mat[ts_codes[valid_base], node_codes[valid_base]] = scaled[valid_base].astype(np.float16)
+                dynamic_np[:, valid_hex, i] = node_mat[:, hex_node_codes[valid_hex]]
+        del dynamic_df
+        gc.collect()
+
+    return torch.from_numpy(dynamic_np), torch.from_numpy(labels_np), timestamps, value_cols
+
 # ------------------ Feature Normalisation ------------------
 
 def _finite_float64(series) -> np.ndarray:
@@ -1009,13 +1160,7 @@ def main():
     # -- Build CV splits --
     splits = list(expanding_window_splits(ts_years))
 
-    # Probe one year to learn dynamic column names before entering fold loop.
-    dynamic_probe = load_dynamic_features(data_dir, city, years=ts_years[:1])
-    dyn_cols = [
-        c for c in dynamic_probe.columns
-        if c not in ("timestamp", "hex_id", "weather_node_id")
-    ]
-    del dynamic_probe
+    dyn_cols = get_dynamic_feature_columns(data_dir, city)
     gc.collect()
 
     model = UrbanFlowSTGNN(
@@ -1057,25 +1202,16 @@ def main():
         # -- Load fold data --
         fold_years = list(train_years) + list(val_years)
         print(f"?? Loading data for years: {fold_years}", flush=True)
-        hazard_df  = load_hazard_labels(data_dir, city, args.source, years=fold_years)
-        dynamic_df = load_dynamic_features(data_dir, city, years=fold_years)
+        dynamic_tensor, label_tensor, timestamps, dyn_cols = load_fold_tensors(
+            data_dir, city, args.source, fold_years, list(train_years), hex_ids, hex_weather_mapping
+        )
 
-        # Fit scaler on train split only; apply to entire fold.
-        scale_cols, dyn_means, dyn_stds = fit_dynamic_scaler(dynamic_df, train_years)
-        dynamic_df = apply_dynamic_scaler(dynamic_df, scale_cols, dyn_means, dyn_stds)
-
-        # -- Build tensors --
-        print("?? Building fold tensors...", flush=True)
-        timestamps = sorted(hazard_df["timestamp"].unique())
+        print("?? Fold tensors ready.", flush=True)
         if args.smoke:
             timestamps = timestamps[:200]
             print(f"   ?? Smoke mode: {len(timestamps)} timesteps", flush=True)
-
-        dynamic_tensor, dyn_cols = build_dynamic_tensor(
-            dynamic_df, timestamps, hex_ids, hex_weather_mapping
-        )
-        label_tensor = build_label_tensor(hazard_df, timestamps, hex_ids)
-        del hazard_df, dynamic_df
+            dynamic_tensor = dynamic_tensor[:len(timestamps)]
+            label_tensor = label_tensor[:len(timestamps)]
         gc.collect()
 
         # -- Split into train / val subsets --
