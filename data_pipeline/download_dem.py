@@ -67,7 +67,7 @@ def download_dem(city_key):
     # 2. Search for the Copernicus 30m DEM
     print("   🛰️  Querying STAC catalog...")
     search = catalog.search(
-        collections=["copernicus-dem-30"],
+        collections=["cop-dem-glo-30"],
         # order is standard STAC/bbox: [minx, miny, maxx, maxy] -> [west, south, east, north]
         bbox=[west, south, east, north]
     )
