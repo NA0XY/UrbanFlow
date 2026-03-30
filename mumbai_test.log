@@ -1,0 +1,7 @@
+Found for 'Mumbai, Maharashtra, India' but no Polygon/MultiPolygon. Types: ['Point']
+Found for 'Mumbai City, Maharashtra, India' but no Polygon/MultiPolygon. Types: ['Point']
+Success for 'Mumbai Suburban, Maharashtra, India': Polygon
+Success for 'Brihanmumbai, Maharashtra, India': MultiPolygon
+Success for 'Greater Mumbai, Maharashtra, India': Polygon
+Success for 'Mumbai District, Maharashtra, India': Polygon
+Found for 'Mumbai, India' but no Polygon/MultiPolygon. Types: ['Point']
