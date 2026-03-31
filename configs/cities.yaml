@@ -9,7 +9,7 @@ cities:
       east: 77.8000
       west: 77.4000
   mumbai:
-    name: "Mumbai, Maharashtra, India"
+    name: "Brihanmumbai, Maharashtra, India"
     h3_resolution: 9
     epsg: 32643
     bbox:
