@@ -27,6 +27,7 @@ import EventFeed from './src/components/EventFeed';
 import EpochResults from './src/components/EpochResults';
 
 const STORAGE_KEY = 'hpc-monitor:last-url';
+const TOKEN_STORAGE_KEY = 'hpc-monitor:last-token';
 
 function toNumberOrNull(value) {
   if (value === null || value === undefined || value === '') {
@@ -76,6 +77,7 @@ function normalizeMetrics(payload) {
     metrics_file: payload?.metrics_file || null,
     server_time: payload?.server_time || null,
     file_found: payload?.file_found ?? null,
+    drift_report: payload?.drift_report || null,
     recent_events: ensureObjectArray(payload?.recent_events),
     epoch_results: ensureObjectArray(payload?.epoch_results),
     history: {
@@ -217,19 +219,28 @@ export default function App() {
   const [fontsLoaded] = useFonts({ ShareTechMono_400Regular });
   const [inputUrl, setInputUrl] = useState('');
   const [connectedUrl, setConnectedUrl] = useState('');
+  const [inputToken, setInputToken] = useState('');
+  const [connectedToken, setConnectedToken] = useState('');
   const [runtimeTick, setRuntimeTick] = useState(0);
-  const { data, previousData, loading, failCount, lastSuccessAt, offline } = usePoller(connectedUrl, 5000);
+  const { data, previousData, loading, failCount, lastSuccessAt, offline } = usePoller(connectedUrl, connectedToken);
 
   useEffect(() => {
     let cancelled = false;
 
-    AsyncStorage.getItem(STORAGE_KEY).then((savedUrl) => {
+    Promise.all([
+      AsyncStorage.getItem(STORAGE_KEY),
+      AsyncStorage.getItem(TOKEN_STORAGE_KEY)
+    ]).then(([savedUrl, savedToken]) => {
       if (cancelled) {
         return;
       }
       if (savedUrl) {
         setInputUrl(savedUrl);
         setConnectedUrl(savedUrl);
+      }
+      if (savedToken) {
+        setInputToken(savedToken);
+        setConnectedToken(savedToken);
       }
     });
 
@@ -256,7 +267,9 @@ export default function App() {
     const normalized = normalizeBaseUrl(inputUrl);
     setInputUrl(normalized);
     setConnectedUrl(normalized);
+    setConnectedToken(inputToken.trim());
     await AsyncStorage.setItem(STORAGE_KEY, normalized);
+    await AsyncStorage.setItem(TOKEN_STORAGE_KEY, inputToken.trim());
   };
 
   const trainLossDelta = computeDelta(metrics.history.train_loss, metrics.train_loss, previousMetrics.train_loss);
@@ -293,6 +306,17 @@ export default function App() {
           <TouchableOpacity onPress={handleConnect} style={styles.connectButton}>
             <Text style={[styles.connectText, { fontFamily: activeFont }]}>CONNECT</Text>
           </TouchableOpacity>
+        </View>
+        <View style={styles.urlBar}>
+          <TextInput
+            value={inputToken}
+            onChangeText={setInputToken}
+            placeholder="monitor token"
+            placeholderTextColor={colors.muted}
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={[styles.input, { fontFamily: activeFont }]}
+          />
         </View>
 
         <MonitorStatusBar
@@ -413,6 +437,14 @@ export default function App() {
                   {truncatePath(metrics.metrics_file)}
                 </Text>
               </View>
+              {metrics.drift_report ? (
+                <View style={styles.liveMetric}>
+                  <Text style={[styles.liveLabel, { fontFamily: activeFont }]}>DRIFT</Text>
+                  <Text style={[styles.liveValueSmall, { fontFamily: activeFont }]} numberOfLines={3}>
+                    {JSON.stringify(metrics.drift_report)}
+                  </Text>
+                </View>
+              ) : null}
             </View>
             <BatchProgress batch={metrics.batch} totalBatches={metrics.total_batches} />
             <LiveTimeline events={metrics.recent_events} />
@@ -461,7 +493,7 @@ export default function App() {
             <EpochResults epochs={metrics.epoch_results} />
             <EventFeed events={metrics.recent_events} />
 
-            {offline ? <Text style={[styles.footerText, { fontFamily: activeFont }]}>OFFLINE after {failCount} failed polls.</Text> : null}
+            {offline ? <Text style={[styles.footerText, { fontFamily: activeFont }]}>OFFLINE after {failCount} failed stream checks.</Text> : null}
           </>
         )}
       </ScrollView>
