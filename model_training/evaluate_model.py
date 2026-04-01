@@ -60,6 +60,22 @@ from model_training.train_gnn import (
 )
 
 
+def calibrate_predictions(
+    raw_probs: np.ndarray,
+    labels: np.ndarray,
+    cal_probs: np.ndarray,
+) -> np.ndarray:
+    """
+    Fit isotonic regression on a held-out calibration split,
+    then apply it to another set of probabilities.
+    """
+    from sklearn.isotonic import IsotonicRegression
+
+    ir = IsotonicRegression(out_of_bounds="clip")
+    ir.fit(raw_probs, labels)
+    return ir.transform(cal_probs)
+
+
 # ═══════════════════════════════════════════════════════════════════════
 #  Metrics helpers
 # ═══════════════════════════════════════════════════════════════════════
@@ -233,6 +249,7 @@ def run_evaluation(
     edge_index: torch.Tensor,
     edge_attr: torch.Tensor | None,
     device: torch.device,
+    elevation: torch.Tensor | None,
     num_hexes: int,
 ) -> tuple[dict, torch.Tensor, torch.Tensor]:
     """
@@ -264,11 +281,11 @@ def run_evaluation(
         )
         preds   = cast_prediction_dict(preds)
         targets = build_targets(y_flood)
-        loss    = criterion(preds, targets)
+        loss    = criterion(preds, targets, edge_index=edge_index, elevation=elevation)
 
         total_loss += loss.item()
-        all_preds.append(preds["flood_prob"].clamp(0.0, 1.0).cpu())    # (B, N)
-        all_labels.append(y_flood.cpu())                                # (B, N)
+        all_preds.append(preds["flood_prob"].clamp(0.0, 1.0).reshape(y_flood.size(0), -1).cpu())
+        all_labels.append(y_flood.cpu())
 
         if batch_idx == 1 or batch_idx % 25 == 0 or batch_idx == num_batches:
             elapsed = time.time() - t0
@@ -319,6 +336,7 @@ def main():
     parser.add_argument("--seq_len",    type=int, default=6)
     parser.add_argument("--hidden",     type=int, default=128)
     parser.add_argument("--use_gat",    action="store_true")
+    parser.add_argument("--hierarchical", action="store_true")
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--num_workers", type=int, default=0)
     parser.add_argument("--smoke",      action="store_true",
@@ -358,10 +376,19 @@ def main():
     X_static, hex_ids, feat_cols = load_static_features(data_dir, city)
     hex_weather_mapping = load_hex_weather_mapping(data_dir, city, hex_ids)
     edge_index, edge_attr = load_graph(data_dir, city, hex_ids=hex_ids)
+    elevation_idx = next(
+        (
+            idx
+            for idx, col in enumerate(feat_cols)
+            if col.lower() in {"elevation_m", "elevation"} or "elevation" in col.lower()
+        ),
+        None,
+    )
 
     X_static   = X_static.to(device)
     edge_index = edge_index.to(device)
     edge_attr  = edge_attr.to(device) if edge_attr is not None else None
+    elevation = X_static[:, elevation_idx] if elevation_idx is not None else None
 
     # ── Resolve train years for scaler fitting ──
     if args.train_years:
@@ -407,10 +434,10 @@ def main():
 
     # Filter to eval years only
     ts_arr   = pd.DatetimeIndex(timestamps)
-    eval_mask = ts_arr.year.isin(args.eval_years)
+    eval_mask = torch.as_tensor(np.asarray(ts_arr.year.isin(args.eval_years), dtype=bool), dtype=torch.bool)
     eval_dynamic = dynamic_tensor[eval_mask]
     eval_labels  = label_tensor[eval_mask]
-    eval_ts      = [t for t, m in zip(timestamps, eval_mask) if m]
+    eval_ts      = [t for t, m in zip(timestamps, eval_mask.tolist()) if m]
 
     print(
         f"   Eval window: {len(eval_ts)} timesteps, "
@@ -447,6 +474,7 @@ def main():
         hidden_dim=args.hidden,
         seq_len=args.seq_len,
         use_gat=args.use_gat,
+        hierarchical=args.hierarchical,
     )
     model = load_model_weights(model, Path(args.model_path), args.checkpoint_key, device)
 
@@ -464,10 +492,30 @@ def main():
     metrics, preds_2d, labels_2d = run_evaluation(
         model, eval_loader, criterion,
         X_static, edge_index, edge_attr, device,
+        elevation,
         num_hexes=len(hex_ids),
     )
 
     # ── Print summary ──
+    flat_preds_np = preds_2d.reshape(-1).numpy()
+    flat_labels_np = labels_2d.reshape(-1).numpy()
+    calibrator_path = Path(args.model_path).resolve().parent / "calibrator.pkl"
+    if flat_preds_np.size > 1 and np.unique(flat_labels_np).size > 1:
+        split_idx = max(1, int(len(flat_preds_np) * 0.2))
+        split_idx = min(split_idx, len(flat_preds_np) - 1)
+        try:
+            from sklearn.isotonic import IsotonicRegression
+            import joblib
+
+            calibrator = IsotonicRegression(out_of_bounds="clip")
+            calibrator.fit(flat_preds_np[:split_idx], flat_labels_np[:split_idx])
+            calibrated_preds = calibrator.transform(flat_preds_np)
+            joblib.dump(calibrator, calibrator_path)
+            metrics["calibrator_path"] = str(calibrator_path)
+            metrics["calibrated_brier"] = float(np.mean((calibrated_preds - flat_labels_np) ** 2))
+        except Exception as exc:
+            metrics["calibration_warning"] = str(exc)
+
     ft = metrics["fixed_threshold"]
     bt = metrics["best_threshold"]
     print("\n" + "=" * 60)
