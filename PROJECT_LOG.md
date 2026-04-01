@@ -1480,3 +1480,69 @@
     - Kept the validation path aligned with the real training loader instead of a notebook-only mock path, so the audit exercises the same fold construction code that Step 55 uses.
 - **Impact:** Training can now be stopped early when the staged parquet data is inconsistent, physically invalid, or structurally incomplete, which should prevent wasted GPU sessions and make data-quality issues much easier to diagnose.
 - **Timestamp:** April 1, 2026
+
+---
+## Step 99: Expand Hydrologic Feature Engineering and Hierarchical Graph Support
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The data pipeline needed more physically grounded node features and a path toward multi-scale spatial reasoning instead of relying on rainfall-only dynamic signals.
+- **Fixes Applied:**
+    - Added API (Antecedent Precipitation Index), dynamic SCS-CN runoff features, and TWI helpers in `data_pipeline/map_advanced_features.py`.
+    - Extended the dynamic feature discovery and fold tensor build path in `model_training/train_gnn.py` so the new hydrologic features are generated directly from the parquet weather stream during scaler fitting and tensor construction.
+    - Added dual-resolution graph support in `data_pipeline/build_surface_edges.py` so the repo can build macro, micro, and cross-resolution H3 edges for future hierarchical message passing experiments.
+- **Impact:** UrbanFlow now has stronger physics-informed input features and the graph toolchain is better prepared for hierarchical weather-to-terrain propagation experiments.
+- **Timestamp:** April 1, 2026
+
+---
+## Step 100: Refactor ST-GNN Architecture and Losses for Stability
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The model stack needed safer residual behavior, better handling of edge features in GAT mode, and a less brittle objective for extreme flood-class imbalance.
+- **Fixes Applied:**
+    - Updated `model_training/models.py` so `SpatialBlock` uses a conditional skip projection, normalized edge attributes, and an edge MLP before GAT attention.
+    - Added `HierarchicalSpatialBlock` support, focal loss for flood classification, uncertainty-weighted multitask loss terms, and a physics-informed mass conservation penalty.
+    - Kept the serving output aligned with the current flood-probability-first objective while making the architecture compatible with future multi-head supervision.
+- **Impact:** The ST-GNN is now more numerically stable, more class-imbalance aware, and better aligned with the underlying downhill flow physics.
+- **Timestamp:** April 1, 2026
+
+---
+## Step 101: Harden the Training Engine for Long HPC Runs
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The trainer had grown beyond a simple fold loop and needed stronger resume behavior, faster fold reuse, more robust sampling, and better large-graph ergonomics for production-length runs.
+- **Fixes Applied:**
+    - Added fold tensor caching with raw-data hashing, gradient accumulation, curriculum sampling, SWA support, dev-mode graph slicing, and optional W&B logging in `model_training/train_gnn.py`.
+    - Switched early stopping to validation F1, added transfer-learning/freeze controls, and kept graph tensors on CPU until validation passes.
+    - Updated `model_training/evaluate_model.py` to support post-training probability calibration and export a reusable isotonic calibrator for deployment.
+- **Impact:** Training runs are now cheaper to resume, safer to debug, and better suited for long HPC sessions where fold rebuild cost and silent degradation matter.
+- **Timestamp:** April 1, 2026
+
+---
+## Step 102: Replace Mock Serving Paths with Real Inference and Monitoring Hooks
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The backend still had placeholder inference behavior and the monitor API needed production-style auth and streaming updates before it could be treated as a serious serving/control surface.
+- **Fixes Applied:**
+    - Reworked `backend/app/services/inference.py` to load city-specific weights, resolve active model versions, pull from S3 when needed, and apply stored probability calibration.
+    - Replaced the old prediction route flow in `backend/app/api/routes.py` with YAML-backed city resolution, proper 404/500 handling, Redis-backed prediction caching, and an admin label-ingestion endpoint.
+    - Upgraded `hpc-monitor-api/api.py` with bearer-token protection for metrics access plus an SSE endpoint for pushed monitor updates.
+- **Impact:** The serving stack now behaves much more like a real deployment surface instead of a mock demo path, while the monitor API is safer and more efficient for remote observation.
+- **Timestamp:** April 1, 2026
+
+---
+## Step 103: Surface Uncertainty Across the Web and Mobile Monitoring UI
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The frontend and mobile monitor were underusing model uncertainty and still depended on polling-centric assumptions that did not match the improved backend/monitor API behavior.
+- **Fixes Applied:**
+    - Updated the web map in `frontend/src/components/MapComponent.jsx` to support probability vs. uncertainty view modes, dynamic legends, and uncertainty-aware polygon styling/tooltips.
+    - Refreshed `frontend/index.html` and `frontend/src/App.jsx` so the app title and default city flow match the UrbanFlow product direction more closely.
+    - Migrated the Expo monitor app to SSE-friendly helpers and stream-driven runtime updates through `hpc-monitor-app/App.js`, `src/api.js`, and `src/usePoller.js`, including token-aware connectivity handling.
+- **Impact:** Users can now see both predicted flood risk and model confidence more clearly, and the remote monitor behaves more like a live operations client than a polling dashboard.
+- **Timestamp:** April 1, 2026
+
+---
+## Step 104: Add Operational Scaffolding for Local Deployment and Data Governance
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The repo needed a stronger bridge from experimentation to deployment, along with utility scaffolding for drift monitoring, feedback loops, and local environment spin-up.
+- **Fixes Applied:**
+    - Added `docker-compose.yml`, `backend/Dockerfile`, and `frontend/Dockerfile` so the core stack can be booted locally with Redis and mounted model/config volumes.
+    - Added `data_pipeline/drift_monitor.py` and `data_pipeline/outcome_collector.py` as scaffolds for feature-drift checks and human-in-the-loop outcome capture.
+    - Expanded `requirements.txt` and added backend smoke coverage to better support the newly introduced calibration, cache, and deployment paths.
+- **Impact:** UrbanFlow now has a clearer local deployment story and better repo-level scaffolding for operational monitoring, retraining signals, and post-deployment governance.
+- **Timestamp:** April 1, 2026
