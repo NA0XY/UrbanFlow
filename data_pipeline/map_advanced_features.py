@@ -83,6 +83,188 @@ def extract_centroids(hex_gdf):
     return lats, lons
 
 
+def compute_api(rainfall_series: pd.Series, k: float = 0.85) -> pd.Series:
+    """
+    Antecedent Precipitation Index with exponential decay.
+    API_t = k * API_{t-1} + P_t
+    """
+    rainfall_series = pd.Series(rainfall_series, copy=True).fillna(0.0).astype(float)
+    if rainfall_series.empty:
+        return rainfall_series.rename("api")
+
+    api = pd.Series(index=rainfall_series.index, dtype=float)
+    api.iloc[0] = rainfall_series.iloc[0]
+    for i in range(1, len(rainfall_series)):
+        api.iloc[i] = k * api.iloc[i - 1] + rainfall_series.iloc[i]
+    return api.rename("api")
+
+
+LULC_CN_LOOKUP = {
+    "urban/impervious": {"A": 77, "B": 85, "C": 90, "D": 92},
+    "forest": {"A": 30, "B": 55, "C": 70, "D": 77},
+    "grassland": {"A": 49, "B": 69, "C": 79, "D": 84},
+    "cropland": {"A": 67, "B": 78, "C": 85, "D": 89},
+    "water body": {"A": 100, "B": 100, "C": 100, "D": 100},
+}
+
+
+def _normalise_hsg(value) -> str:
+    if pd.isna(value):
+        return "C"
+    if isinstance(value, str):
+        token = value.strip().upper()
+        if token in {"A", "B", "C", "D"}:
+            return token
+    mapping = {1: "A", 2: "B", 3: "C", 4: "D"}
+    try:
+        return mapping.get(int(value), "C")
+    except (TypeError, ValueError):
+        return "C"
+
+
+def _infer_lulc_class(row: pd.Series) -> str:
+    for key in ("lulc_class", "lulc", "land_cover", "land_use", "class_name"):
+        if key in row and pd.notna(row[key]):
+            value = str(row[key]).strip().lower()
+            if any(token in value for token in ("water", "wetland", "river", "lake")):
+                return "water body"
+            if any(token in value for token in ("impervious", "urban", "built", "road")):
+                return "urban/impervious"
+            if "forest" in value or "tree" in value:
+                return "forest"
+            if "crop" in value or "agri" in value:
+                return "cropland"
+            if "grass" in value or "shrub" in value or "pasture" in value:
+                return "grassland"
+
+    impervious = float(row.get("impervious_score", 0.0) or 0.0)
+    ndvi = float(row.get("ndvi_mean", 0.0) or 0.0)
+    ndbi = float(row.get("ndbi_mean", 0.0) or 0.0)
+
+    if float(row.get("water_fraction", 0.0) or 0.0) > 0.5:
+        return "water body"
+    if impervious >= 0.6 or ndbi >= 0.12:
+        return "urban/impervious"
+    if ndvi >= 0.55:
+        return "forest"
+    if ndvi >= 0.30:
+        return "grassland"
+    return "cropland"
+
+
+def _resolve_hydrology_inputs(hex_df: pd.DataFrame, api_series) -> tuple[pd.Series, pd.Series]:
+    if isinstance(api_series, pd.DataFrame):
+        api_col = next(
+            (col for col in api_series.columns if "api" in str(col).lower()),
+            None,
+        )
+        rain_col = next(
+            (
+                col for col in api_series.columns
+                if any(token in str(col).lower() for token in ("rain", "precip"))
+            ),
+            None,
+        )
+        if api_col is None or rain_col is None:
+            raise ValueError("api_series DataFrame must include both API and rainfall columns.")
+        return (
+            pd.Series(api_series[api_col], copy=False).astype(float),
+            pd.Series(api_series[rain_col], copy=False).astype(float),
+        )
+
+    rainfall_col = next(
+        (
+            col for col in hex_df.columns
+            if any(token in str(col).lower() for token in ("rain", "precip"))
+        ),
+        None,
+    )
+    if rainfall_col is None:
+        raise ValueError(
+            "Rainfall series is required. Pass a DataFrame with API and rainfall columns, "
+            "or include rainfall on hex_df."
+        )
+    return (
+        pd.Series(api_series, copy=False).astype(float),
+        pd.Series(hex_df[rainfall_col], copy=False).astype(float),
+    )
+
+
+def compute_dynamic_scs_cn(hex_df: pd.DataFrame, api_series) -> pd.DataFrame:
+    """
+    Add dynamic CN and runoff depth columns from API-driven AMC classes.
+
+    When a full time series is provided, the dataframe columns store the mean value
+    across timesteps and the per-timestep matrices are attached to dataframe attrs:
+      - hydrology_cn_dynamic
+      - hydrology_runoff_depth_mm
+    """
+    api, rainfall = _resolve_hydrology_inputs(hex_df, api_series)
+    api = api.fillna(0.0).astype(float)
+    rainfall = rainfall.fillna(0.0).astype(float)
+
+    if len(api) != len(rainfall):
+        raise ValueError("API series and rainfall series must be aligned to the same timestep count.")
+
+    base_cn = []
+    for _, row in hex_df.iterrows():
+        hsg = _normalise_hsg(row.get("soil_group", row.get("hydrologic_soil_group")))
+        lulc = _infer_lulc_class(row)
+        base_cn.append(float(LULC_CN_LOOKUP.get(lulc, LULC_CN_LOOKUP["grassland"])[hsg]))
+    base_cn = np.asarray(base_cn, dtype=np.float64)
+
+    api_values = api.to_numpy(dtype=np.float64)
+    rain_values = rainfall.to_numpy(dtype=np.float64)
+    cn_dynamic = np.repeat(base_cn[:, None], len(api_values), axis=1)
+
+    amc_i = api_values < 35.0
+    amc_iii = api_values > 53.0
+    if amc_i.any():
+        cn_dynamic[:, amc_i] = base_cn[:, None] / (2.281 - 0.01281 * base_cn[:, None])
+    if amc_iii.any():
+        cn_dynamic[:, amc_iii] = base_cn[:, None] / (0.427 + 0.00573 * base_cn[:, None])
+
+    s_val = (25400.0 / np.clip(cn_dynamic, 1.0, 100.0)) - 254.0
+    ia = 0.2 * s_val
+    rainfall_mat = np.repeat(rain_values[None, :], len(base_cn), axis=0)
+    runoff = np.where(
+        rainfall_mat > ia,
+        np.square(rainfall_mat - ia) / np.clip(rainfall_mat - ia + s_val, 1e-6, None),
+        0.0,
+    )
+
+    enriched = hex_df.copy()
+    enriched["cn_dynamic"] = cn_dynamic.mean(axis=1)
+    enriched["runoff_depth_mm"] = runoff.mean(axis=1)
+    enriched.attrs["hydrology_cn_dynamic"] = cn_dynamic
+    enriched.attrs["hydrology_runoff_depth_mm"] = runoff
+    return enriched
+
+
+def compute_twi(hex_df: pd.DataFrame) -> pd.Series:
+    """
+    Topographic Wetness Index.
+    """
+    slope_source = None
+    for candidate in ("slope_degrees", "slope", "local_slope_deg"):
+        if candidate in hex_df.columns:
+            slope_source = hex_df[candidate]
+            break
+    if slope_source is None:
+        slope_source = pd.Series(0.1, index=hex_df.index, dtype=float)
+
+    slope_rad = np.deg2rad(pd.Series(slope_source, index=hex_df.index).clip(lower=0.1))
+    if "upslope_area_m2" in hex_df.columns:
+        area = pd.Series(hex_df["upslope_area_m2"], index=hex_df.index).fillna(100.0)
+    elif "hex_area_m2" in hex_df.columns:
+        area = pd.Series(hex_df["hex_area_m2"], index=hex_df.index).fillna(100.0)
+    else:
+        area = pd.Series(100.0, index=hex_df.index, dtype=float)
+
+    twi = np.log(np.clip(area.to_numpy(dtype=float), 1e-6, None) / np.tan(slope_rad.to_numpy(dtype=float)))
+    return pd.Series(twi, index=hex_df.index, name="twi").clip(0, 20)
+
+
 # ════════════════════════════════════════════════════════════════════
 #  PILLAR 1 — Hydrologic Soil Groups  (SoilGrids REST API)
 # ════════════════════════════════════════════════════════════════════
@@ -695,6 +877,7 @@ def map_advanced_features(city_key):
     hex_gdf = enrich_satellite(hex_gdf, bbox)
     hex_gdf = enrich_population(hex_gdf, city_key)
     hex_gdf = enrich_critical_infra(hex_gdf, bbox)
+    hex_gdf["twi"] = compute_twi(hex_gdf)
 
     # ── Save Enriched GeoJSON ──
     output_path = DATA_RAW_DIR / city_key / f"{city_key}_hex_grid_enriched.geojson"
