@@ -19,6 +19,98 @@ DATA_DIR = get_data_dir()
 DATA_RAW_DIR = DATA_DIR / "raw"
 DATA_PROCESSED_DIR = DATA_DIR / "processed"
 
+
+def _bbox_cells(city_cfg: dict, resolution: int) -> list[str]:
+    bbox = city_cfg.get("bbox", {})
+    ring = [
+        (bbox["north"], bbox["west"]),
+        (bbox["north"], bbox["east"]),
+        (bbox["south"], bbox["east"]),
+        (bbox["south"], bbox["west"]),
+    ]
+    try:
+        poly = h3.LatLngPoly(ring)
+        cells = h3.polygon_to_cells(poly, resolution)
+    except AttributeError:
+        geojson = {
+            "type": "Polygon",
+            "coordinates": [[
+                [bbox["west"], bbox["north"]],
+                [bbox["east"], bbox["north"]],
+                [bbox["east"], bbox["south"]],
+                [bbox["west"], bbox["south"]],
+                [bbox["west"], bbox["north"]],
+            ]],
+        }
+        cells = h3.polyfill_geojson(geojson, resolution)
+    return sorted(cells)
+
+
+def _build_adjacency_graph(hex_ids: list[str]) -> tuple[tuple[np.ndarray, np.ndarray], dict[str, int]]:
+    hex_to_idx = {hex_id: idx for idx, hex_id in enumerate(hex_ids)}
+    src = []
+    dst = []
+    attr = []
+    for hex_id in hex_ids:
+        src_idx = hex_to_idx[hex_id]
+        try:
+            neighbors = h3.grid_disk(hex_id, 1)
+        except AttributeError:
+            neighbors = h3.k_ring(hex_id, 1)
+        for neighbor in neighbors:
+            if neighbor == hex_id or neighbor not in hex_to_idx:
+                continue
+            src.append(src_idx)
+            dst.append(hex_to_idx[neighbor])
+            attr.append([1.0])
+    if not src:
+        return (np.empty((2, 0), dtype=np.int64), np.empty((0, 1), dtype=np.float32)), hex_to_idx
+    edge_index = np.vstack([np.asarray(src, dtype=np.int64), np.asarray(dst, dtype=np.int64)])
+    edge_attr = np.asarray(attr, dtype=np.float32)
+    return (edge_index, edge_attr), hex_to_idx
+
+
+def build_dual_resolution_graph(city_cfg: dict):
+    """
+    Build a hierarchical H3 graph with macro, micro, and cross-resolution edges.
+    """
+    macro_hexes = _bbox_cells(city_cfg, resolution=7)
+    micro_hexes = _bbox_cells(city_cfg, resolution=9)
+
+    macro_graph, macro_lookup = _build_adjacency_graph(macro_hexes)
+    micro_graph, micro_lookup = _build_adjacency_graph(micro_hexes)
+
+    cross_src = []
+    cross_dst = []
+    cross_attr = []
+    for macro_hex in macro_hexes:
+        try:
+            children = h3.cell_to_children(macro_hex, 9)
+        except AttributeError:
+            children = h3.h3_to_children(macro_hex, 9)
+        for child in sorted(children):
+            if child not in micro_lookup:
+                continue
+            cross_src.append(macro_lookup[macro_hex])
+            cross_dst.append(micro_lookup[child])
+            cross_attr.append([1.0])
+
+    if cross_src:
+        cross_edges = (
+            np.vstack([
+                np.asarray(cross_src, dtype=np.int64),
+                np.asarray(cross_dst, dtype=np.int64),
+            ]),
+            np.asarray(cross_attr, dtype=np.float32),
+        )
+    else:
+        cross_edges = (
+            np.empty((2, 0), dtype=np.int64),
+            np.empty((0, 1), dtype=np.float32),
+        )
+
+    return macro_graph, micro_graph, cross_edges
+
 def load_config():
     """Load cities configuration.
 
