@@ -3,7 +3,7 @@ import MapComponent from './components/MapComponent'
 import './App.css'
 
 function App() {
-  const [city, setCity] = useState('bangalore');
+  const [city, setCity] = useState('bengaluru');
 
   return (
     <div className="min-h-screen bg-gray-50 flex flex-col items-center">
@@ -14,8 +14,11 @@ function App() {
           onChange={(e) => setCity(e.target.value)}
           className="bg-blue-800 text-white border border-blue-700 rounded p-2"
         >
-          <option value="bangalore">Bangalore</option>
+          <option value="bengaluru">Bengaluru</option>
           <option value="chennai">Chennai</option>
+          <option value="mumbai">Mumbai</option>
+          <option value="delhi">Delhi</option>
+          <option value="hyderabad">Hyderabad</option>
         </select>
       </header>
       
