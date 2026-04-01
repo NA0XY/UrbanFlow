@@ -1469,3 +1469,14 @@
     - Added more granular per-year progress prints during fold loading so future Step 55 failures can be localized to the exact stage/year in `logs/training_steps/step_55.log`.
 - **Impact:** Step 55 should now place much less transient pressure on host memory during later folds, especially Fold 8+, and the persisted step log should now reveal the precise loading phase if a server-side kill still occurs.
 - **Timestamp:** March 25, 2026
+
+---
+## Step 98: Add Pre-Training Validation Gate and Notebook Audit Suite
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The training path needed a fail-fast guard so corrupted parquet-backed graph tensors would be caught before GPU allocation or long training runs burned time on invalid data.
+- **Fixes Applied:**
+    - Added `validate_urban_graph_data(...)` and `audit_urban_graph_data(...)` support in `model_training/train_gnn.py` so the same parquet-to-tensor pipeline can run shape checks, NaN/Inf checks, rainfall sanity checks, graph integrity checks, label audits, and mapping audits before training starts.
+    - Updated `UrbanFlow_Training_Server.ipynb` with a dedicated pre-training parameter cell plus a CPU-only audit cell that builds fold tensors, saves a JSON audit report under `logs/pretrain_audits/`, and blocks the training cell unless validation passes.
+    - Kept the validation path aligned with the real training loader instead of a notebook-only mock path, so the audit exercises the same fold construction code that Step 55 uses.
+- **Impact:** Training can now be stopped early when the staged parquet data is inconsistent, physically invalid, or structurally incomplete, which should prevent wasted GPU sessions and make data-quality issues much easier to diagnose.
+- **Timestamp:** April 1, 2026
