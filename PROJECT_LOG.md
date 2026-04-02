@@ -1557,3 +1557,14 @@
     - Kept the audit path CPU-oriented because it validates parquet ingestion and tensor construction without moving tensors onto CUDA or invoking the model-training device path.
 - **Impact:** Pre-training validation is now much easier to monitor in real time, especially during long fold builds, while preserving the same fail-fast audit behavior before GPU training begins.
 - **Timestamp:** April 2, 2026
+
+---
+## Step 106: Split Validation from Training and Add Shared Fold Cache Warm-Up
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The training notebook had become too slow at startup because validation was rebuilding fold tensors and fitting scaler statistics inline, even though the same CPU-heavy artifacts were needed again during training.
+- **Fixes Applied:**
+    - Refactored `model_training/train_gnn.py` to support shared scaler-cache and fold-tensor cache helpers, including reusable cache restoration for both training and notebook-driven validation.
+    - Reworked `UrbanFlow_Training_Server.ipynb` so it now precomputes and saves shared fold caches first, then starts GPU training only after the cache warm-up step has completed.
+    - Created `UrbanFlow_Validation_Server.ipynb` as a dedicated standalone validation notebook that begins by warming the shared caches and then runs the pre-training audit against the cached tensors instead of rebuilding them from scratch.
+- **Impact:** CPU-heavy scaler fitting and tensor construction now happen once up front and can be reused across both notebooks, which should make validation reruns and training startup noticeably faster and less repetitive.
+- **Timestamp:** April 3, 2026

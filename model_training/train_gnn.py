@@ -1067,6 +1067,113 @@ def fit_dynamic_scaler_from_years(
     return means, stds
 
 
+def get_shared_training_cache_dir(
+    city: str,
+    source: str,
+    cache_root: Optional[Path] = None,
+) -> Path:
+    root = cache_root or (REPO_ROOT / ".cache" / "training")
+    path = root / city / source
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _hash_with_years(base_hash: str, years: list[int]) -> str:
+    payload = f"{base_hash}|{'-'.join(str(year) for year in sorted(years))}"
+    return hashlib.md5(payload.encode("utf-8")).hexdigest()
+
+
+def load_or_fit_dynamic_scaler_from_years(
+    data_dir: Path,
+    city: str,
+    train_years: list[int],
+    hex_ids: list[str],
+    mapping_df: pd.DataFrame,
+    static_df: Optional[pd.DataFrame] = None,
+    cache_dir: Optional[Path] = None,
+    fold_idx: Optional[int] = None,
+) -> tuple[list[str], dict[str, float], dict[str, float], pd.DataFrame]:
+    value_cols = get_dynamic_feature_columns(data_dir, city)
+    static_df = static_df if static_df is not None else load_static_feature_frame(data_dir, city)
+    cache_hit = False
+
+    if cache_dir is not None and fold_idx is not None:
+        weather_hash_path = get_weather_parquet_path(data_dir, city)
+        static_hash_path = resolve_static_feature_path(data_dir, city)
+        mapping_hash_path = (
+            data_dir / "processed" / city / "weather_high_res" / f"{city}_hex_weather_mapping.parquet"
+        )
+        scaler_base_hash = compute_data_hash(weather_hash_path, static_hash_path, mapping_hash_path)
+        scaler_hash = _hash_with_years(scaler_base_hash, train_years)
+        scaler_hash_path = cache_dir / f"fold_{fold_idx + 1}_scaler_hash.txt"
+        scaler_cache_path = cache_dir / f"fold_{fold_idx + 1}_scaler.json"
+        if (
+            scaler_hash_path.exists()
+            and scaler_cache_path.exists()
+            and scaler_hash_path.read_text(encoding="utf-8").strip() == scaler_hash
+        ):
+            cached = json.loads(scaler_cache_path.read_text(encoding="utf-8"))
+            means = {str(k): float(v) for k, v in cached["means"].items()}
+            stds = {str(k): float(v) for k, v in cached["stds"].items()}
+            value_cols = list(cached.get("value_cols", value_cols))
+            cache_hit = True
+        else:
+            means, stds = fit_dynamic_scaler_from_years(
+                data_dir,
+                city,
+                train_years,
+                value_cols,
+                hex_ids,
+                mapping_df,
+                static_df,
+            )
+            scaler_cache_path.write_text(
+                json.dumps(
+                    {
+                        "train_years": list(train_years),
+                        "value_cols": value_cols,
+                        "means": means,
+                        "stds": stds,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            scaler_hash_path.write_text(scaler_hash, encoding="utf-8")
+    else:
+        means, stds = fit_dynamic_scaler_from_years(
+            data_dir,
+            city,
+            train_years,
+            value_cols,
+            hex_ids,
+            mapping_df,
+            static_df,
+        )
+
+    if cache_hit:
+        print("   -> Restored scaler statistics from cache", flush=True)
+    return value_cols, means, stds, static_df
+
+
+def compute_fold_data_hash(
+    data_dir: Path,
+    city: str,
+    source: str,
+    fold_years: list[int],
+) -> str:
+    weather_hash_path = get_weather_parquet_path(data_dir, city)
+    static_hash_path = resolve_static_feature_path(data_dir, city)
+    mapping_hash_path = (
+        data_dir / "processed" / city / "weather_high_res" / f"{city}_hex_weather_mapping.parquet"
+    )
+    hazard_paths = [
+        data_dir / "hydrologic_components" / city / source / f"hazard_{year}.parquet"
+        for year in fold_years
+    ]
+    return compute_data_hash(weather_hash_path, static_hash_path, mapping_hash_path, *hazard_paths)
+
+
 def load_fold_tensors(
     data_dir: Path,
     city: str,
@@ -1075,20 +1182,25 @@ def load_fold_tensors(
     train_years: list[int],
     hex_ids: list[str],
     mapping_df: pd.DataFrame,
+    value_cols: Optional[list[str]] = None,
+    means: Optional[dict[str, float]] = None,
+    stds: Optional[dict[str, float]] = None,
+    static_df: Optional[pd.DataFrame] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[pd.Timestamp], list[str]]:
-    value_cols = get_dynamic_feature_columns(data_dir, city)
+    value_cols = value_cols or get_dynamic_feature_columns(data_dir, city)
     timestamps = load_hazard_timestamps(data_dir, city, source, fold_years)
     ts_index = pd.DatetimeIndex(timestamps)
-    static_df = load_static_feature_frame(data_dir, city)
-    means, stds = fit_dynamic_scaler_from_years(
-        data_dir,
-        city,
-        train_years,
-        value_cols,
-        hex_ids,
-        mapping_df,
-        static_df,
-    )
+    static_df = static_df if static_df is not None else load_static_feature_frame(data_dir, city)
+    if means is None or stds is None:
+        means, stds = fit_dynamic_scaler_from_years(
+            data_dir,
+            city,
+            train_years,
+            value_cols,
+            hex_ids,
+            mapping_df,
+            static_df,
+        )
 
     T, N, D = len(timestamps), len(hex_ids), len(value_cols)
     dynamic_np = np.zeros((T, N, D), dtype=np.float16)
@@ -1167,6 +1279,130 @@ def load_fold_tensors(
         gc.collect()
 
     return torch.from_numpy(dynamic_np), torch.from_numpy(labels_np), timestamps, value_cols
+
+
+def load_or_build_fold_tensors(
+    data_dir: Path,
+    city: str,
+    source: str,
+    fold_years: list[int],
+    train_years: list[int],
+    hex_ids: list[str],
+    mapping_df: pd.DataFrame,
+    cache_dir: Path,
+    fold_idx: int,
+    static_df: Optional[pd.DataFrame] = None,
+    force_rebuild: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, list[pd.Timestamp], list[str]]:
+    static_df = static_df if static_df is not None else load_static_feature_frame(data_dir, city)
+    fold_hash = compute_fold_data_hash(data_dir, city, source, fold_years)
+    fold_hash_path = cache_dir / f"fold_{fold_idx + 1}_hash.txt"
+    fold_cache_path = cache_dir / f"fold_{fold_idx + 1}_data.pt"
+
+    if (
+        not force_rebuild
+        and fold_hash_path.exists()
+        and fold_cache_path.exists()
+        and fold_hash_path.read_text(encoding="utf-8").strip() == fold_hash
+    ):
+        cached = torch.load(fold_cache_path, map_location="cpu")
+        print("   -> Fold tensors restored from cache.", flush=True)
+        return (
+            cached["dynamic_tensor"],
+            cached["label_tensor"],
+            [pd.Timestamp(ts) for ts in cached["timestamps"]],
+            list(cached["dyn_cols"]),
+        )
+
+    value_cols, means, stds, static_df = load_or_fit_dynamic_scaler_from_years(
+        data_dir=data_dir,
+        city=city,
+        train_years=train_years,
+        hex_ids=hex_ids,
+        mapping_df=mapping_df,
+        static_df=static_df,
+        cache_dir=cache_dir,
+        fold_idx=fold_idx,
+    )
+    dynamic_tensor, label_tensor, timestamps, dyn_cols = load_fold_tensors(
+        data_dir=data_dir,
+        city=city,
+        source=source,
+        fold_years=fold_years,
+        train_years=train_years,
+        hex_ids=hex_ids,
+        mapping_df=mapping_df,
+        value_cols=value_cols,
+        means=means,
+        stds=stds,
+        static_df=static_df,
+    )
+    torch.save(
+        {
+            "dynamic_tensor": dynamic_tensor,
+            "label_tensor": label_tensor,
+            "timestamps": [pd.Timestamp(ts).isoformat() for ts in timestamps],
+            "dyn_cols": dyn_cols,
+        },
+        fold_cache_path,
+    )
+    fold_hash_path.write_text(fold_hash, encoding="utf-8")
+    print("   -> Saved fold tensors to cache.", flush=True)
+    return dynamic_tensor, label_tensor, timestamps, dyn_cols
+
+
+def precompute_fold_caches(
+    data_dir: Path,
+    city: str,
+    source: str,
+    splits: list[tuple[list[int], list[int]]],
+    cache_dir: Optional[Path] = None,
+    sample_folds: Optional[int] = None,
+) -> list[dict]:
+    cache_dir = cache_dir or get_shared_training_cache_dir(city, source)
+    x_static, hex_ids, _ = load_static_features(data_dir, city)
+    del x_static
+    gc.collect()
+    mapping_df = load_hex_weather_mapping(data_dir, city, hex_ids)
+    static_df = load_static_feature_frame(data_dir, city)
+
+    selected_splits = splits[:sample_folds] if sample_folds is not None else splits
+    records: list[dict] = []
+    for fold_idx, (train_years, val_years) in enumerate(selected_splits):
+        fold_years = list(train_years) + list(val_years)
+        print(
+            f"[cache] Fold {fold_idx + 1}/{len(selected_splits)} "
+            f"train={list(train_years)} val={list(val_years)}",
+            flush=True,
+        )
+        dynamic_tensor, label_tensor, timestamps, dyn_cols = load_or_build_fold_tensors(
+            data_dir=data_dir,
+            city=city,
+            source=source,
+            fold_years=fold_years,
+            train_years=list(train_years),
+            hex_ids=hex_ids,
+            mapping_df=mapping_df,
+            cache_dir=cache_dir,
+            fold_idx=fold_idx,
+            static_df=static_df,
+        )
+        records.append(
+            {
+                "fold": fold_idx + 1,
+                "train_years": list(train_years),
+                "val_years": list(val_years),
+                "timesteps": int(len(timestamps)),
+                "num_nodes": int(dynamic_tensor.shape[1]) if dynamic_tensor.dim() >= 2 else 0,
+                "dynamic_dim": int(dynamic_tensor.shape[2]) if dynamic_tensor.dim() >= 3 else 0,
+                "label_shape": list(label_tensor.shape),
+                "dyn_cols": list(dyn_cols),
+                "cache_dir": str(cache_dir),
+            }
+        )
+        del dynamic_tensor, label_tensor
+        gc.collect()
+    return records
 
 # ------------------ Feature Normalisation ------------------
 
@@ -2020,8 +2256,7 @@ def main():
     best_fold_f1: float = float("-inf")
     best_fold_meta: dict[str, int] = {"fold": 0, "epoch": 0}
     swa_export_path: Optional[Path] = None
-    cache_dir = exp_dir / "cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = get_shared_training_cache_dir(city, args.source)
 
     print(f"?? Expanding-window splits: {len(splits)} folds", flush=True)
 
@@ -2050,45 +2285,17 @@ def main():
         # -- Load fold data --
         fold_years = list(train_years) + list(val_years)
         print(f"?? Loading data for years: {fold_years}", flush=True)
-        weather_hash_path = get_weather_parquet_path(data_dir, city)
-        static_hash_path = resolve_static_feature_path(data_dir, city)
-        mapping_hash_path = (
-            data_dir / "processed" / city / "weather_high_res" / f"{city}_hex_weather_mapping.parquet"
+        dynamic_tensor, label_tensor, timestamps, dyn_cols = load_or_build_fold_tensors(
+            data_dir=data_dir,
+            city=city,
+            source=args.source,
+            fold_years=fold_years,
+            train_years=list(train_years),
+            hex_ids=hex_ids,
+            mapping_df=hex_weather_mapping,
+            cache_dir=cache_dir,
+            fold_idx=fold_idx,
         )
-        hazard_paths = [
-            data_dir / "hydrologic_components" / city / args.source / f"hazard_{year}.parquet"
-            for year in fold_years
-        ]
-        fold_hash = compute_data_hash(weather_hash_path, static_hash_path, mapping_hash_path, *hazard_paths)
-        fold_hash_path = cache_dir / f"fold_{fold_idx + 1}_hash.txt"
-        fold_cache_path = cache_dir / f"fold_{fold_idx + 1}_data.pt"
-        if fold_hash_path.exists() and fold_cache_path.exists() and fold_hash_path.read_text(encoding="utf-8").strip() == fold_hash:
-            cached = torch.load(fold_cache_path, map_location="cpu")
-            dynamic_tensor = cached["dynamic_tensor"]
-            label_tensor = cached["label_tensor"]
-            timestamps = [pd.Timestamp(ts) for ts in cached["timestamps"]]
-            dyn_cols = list(cached["dyn_cols"])
-            print("?? Fold tensors restored from cache.", flush=True)
-        else:
-            dynamic_tensor, label_tensor, timestamps, dyn_cols = load_fold_tensors(
-                data_dir,
-                city,
-                args.source,
-                fold_years,
-                list(train_years),
-                hex_ids,
-                hex_weather_mapping,
-            )
-            torch.save(
-                {
-                    "dynamic_tensor": dynamic_tensor,
-                    "label_tensor": label_tensor,
-                    "timestamps": [pd.Timestamp(ts).isoformat() for ts in timestamps],
-                    "dyn_cols": dyn_cols,
-                },
-                fold_cache_path,
-            )
-            fold_hash_path.write_text(fold_hash, encoding="utf-8")
 
         print("?? Fold tensors ready.", flush=True)
         if args.smoke:
