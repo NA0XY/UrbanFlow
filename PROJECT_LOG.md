@@ -4,7 +4,7 @@
 
 **Use Case:** Spatio-Temporal Graph Neural Network for Urban Flood Prediction  
 
-**Last Updated:** March 6, 2026
+**Last Updated:** April 2, 2026
 
 
 
@@ -1546,3 +1546,14 @@
     - Expanded `requirements.txt` and added backend smoke coverage to better support the newly introduced calibration, cache, and deployment paths.
 - **Impact:** UrbanFlow now has a clearer local deployment story and better repo-level scaffolding for operational monitoring, retraining signals, and post-deployment governance.
 - **Timestamp:** April 1, 2026
+
+---
+## Step 105: Stream Pre-Training Audit Progress in the Training Notebook
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The notebook-based pre-training audit was running in a subprocess with buffered output, which made long CPU-bound fold validation look stalled and made it hard to tell which audit stage was consuming time.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Training_Server.ipynb` so the audit subprocess streams stdout live instead of waiting for completion before printing notebook output.
+    - Added fold-by-fold progress messages for tensor loading, parquet validation stats, tensor validation, audit report generation, and per-fold completion summaries.
+    - Kept the audit path CPU-oriented because it validates parquet ingestion and tensor construction without moving tensors onto CUDA or invoking the model-training device path.
+- **Impact:** Pre-training validation is now much easier to monitor in real time, especially during long fold builds, while preserving the same fail-fast audit behavior before GPU training begins.
+- **Timestamp:** April 2, 2026
