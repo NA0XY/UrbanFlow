@@ -1579,3 +1579,14 @@
     - Refreshed `UrbanFlow_Training_Server.ipynb` and `UrbanFlow_Validation_Server.ipynb` so both notebooks warm the static graph plus yearly tensor caches first, while the validation notebook now audits datasets assembled dynamically from those yearly cache files.
 - **Impact:** Temporal data is no longer duplicated per fold, yearly cache reuse is much more storage-efficient, and both audit and training runs should spend far less time rebuilding the same historical sequences.
 - **Timestamp:** April 3, 2026
+
+---
+## Step 108: Add Live Drive Offload for Training Visualizations
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The training server was hitting severe disk pressure, and interactive maps plus visualization artifacts created during training were accumulating locally until the final manual sync step.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Training_Server.ipynb` so the training cell now starts a background live-offload loop during training.
+    - Added periodic `rclone move` handling for completed visualization/map directories under the local experiment output tree, with a final flush at task completion and notebook shutdown.
+    - Kept resume-critical checkpoint files local while moving non-critical visual artifacts off the server to reduce storage pressure during long runs.
+- **Impact:** Training visualizations should now leave the server continuously instead of waiting for the end-of-run sync step, which helps contain disk usage on space-constrained HPC environments.
+- **Timestamp:** April 3, 2026
