@@ -1568,3 +1568,14 @@
     - Created `UrbanFlow_Validation_Server.ipynb` as a dedicated standalone validation notebook that begins by warming the shared caches and then runs the pre-training audit against the cached tensors instead of rebuilding them from scratch.
 - **Impact:** CPU-heavy scaler fitting and tensor construction now happen once up front and can be reused across both notebooks, which should make validation reruns and training startup noticeably faster and less repetitive.
 - **Timestamp:** April 3, 2026
+
+---
+## Step 107: Replace Fold Tensor Caches with Modular Yearly Tensor Caches
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** Fold-level tensor caches were still duplicating the same temporal data across multiple expanding-window splits, which wasted disk and CPU time and made cache warm-up scale poorly as more folds were introduced.
+- **Fixes Applied:**
+    - Reworked `model_training/train_gnn.py` so the cache system is now modular: one cached static graph file per city and one cached temporal tensor file per year, with per-year summary stats used to fit train-only scalers without rereading parquet weather data.
+    - Updated fold assembly in training to load the cached static graph once, aggregate scaler statistics from the requested `train_years`, and then concatenate the requested yearly tensors along the time dimension for both train and validation sets.
+    - Refreshed `UrbanFlow_Training_Server.ipynb` and `UrbanFlow_Validation_Server.ipynb` so both notebooks warm the static graph plus yearly tensor caches first, while the validation notebook now audits datasets assembled dynamically from those yearly cache files.
+- **Impact:** Temporal data is no longer duplicated per fold, yearly cache reuse is much more storage-efficient, and both audit and training runs should spend far less time rebuilding the same historical sequences.
+- **Timestamp:** April 3, 2026

@@ -997,59 +997,430 @@ def load_hazard_timestamps(
     return sorted(pd.DatetimeIndex(timestamps).unique())
 
 
-def fit_dynamic_scaler_from_years(
+def get_city_tensor_cache_dir(
+    city: str,
+    cache_root: Optional[Path] = None,
+) -> Path:
+    root = cache_root or (REPO_ROOT / ".cache" / "training")
+    path = root / city
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def get_shared_training_cache_dir(
+    city: str,
+    source: str,
+    cache_root: Optional[Path] = None,
+) -> Path:
+    path = get_city_tensor_cache_dir(city, cache_root=cache_root) / source
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def get_static_graph_cache_path(
+    city: str,
+    cache_root: Optional[Path] = None,
+) -> Path:
+    return get_city_tensor_cache_dir(city, cache_root=cache_root) / f"{city}_static_graph.pt"
+
+
+def get_static_graph_hash_path(
+    city: str,
+    cache_root: Optional[Path] = None,
+) -> Path:
+    return get_city_tensor_cache_dir(city, cache_root=cache_root) / f"{city}_static_graph_hash.txt"
+
+
+def get_year_temporal_cache_path(
+    city: str,
+    source: str,
+    year: int,
+    cache_root: Optional[Path] = None,
+) -> Path:
+    return get_shared_training_cache_dir(city, source, cache_root=cache_root) / f"{city}_dynamic_{year}.pt"
+
+
+def get_year_temporal_stats_path(
+    city: str,
+    source: str,
+    year: int,
+    cache_root: Optional[Path] = None,
+) -> Path:
+    return get_shared_training_cache_dir(city, source, cache_root=cache_root) / f"{city}_dynamic_{year}_stats.json"
+
+
+def get_year_temporal_hash_path(
+    city: str,
+    source: str,
+    year: int,
+    cache_root: Optional[Path] = None,
+) -> Path:
+    return get_shared_training_cache_dir(city, source, cache_root=cache_root) / f"{city}_dynamic_{year}_hash.txt"
+
+
+def compute_static_graph_hash(data_dir: Path, city: str) -> str:
+    static_hash_path = resolve_static_feature_path(data_dir, city)
+    edge_path = data_dir / "processed" / city / f"{city}_surface_edges.parquet"
+    return compute_data_hash(static_hash_path, edge_path)
+
+
+def compute_temporal_base_hash(data_dir: Path, city: str) -> str:
+    weather_hash_path = get_weather_parquet_path(data_dir, city)
+    static_hash_path = resolve_static_feature_path(data_dir, city)
+    mapping_hash_path = (
+        data_dir / "processed" / city / "weather_high_res" / f"{city}_hex_weather_mapping.parquet"
+    )
+    return compute_data_hash(weather_hash_path, static_hash_path, mapping_hash_path)
+
+
+def compute_year_temporal_hash(
     data_dir: Path,
     city: str,
-    train_years: list[int],
-    value_cols: list[str],
-    hex_ids: list[str],
-    mapping_df: pd.DataFrame,
-    static_df: pd.DataFrame,
-) -> tuple[dict[str, float], dict[str, float]]:
-    base_cols = [col for col in value_cols if col not in {"cn_dynamic", "runoff_depth_mm"}]
-    rain_col = infer_rainfall_column(value_cols)
+    source: str,
+    year: int,
+    base_hash: Optional[str] = None,
+) -> str:
+    shared = base_hash or compute_temporal_base_hash(data_dir, city)
+    hazard_path = data_dir / "hydrologic_components" / city / source / f"hazard_{year}.parquet"
+    hazard_hash = compute_data_hash(hazard_path) if hazard_path.exists() else "missing"
+    payload = f"{shared}|{hazard_hash}|{year}"
+    return hashlib.md5(payload.encode("utf-8")).hexdigest()
+
+
+def build_static_graph_cache(
+    data_dir: Path,
+    city: str,
+    cache_root: Optional[Path] = None,
+) -> dict:
+    cache_path = get_static_graph_cache_path(city, cache_root=cache_root)
+    hash_path = get_static_graph_hash_path(city, cache_root=cache_root)
+    static_df = load_static_feature_frame(data_dir, city)
+    x_static, hex_ids, feat_cols = load_static_features(data_dir, city)
+    edge_index, edge_attr = load_graph(data_dir, city, hex_ids=hex_ids)
     static_aligned = static_df.set_index("hex_id").reindex(hex_ids).reset_index()
     base_curve_numbers = compute_base_curve_numbers(static_aligned).to_numpy(dtype=np.float32)
-    sums = {col: 0.0 for col in value_cols}
-    sumsq = {col: 0.0 for col in value_cols}
-    counts = {col: 0 for col in value_cols}
+    payload = {
+        "city": city,
+        "x_static": x_static,
+        "edge_index": edge_index,
+        "edge_attr": edge_attr,
+        "hex_ids": list(hex_ids),
+        "feature_cols": list(feat_cols),
+        "base_curve_numbers": torch.tensor(base_curve_numbers, dtype=torch.float32),
+    }
+    torch.save(payload, cache_path)
+    hash_path.write_text(compute_static_graph_hash(data_dir, city), encoding="utf-8")
+    print(f"   -> Saved static graph cache to {cache_path}", flush=True)
+    return payload
 
-    for year in train_years:
-        print(f"   -> Fitting scaler on weather year {year}", flush=True)
-        year_df = load_dynamic_features(data_dir, city, years=[year])
-        year_df = add_api_feature(year_df, rain_col)
+
+def load_or_build_static_graph_cache(
+    data_dir: Path,
+    city: str,
+    cache_root: Optional[Path] = None,
+    force_rebuild: bool = False,
+) -> dict:
+    cache_path = get_static_graph_cache_path(city, cache_root=cache_root)
+    hash_path = get_static_graph_hash_path(city, cache_root=cache_root)
+    cache_hash = compute_static_graph_hash(data_dir, city)
+    if (
+        not force_rebuild
+        and cache_path.exists()
+        and hash_path.exists()
+        and hash_path.read_text(encoding="utf-8").strip() == cache_hash
+    ):
+        print("   -> Static graph restored from cache.", flush=True)
+        return torch.load(cache_path, map_location="cpu")
+    return build_static_graph_cache(data_dir, city, cache_root=cache_root)
+
+
+def _empty_feature_stats(value_cols: list[str]) -> dict[str, dict[str, float]]:
+    return {
+        col: {"sum": 0.0, "sumsq": 0.0, "count": 0}
+        for col in value_cols
+    }
+
+
+def _update_feature_stats(stats: dict[str, float], values: np.ndarray) -> None:
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        return
+    stats["sum"] += float(finite.sum(dtype=np.float64))
+    stats["sumsq"] += float((finite * finite).sum(dtype=np.float64))
+    stats["count"] += int(finite.size)
+
+
+def build_year_temporal_cache(
+    data_dir: Path,
+    city: str,
+    source: str,
+    year: int,
+    cache_root: Optional[Path] = None,
+    static_payload: Optional[dict] = None,
+    mapping_df: Optional[pd.DataFrame] = None,
+    base_hash: Optional[str] = None,
+) -> tuple[dict, dict]:
+    cache_path = get_year_temporal_cache_path(city, source, year, cache_root=cache_root)
+    stats_path = get_year_temporal_stats_path(city, source, year, cache_root=cache_root)
+    hash_path = get_year_temporal_hash_path(city, source, year, cache_root=cache_root)
+    static_payload = static_payload or load_or_build_static_graph_cache(
+        data_dir,
+        city,
+        cache_root=cache_root,
+    )
+    hex_ids = list(static_payload["hex_ids"])
+    if mapping_df is None:
+        mapping_df = load_hex_weather_mapping(data_dir, city, hex_ids)
+    base_curve_numbers = static_payload["base_curve_numbers"].detach().cpu().numpy().astype(np.float32)
+    value_cols = get_dynamic_feature_columns(data_dir, city)
+    base_cols = [col for col in value_cols if col not in {"cn_dynamic", "runoff_depth_mm"}]
+    rain_col = infer_rainfall_column(value_cols)
+    value_to_idx = {col: idx for idx, col in enumerate(value_cols)}
+    timestamps = load_hazard_timestamps(data_dir, city, source, [year])
+    ts_index = pd.DatetimeIndex(timestamps)
+    T, N, D = len(ts_index), len(hex_ids), len(value_cols)
+    dynamic_np = np.zeros((T, N, D), dtype=np.float16)
+    labels_np = np.zeros((T, N), dtype=np.uint8)
+    feature_stats = _empty_feature_stats(value_cols)
+    raw_rainfall_min: Optional[float] = None
+    node_cats = pd.Index(mapping_df["weather_node_id"].dropna().unique())
+    hex_node_codes = pd.Categorical(mapping_df["weather_node_id"], categories=node_cats).codes
+    valid_hex = hex_node_codes >= 0
+
+    hazard_path = data_dir / "hydrologic_components" / city / source / f"hazard_{year}.parquet"
+    print(f"   -> Building yearly labels from {hazard_path.name}", flush=True)
+    hazard_df = pd.read_parquet(hazard_path, columns=["timestamp", "hex_id", "flood_label"])
+    hazard_df["timestamp"] = pd.to_datetime(hazard_df["timestamp"])
+    ts_codes = ts_index.get_indexer(hazard_df["timestamp"])
+    hex_codes = pd.Categorical(hazard_df["hex_id"], categories=hex_ids, ordered=True).codes
+    label_values = pd.to_numeric(hazard_df["flood_label"], errors="coerce").fillna(0).to_numpy(dtype=np.uint8)
+    valid_labels = (ts_codes >= 0) & (hex_codes >= 0)
+    labels_np[ts_codes[valid_labels], hex_codes[valid_labels]] = label_values[valid_labels]
+    del hazard_df
+    gc.collect()
+
+    print(f"   -> Building yearly dynamics from weather year {year}", flush=True)
+    dynamic_df = load_dynamic_features(data_dir, city, years=[year])
+    dynamic_df = add_api_feature(dynamic_df, rain_col)
+    dynamic_df["timestamp"] = pd.to_datetime(dynamic_df["timestamp"])
+    ts_codes = ts_index.get_indexer(dynamic_df["timestamp"])
+
+    if "hex_id" in dynamic_df.columns:
+        hex_codes = pd.Categorical(dynamic_df["hex_id"], categories=hex_ids, ordered=True).codes
+        valid_base = (ts_codes >= 0) & (hex_codes >= 0)
         for col in base_cols:
-            arr = pd.to_numeric(year_df[col], errors="coerce").to_numpy(
-                dtype=np.float64, na_value=np.nan
-            )
-            finite = arr[np.isfinite(arr)]
-            if finite.size == 0:
-                continue
-            sums[col] += float(finite.sum(dtype=np.float64))
-            sumsq[col] += float((finite * finite).sum(dtype=np.float64))
-            counts[col] += int(finite.size)
+            idx = value_to_idx[col]
+            values = pd.to_numeric(dynamic_df[col], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+            _update_feature_stats(feature_stats[col], values)
+            finite_valid = valid_base & np.isfinite(values)
+            invalid_valid = valid_base & ~np.isfinite(values)
+            if finite_valid.any():
+                dynamic_np[ts_codes[finite_valid], hex_codes[finite_valid], idx] = values[finite_valid].astype(np.float16)
+            if invalid_valid.any():
+                dynamic_np[ts_codes[invalid_valid], hex_codes[invalid_valid], idx] = np.nan
+            if col == rain_col:
+                finite = values[np.isfinite(values)]
+                if finite.size:
+                    current_min = float(finite.min())
+                    raw_rainfall_min = current_min if raw_rainfall_min is None else min(raw_rainfall_min, current_min)
+    else:
+        node_codes = pd.Categorical(dynamic_df["weather_node_id"], categories=node_cats).codes
+        valid_base = (ts_codes >= 0) & (node_codes >= 0)
+        for col in base_cols:
+            idx = value_to_idx[col]
+            values = pd.to_numeric(dynamic_df[col], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+            _update_feature_stats(feature_stats[col], values)
+            node_mat = np.zeros((T, len(node_cats)), dtype=np.float16)
+            finite_valid = valid_base & np.isfinite(values)
+            invalid_valid = valid_base & ~np.isfinite(values)
+            if finite_valid.any():
+                node_mat[ts_codes[finite_valid], node_codes[finite_valid]] = values[finite_valid].astype(np.float16)
+            if invalid_valid.any():
+                node_mat[ts_codes[invalid_valid], node_codes[invalid_valid]] = np.nan
+            dynamic_np[:, valid_hex, idx] = node_mat[:, hex_node_codes[valid_hex]]
+            if col == rain_col:
+                finite = values[np.isfinite(values)]
+                if finite.size:
+                    current_min = float(finite.min())
+                    raw_rainfall_min = current_min if raw_rainfall_min is None else min(raw_rainfall_min, current_min)
 
-        year_timestamps = pd.DatetimeIndex(sorted(pd.to_datetime(year_df["timestamp"]).unique()))
-        hydro = build_year_feature_matrices(
-            year_df,
-            timestamps=year_timestamps,
-            hex_ids=hex_ids,
-            mapping_df=mapping_df,
-            rain_col=rain_col,
-            base_curve_numbers=base_curve_numbers,
+    year_timestamps = pd.DatetimeIndex(sorted(dynamic_df["timestamp"].unique()))
+    hydrology = build_year_feature_matrices(
+        dynamic_df,
+        timestamps=year_timestamps,
+        hex_ids=hex_ids,
+        mapping_df=mapping_df,
+        rain_col=rain_col,
+        base_curve_numbers=base_curve_numbers,
+    )
+    year_ts_codes = ts_index.get_indexer(year_timestamps)
+    valid_year_ts = year_ts_codes >= 0
+    for col in ("cn_dynamic", "runoff_depth_mm"):
+        if col not in value_to_idx:
+            continue
+        hydro_values = hydrology[col].astype(np.float64)
+        _update_feature_stats(feature_stats[col], hydro_values.reshape(-1))
+        dynamic_np[year_ts_codes[valid_year_ts], :, value_to_idx[col]] = hydro_values[valid_year_ts].astype(np.float16)
+
+    payload = {
+        "city": city,
+        "source": source,
+        "year": int(year),
+        "x_dynamic": torch.from_numpy(dynamic_np),
+        "labels": torch.from_numpy(labels_np),
+        "timestamps": [pd.Timestamp(ts).isoformat() for ts in ts_index],
+        "dyn_cols": list(value_cols),
+    }
+    stats_record = {
+        "city": city,
+        "source": source,
+        "year": int(year),
+        "dyn_cols": list(value_cols),
+        "feature_stats": feature_stats,
+        "raw_rainfall_min": raw_rainfall_min,
+        "timesteps": int(T),
+        "num_nodes": int(N),
+        "dynamic_dim": int(D),
+    }
+    torch.save(payload, cache_path)
+    stats_path.write_text(json.dumps(stats_record, indent=2), encoding="utf-8")
+    hash_path.write_text(
+        compute_year_temporal_hash(data_dir, city, source, year, base_hash=base_hash),
+        encoding="utf-8",
+    )
+    print(f"   -> Saved yearly tensor cache to {cache_path}", flush=True)
+    del dynamic_df
+    gc.collect()
+    return payload, stats_record
+
+
+def load_year_temporal_stats(
+    city: str,
+    source: str,
+    year: int,
+    cache_root: Optional[Path] = None,
+) -> dict:
+    stats_path = get_year_temporal_stats_path(city, source, year, cache_root=cache_root)
+    return json.loads(stats_path.read_text(encoding="utf-8"))
+
+
+def load_or_build_year_temporal_stats(
+    data_dir: Path,
+    city: str,
+    source: str,
+    year: int,
+    cache_root: Optional[Path] = None,
+    static_payload: Optional[dict] = None,
+    mapping_df: Optional[pd.DataFrame] = None,
+    base_hash: Optional[str] = None,
+    force_rebuild: bool = False,
+) -> dict:
+    cache_path = get_year_temporal_cache_path(city, source, year, cache_root=cache_root)
+    stats_path = get_year_temporal_stats_path(city, source, year, cache_root=cache_root)
+    hash_path = get_year_temporal_hash_path(city, source, year, cache_root=cache_root)
+    cache_hash = compute_year_temporal_hash(data_dir, city, source, year, base_hash=base_hash)
+    if (
+        not force_rebuild
+        and cache_path.exists()
+        and stats_path.exists()
+        and hash_path.exists()
+        and hash_path.read_text(encoding="utf-8").strip() == cache_hash
+    ):
+        return load_year_temporal_stats(city, source, year, cache_root=cache_root)
+    _, stats_record = build_year_temporal_cache(
+        data_dir=data_dir,
+        city=city,
+        source=source,
+        year=year,
+        cache_root=cache_root,
+        static_payload=static_payload,
+        mapping_df=mapping_df,
+        base_hash=base_hash,
+    )
+    return stats_record
+
+
+def load_or_build_year_temporal_cache(
+    data_dir: Path,
+    city: str,
+    source: str,
+    year: int,
+    cache_root: Optional[Path] = None,
+    static_payload: Optional[dict] = None,
+    mapping_df: Optional[pd.DataFrame] = None,
+    base_hash: Optional[str] = None,
+    force_rebuild: bool = False,
+) -> tuple[dict, dict]:
+    cache_path = get_year_temporal_cache_path(city, source, year, cache_root=cache_root)
+    stats_path = get_year_temporal_stats_path(city, source, year, cache_root=cache_root)
+    hash_path = get_year_temporal_hash_path(city, source, year, cache_root=cache_root)
+    cache_hash = compute_year_temporal_hash(data_dir, city, source, year, base_hash=base_hash)
+    if (
+        not force_rebuild
+        and cache_path.exists()
+        and stats_path.exists()
+        and hash_path.exists()
+        and hash_path.read_text(encoding="utf-8").strip() == cache_hash
+    ):
+        print(f"   -> Year {year} restored from cache.", flush=True)
+        return torch.load(cache_path, map_location="cpu"), load_year_temporal_stats(
+            city,
+            source,
+            year,
+            cache_root=cache_root,
         )
-        for col in ("cn_dynamic", "runoff_depth_mm"):
-            if col not in value_cols:
-                continue
-            arr = hydro[col].reshape(-1).astype(np.float64)
-            finite = arr[np.isfinite(arr)]
-            if finite.size == 0:
-                continue
-            sums[col] += float(finite.sum(dtype=np.float64))
-            sumsq[col] += float((finite * finite).sum(dtype=np.float64))
-            counts[col] += int(finite.size)
-        del year_df
-        gc.collect()
+    return build_year_temporal_cache(
+        data_dir=data_dir,
+        city=city,
+        source=source,
+        year=year,
+        cache_root=cache_root,
+        static_payload=static_payload,
+        mapping_df=mapping_df,
+        base_hash=base_hash,
+    )
+
+
+def fit_dynamic_scaler_from_year_cache_stats(
+    data_dir: Path,
+    city: str,
+    source: str,
+    train_years: list[int],
+    cache_root: Optional[Path] = None,
+    static_payload: Optional[dict] = None,
+    mapping_df: Optional[pd.DataFrame] = None,
+    base_hash: Optional[str] = None,
+) -> tuple[list[str], dict[str, float], dict[str, float]]:
+    value_cols: Optional[list[str]] = None
+    sums: dict[str, float] = {}
+    sumsq: dict[str, float] = {}
+    counts: dict[str, int] = {}
+    for year in train_years:
+        stats_record = load_or_build_year_temporal_stats(
+            data_dir=data_dir,
+            city=city,
+            source=source,
+            year=year,
+            cache_root=cache_root,
+            static_payload=static_payload,
+            mapping_df=mapping_df,
+            base_hash=base_hash,
+        )
+        dyn_cols = list(stats_record["dyn_cols"])
+        if value_cols is None:
+            value_cols = dyn_cols
+            sums = {col: 0.0 for col in value_cols}
+            sumsq = {col: 0.0 for col in value_cols}
+            counts = {col: 0 for col in value_cols}
+        elif dyn_cols != value_cols:
+            raise ValueError(f"Dynamic feature columns changed between cached years for {city}.")
+        for col in value_cols:
+            col_stats = stats_record["feature_stats"][col]
+            sums[col] += float(col_stats["sum"])
+            sumsq[col] += float(col_stats["sumsq"])
+            counts[col] += int(col_stats["count"])
+    if value_cols is None:
+        raise RuntimeError(f"No training years available to fit scaler for {city}.")
 
     means: dict[str, float] = {}
     stds: dict[str, float] = {}
@@ -1064,114 +1435,104 @@ def fit_dynamic_scaler_from_years(
         std = float(np.sqrt(var))
         means[col] = float(mean)
         stds[col] = std if np.isfinite(std) and std > 1e-6 else 1.0
-    return means, stds
+    return value_cols, means, stds
 
 
-def get_shared_training_cache_dir(
+def scale_dynamic_tensor(
+    x_dynamic: torch.Tensor,
+    dyn_cols: list[str],
+    means: dict[str, float],
+    stds: dict[str, float],
+) -> torch.Tensor:
+    mean_vec = torch.tensor([means[col] for col in dyn_cols], dtype=torch.float32).view(1, 1, -1)
+    std_vec = torch.tensor([stds[col] for col in dyn_cols], dtype=torch.float32).view(1, 1, -1)
+    scaled = x_dynamic.to(torch.float32)
+    if not torch.isfinite(scaled).all():
+        scaled = torch.where(torch.isfinite(scaled), scaled, mean_vec.expand_as(scaled))
+    scaled = (scaled - mean_vec) / std_vec
+    return scaled.to(torch.float16)
+
+
+def assemble_yearly_temporal_tensors(
+    data_dir: Path,
     city: str,
     source: str,
+    years: list[int],
+    dyn_cols: list[str],
+    means: dict[str, float],
+    stds: dict[str, float],
     cache_root: Optional[Path] = None,
-) -> Path:
-    root = cache_root or (REPO_ROOT / ".cache" / "training")
-    path = root / city / source
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    static_payload: Optional[dict] = None,
+    mapping_df: Optional[pd.DataFrame] = None,
+    base_hash: Optional[str] = None,
+) -> tuple[torch.Tensor, torch.Tensor, list[pd.Timestamp], list[str]]:
+    x_parts: list[torch.Tensor] = []
+    y_parts: list[torch.Tensor] = []
+    timestamps: list[pd.Timestamp] = []
+    expected_cols: Optional[list[str]] = None
 
-
-def _hash_with_years(base_hash: str, years: list[int]) -> str:
-    payload = f"{base_hash}|{'-'.join(str(year) for year in sorted(years))}"
-    return hashlib.md5(payload.encode("utf-8")).hexdigest()
-
-
-def load_or_fit_dynamic_scaler_from_years(
-    data_dir: Path,
-    city: str,
-    train_years: list[int],
-    hex_ids: list[str],
-    mapping_df: pd.DataFrame,
-    static_df: Optional[pd.DataFrame] = None,
-    cache_dir: Optional[Path] = None,
-    fold_idx: Optional[int] = None,
-) -> tuple[list[str], dict[str, float], dict[str, float], pd.DataFrame]:
-    value_cols = get_dynamic_feature_columns(data_dir, city)
-    static_df = static_df if static_df is not None else load_static_feature_frame(data_dir, city)
-    cache_hit = False
-
-    if cache_dir is not None and fold_idx is not None:
-        weather_hash_path = get_weather_parquet_path(data_dir, city)
-        static_hash_path = resolve_static_feature_path(data_dir, city)
-        mapping_hash_path = (
-            data_dir / "processed" / city / "weather_high_res" / f"{city}_hex_weather_mapping.parquet"
+    for year in years:
+        payload, _ = load_or_build_year_temporal_cache(
+            data_dir=data_dir,
+            city=city,
+            source=source,
+            year=year,
+            cache_root=cache_root,
+            static_payload=static_payload,
+            mapping_df=mapping_df,
+            base_hash=base_hash,
         )
-        scaler_base_hash = compute_data_hash(weather_hash_path, static_hash_path, mapping_hash_path)
-        scaler_hash = _hash_with_years(scaler_base_hash, train_years)
-        scaler_hash_path = cache_dir / f"fold_{fold_idx + 1}_scaler_hash.txt"
-        scaler_cache_path = cache_dir / f"fold_{fold_idx + 1}_scaler.json"
-        if (
-            scaler_hash_path.exists()
-            and scaler_cache_path.exists()
-            and scaler_hash_path.read_text(encoding="utf-8").strip() == scaler_hash
-        ):
-            cached = json.loads(scaler_cache_path.read_text(encoding="utf-8"))
-            means = {str(k): float(v) for k, v in cached["means"].items()}
-            stds = {str(k): float(v) for k, v in cached["stds"].items()}
-            value_cols = list(cached.get("value_cols", value_cols))
-            cache_hit = True
-        else:
-            means, stds = fit_dynamic_scaler_from_years(
-                data_dir,
-                city,
-                train_years,
-                value_cols,
-                hex_ids,
-                mapping_df,
-                static_df,
-            )
-            scaler_cache_path.write_text(
-                json.dumps(
-                    {
-                        "train_years": list(train_years),
-                        "value_cols": value_cols,
-                        "means": means,
-                        "stds": stds,
-                    },
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-            scaler_hash_path.write_text(scaler_hash, encoding="utf-8")
-    else:
-        means, stds = fit_dynamic_scaler_from_years(
-            data_dir,
-            city,
-            train_years,
-            value_cols,
-            hex_ids,
-            mapping_df,
-            static_df,
-        )
+        year_cols = list(payload["dyn_cols"])
+        if expected_cols is None:
+            expected_cols = year_cols
+        elif year_cols != expected_cols:
+            raise ValueError(f"Dynamic feature columns changed between cached years for {city}.")
+        x_parts.append(scale_dynamic_tensor(payload["x_dynamic"], year_cols, means, stds))
+        y_parts.append(payload["labels"].to(torch.uint8))
+        timestamps.extend(pd.Timestamp(ts) for ts in payload["timestamps"])
 
-    if cache_hit:
-        print("   -> Restored scaler statistics from cache", flush=True)
-    return value_cols, means, stds, static_df
+    if not x_parts:
+        raise FileNotFoundError(f"No yearly tensor caches found for years {years}.")
+    return torch.cat(x_parts, dim=0), torch.cat(y_parts, dim=0), timestamps, list(expected_cols or dyn_cols)
 
 
-def compute_fold_data_hash(
+def collect_temporal_cache_validation_stats(
     data_dir: Path,
     city: str,
     source: str,
-    fold_years: list[int],
-) -> str:
-    weather_hash_path = get_weather_parquet_path(data_dir, city)
-    static_hash_path = resolve_static_feature_path(data_dir, city)
-    mapping_hash_path = (
-        data_dir / "processed" / city / "weather_high_res" / f"{city}_hex_weather_mapping.parquet"
-    )
-    hazard_paths = [
-        data_dir / "hydrologic_components" / city / source / f"hazard_{year}.parquet"
-        for year in fold_years
-    ]
-    return compute_data_hash(weather_hash_path, static_hash_path, mapping_hash_path, *hazard_paths)
+    years: list[int],
+    dynamic_feature_names: list[str],
+    cache_root: Optional[Path] = None,
+    static_payload: Optional[dict] = None,
+    mapping_df: Optional[pd.DataFrame] = None,
+    base_hash: Optional[str] = None,
+) -> dict:
+    stats = {
+        "rainfall_idx": find_feature_index(dynamic_feature_names, ["precipitation_mm", "rainfall", "rain", "precip"]),
+        "raw_rainfall_min": None,
+    }
+    rain_col = infer_rainfall_column(dynamic_feature_names)
+    if rain_col is None:
+        return stats
+
+    min_rainfall = None
+    for year in years:
+        stats_record = load_or_build_year_temporal_stats(
+            data_dir=data_dir,
+            city=city,
+            source=source,
+            year=year,
+            cache_root=cache_root,
+            static_payload=static_payload,
+            mapping_df=mapping_df,
+            base_hash=base_hash,
+        )
+        year_min = stats_record.get("raw_rainfall_min")
+        if year_min is None:
+            continue
+        min_rainfall = float(year_min) if min_rainfall is None else min(min_rainfall, float(year_min))
+    stats["raw_rainfall_min"] = min_rainfall
+    return stats
 
 
 def load_fold_tensors(
@@ -1180,229 +1541,97 @@ def load_fold_tensors(
     source: str,
     fold_years: list[int],
     train_years: list[int],
-    hex_ids: list[str],
-    mapping_df: pd.DataFrame,
-    value_cols: Optional[list[str]] = None,
-    means: Optional[dict[str, float]] = None,
-    stds: Optional[dict[str, float]] = None,
-    static_df: Optional[pd.DataFrame] = None,
+    hex_ids: list[str] | None = None,
+    mapping_df: pd.DataFrame | None = None,
+    cache_root: Optional[Path] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[pd.Timestamp], list[str]]:
-    value_cols = value_cols or get_dynamic_feature_columns(data_dir, city)
-    timestamps = load_hazard_timestamps(data_dir, city, source, fold_years)
-    ts_index = pd.DatetimeIndex(timestamps)
-    static_df = static_df if static_df is not None else load_static_feature_frame(data_dir, city)
-    if means is None or stds is None:
-        means, stds = fit_dynamic_scaler_from_years(
-            data_dir,
-            city,
-            train_years,
-            value_cols,
-            hex_ids,
-            mapping_df,
-            static_df,
-        )
-
-    T, N, D = len(timestamps), len(hex_ids), len(value_cols)
-    dynamic_np = np.zeros((T, N, D), dtype=np.float16)
-    labels_np = np.zeros((T, N), dtype=np.uint8)
-    node_cats = pd.Index(mapping_df["weather_node_id"].dropna().unique())
-    hex_node_codes = pd.Categorical(mapping_df["weather_node_id"], categories=node_cats).codes
-    valid_hex = hex_node_codes >= 0
-    static_aligned = static_df.set_index("hex_id").reindex(hex_ids).reset_index()
-    base_curve_numbers = compute_base_curve_numbers(static_aligned).to_numpy(dtype=np.float32)
-    base_cols = [col for col in value_cols if col not in {"cn_dynamic", "runoff_depth_mm"}]
-    rain_col = infer_rainfall_column(value_cols)
-    value_to_idx = {col: idx for idx, col in enumerate(value_cols)}
-
-    hazard_dir = data_dir / "hydrologic_components" / city / source
-    for year in fold_years:
-        hazard_path = hazard_dir / f"hazard_{year}.parquet"
-        if not hazard_path.exists():
-            continue
-        print(f"   -> Building label tensor from hazard year {year}", flush=True)
-        hazard_df = pd.read_parquet(hazard_path, columns=["timestamp", "hex_id", "flood_label"])
-        hazard_df["timestamp"] = pd.to_datetime(hazard_df["timestamp"])
-        ts_codes = ts_index.get_indexer(hazard_df["timestamp"])
-        hex_codes = pd.Categorical(hazard_df["hex_id"], categories=hex_ids, ordered=True).codes
-        values = pd.to_numeric(hazard_df["flood_label"], errors="coerce").fillna(0).to_numpy(dtype=np.uint8)
-        valid = (ts_codes >= 0) & (hex_codes >= 0)
-        labels_np[ts_codes[valid], hex_codes[valid]] = values[valid]
-        del hazard_df
-        gc.collect()
-
-        print(f"   -> Building dynamic tensor from weather year {year}", flush=True)
-        dynamic_df = load_dynamic_features(data_dir, city, years=[year])
-        dynamic_df = add_api_feature(dynamic_df, rain_col)
-        dynamic_df["timestamp"] = pd.to_datetime(dynamic_df["timestamp"])
-        ts_codes = ts_index.get_indexer(dynamic_df["timestamp"])
-        if "hex_id" in dynamic_df.columns:
-            hex_codes = pd.Categorical(dynamic_df["hex_id"], categories=hex_ids, ordered=True).codes
-            valid_base = (ts_codes >= 0) & (hex_codes >= 0)
-            for col in base_cols:
-                i = value_to_idx[col]
-                arr = pd.to_numeric(dynamic_df[col], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
-                invalid = ~np.isfinite(arr)
-                if invalid.any():
-                    arr[invalid] = means[col]
-                scaled = ((arr - means[col]) / stds[col]).astype(np.float32)
-                dynamic_np[ts_codes[valid_base], hex_codes[valid_base], i] = scaled[valid_base].astype(np.float16)
-        else:
-            node_codes = pd.Categorical(dynamic_df["weather_node_id"], categories=node_cats).codes
-            valid_base = (ts_codes >= 0) & (node_codes >= 0)
-            for col in base_cols:
-                i = value_to_idx[col]
-                arr = pd.to_numeric(dynamic_df[col], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
-                invalid = ~np.isfinite(arr)
-                if invalid.any():
-                    arr[invalid] = means[col]
-                scaled = ((arr - means[col]) / stds[col]).astype(np.float32)
-                node_mat = np.zeros((T, len(node_cats)), dtype=np.float16)
-                node_mat[ts_codes[valid_base], node_codes[valid_base]] = scaled[valid_base].astype(np.float16)
-                dynamic_np[:, valid_hex, i] = node_mat[:, hex_node_codes[valid_hex]]
-
-        hydrology = build_year_feature_matrices(
-            dynamic_df,
-            timestamps=pd.DatetimeIndex(sorted(dynamic_df["timestamp"].unique())),
-            hex_ids=hex_ids,
-            mapping_df=mapping_df,
-            rain_col=rain_col,
-            base_curve_numbers=base_curve_numbers,
-        )
-        year_ts_codes = ts_index.get_indexer(pd.DatetimeIndex(sorted(dynamic_df["timestamp"].unique())))
-        valid_year_ts = year_ts_codes >= 0
-        for col in ("cn_dynamic", "runoff_depth_mm"):
-            if col not in value_to_idx:
-                continue
-            scaled = ((hydrology[col] - means[col]) / stds[col]).astype(np.float32)
-            dynamic_np[year_ts_codes[valid_year_ts], :, value_to_idx[col]] = scaled[valid_year_ts].astype(np.float16)
-        del dynamic_df
-        gc.collect()
-
-    return torch.from_numpy(dynamic_np), torch.from_numpy(labels_np), timestamps, value_cols
-
-
-def load_or_build_fold_tensors(
-    data_dir: Path,
-    city: str,
-    source: str,
-    fold_years: list[int],
-    train_years: list[int],
-    hex_ids: list[str],
-    mapping_df: pd.DataFrame,
-    cache_dir: Path,
-    fold_idx: int,
-    static_df: Optional[pd.DataFrame] = None,
-    force_rebuild: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, list[pd.Timestamp], list[str]]:
-    static_df = static_df if static_df is not None else load_static_feature_frame(data_dir, city)
-    fold_hash = compute_fold_data_hash(data_dir, city, source, fold_years)
-    fold_hash_path = cache_dir / f"fold_{fold_idx + 1}_hash.txt"
-    fold_cache_path = cache_dir / f"fold_{fold_idx + 1}_data.pt"
-
-    if (
-        not force_rebuild
-        and fold_hash_path.exists()
-        and fold_cache_path.exists()
-        and fold_hash_path.read_text(encoding="utf-8").strip() == fold_hash
-    ):
-        cached = torch.load(fold_cache_path, map_location="cpu")
-        print("   -> Fold tensors restored from cache.", flush=True)
-        return (
-            cached["dynamic_tensor"],
-            cached["label_tensor"],
-            [pd.Timestamp(ts) for ts in cached["timestamps"]],
-            list(cached["dyn_cols"]),
-        )
-
-    value_cols, means, stds, static_df = load_or_fit_dynamic_scaler_from_years(
-        data_dir=data_dir,
-        city=city,
-        train_years=train_years,
-        hex_ids=hex_ids,
-        mapping_df=mapping_df,
-        static_df=static_df,
-        cache_dir=cache_dir,
-        fold_idx=fold_idx,
-    )
-    dynamic_tensor, label_tensor, timestamps, dyn_cols = load_fold_tensors(
+    static_payload = load_or_build_static_graph_cache(data_dir, city, cache_root=cache_root)
+    cached_hex_ids = list(static_payload["hex_ids"])
+    hex_ids = hex_ids or cached_hex_ids
+    full_mapping_df = load_hex_weather_mapping(data_dir, city, cached_hex_ids)
+    base_hash = compute_temporal_base_hash(data_dir, city)
+    value_cols, means, stds = fit_dynamic_scaler_from_year_cache_stats(
         data_dir=data_dir,
         city=city,
         source=source,
-        fold_years=fold_years,
         train_years=train_years,
-        hex_ids=hex_ids,
-        mapping_df=mapping_df,
-        value_cols=value_cols,
+        cache_root=cache_root,
+        static_payload=static_payload,
+        mapping_df=full_mapping_df,
+        base_hash=base_hash,
+    )
+    dynamic_tensor, label_tensor, timestamps, dyn_cols = assemble_yearly_temporal_tensors(
+        data_dir=data_dir,
+        city=city,
+        source=source,
+        years=fold_years,
+        dyn_cols=value_cols,
         means=means,
         stds=stds,
-        static_df=static_df,
+        cache_root=cache_root,
+        static_payload=static_payload,
+        mapping_df=full_mapping_df,
+        base_hash=base_hash,
     )
-    torch.save(
-        {
-            "dynamic_tensor": dynamic_tensor,
-            "label_tensor": label_tensor,
-            "timestamps": [pd.Timestamp(ts).isoformat() for ts in timestamps],
-            "dyn_cols": dyn_cols,
-        },
-        fold_cache_path,
-    )
-    fold_hash_path.write_text(fold_hash, encoding="utf-8")
-    print("   -> Saved fold tensors to cache.", flush=True)
+    if hex_ids != cached_hex_ids:
+        cache_index = {hex_id: idx for idx, hex_id in enumerate(cached_hex_ids)}
+        node_indices = [cache_index[hex_id] for hex_id in hex_ids]
+        dynamic_tensor = dynamic_tensor[:, node_indices, :]
+        label_tensor = label_tensor[:, node_indices]
     return dynamic_tensor, label_tensor, timestamps, dyn_cols
 
 
-def precompute_fold_caches(
+def precompute_yearly_tensor_caches(
     data_dir: Path,
     city: str,
     source: str,
-    splits: list[tuple[list[int], list[int]]],
-    cache_dir: Optional[Path] = None,
-    sample_folds: Optional[int] = None,
-) -> list[dict]:
-    cache_dir = cache_dir or get_shared_training_cache_dir(city, source)
-    x_static, hex_ids, _ = load_static_features(data_dir, city)
-    del x_static
-    gc.collect()
-    mapping_df = load_hex_weather_mapping(data_dir, city, hex_ids)
-    static_df = load_static_feature_frame(data_dir, city)
-
-    selected_splits = splits[:sample_folds] if sample_folds is not None else splits
+    years: list[int],
+    cache_root: Optional[Path] = None,
+    force_rebuild: bool = False,
+) -> dict:
+    static_payload = load_or_build_static_graph_cache(
+        data_dir=data_dir,
+        city=city,
+        cache_root=cache_root,
+        force_rebuild=force_rebuild,
+    )
+    base_hash = compute_temporal_base_hash(data_dir, city)
+    mapping_df = load_hex_weather_mapping(data_dir, city, list(static_payload["hex_ids"]))
     records: list[dict] = []
-    for fold_idx, (train_years, val_years) in enumerate(selected_splits):
-        fold_years = list(train_years) + list(val_years)
-        print(
-            f"[cache] Fold {fold_idx + 1}/{len(selected_splits)} "
-            f"train={list(train_years)} val={list(val_years)}",
-            flush=True,
-        )
-        dynamic_tensor, label_tensor, timestamps, dyn_cols = load_or_build_fold_tensors(
+    ordered_years = sorted(set(int(year) for year in years))
+    for idx, year in enumerate(ordered_years, start=1):
+        print(f"[cache] Year {year} ({idx}/{len(ordered_years)})", flush=True)
+        payload, stats_record = load_or_build_year_temporal_cache(
             data_dir=data_dir,
             city=city,
             source=source,
-            fold_years=fold_years,
-            train_years=list(train_years),
-            hex_ids=hex_ids,
+            year=year,
+            cache_root=cache_root,
+            static_payload=static_payload,
             mapping_df=mapping_df,
-            cache_dir=cache_dir,
-            fold_idx=fold_idx,
-            static_df=static_df,
+            base_hash=base_hash,
+            force_rebuild=force_rebuild,
         )
         records.append(
             {
-                "fold": fold_idx + 1,
-                "train_years": list(train_years),
-                "val_years": list(val_years),
-                "timesteps": int(len(timestamps)),
-                "num_nodes": int(dynamic_tensor.shape[1]) if dynamic_tensor.dim() >= 2 else 0,
-                "dynamic_dim": int(dynamic_tensor.shape[2]) if dynamic_tensor.dim() >= 3 else 0,
-                "label_shape": list(label_tensor.shape),
-                "dyn_cols": list(dyn_cols),
-                "cache_dir": str(cache_dir),
+                "year": int(year),
+                "timesteps": int(len(payload["timestamps"])),
+                "num_nodes": int(payload["x_dynamic"].shape[1]) if payload["x_dynamic"].dim() >= 2 else 0,
+                "dynamic_dim": int(payload["x_dynamic"].shape[2]) if payload["x_dynamic"].dim() >= 3 else 0,
+                "cache_path": str(get_year_temporal_cache_path(city, source, year, cache_root=cache_root)),
+                "raw_rainfall_min": stats_record.get("raw_rainfall_min"),
             }
         )
-        del dynamic_tensor, label_tensor
+        del payload
         gc.collect()
-    return records
+    return {
+        "city": city,
+        "source": source,
+        "static_graph_path": str(get_static_graph_cache_path(city, cache_root=cache_root)),
+        "temporal_cache_dir": str(get_shared_training_cache_dir(city, source, cache_root=cache_root)),
+        "years": records,
+    }
+
 
 # ------------------ Feature Normalisation ------------------
 
@@ -2200,15 +2429,17 @@ def main():
         })
 
     # -- Static data (kept on CPU until validation passes) --
-    X_static_cpu, hex_ids, feat_cols = load_static_features(data_dir, city)
-    hex_weather_mapping               = load_hex_weather_mapping(data_dir, city, hex_ids)
-    edge_index_cpu, edge_attr_cpu     = load_graph(data_dir, city, hex_ids=hex_ids)
+    static_payload = load_or_build_static_graph_cache(data_dir, city)
+    X_static_cpu = static_payload["x_static"]
+    hex_ids = list(static_payload["hex_ids"])
+    feat_cols = list(static_payload["feature_cols"])
+    edge_index_cpu = static_payload["edge_index"]
+    edge_attr_cpu = static_payload["edge_attr"]
     if args.dev:
         max_nodes = min(100, len(hex_ids))
         keep_mask = (edge_index_cpu[0] < max_nodes) & (edge_index_cpu[1] < max_nodes)
         X_static_cpu = X_static_cpu[:max_nodes]
         hex_ids = hex_ids[:max_nodes]
-        hex_weather_mapping = hex_weather_mapping.iloc[:max_nodes].reset_index(drop=True)
         edge_index_cpu = edge_index_cpu[:, keep_mask]
         edge_attr_cpu = edge_attr_cpu[keep_mask] if edge_attr_cpu is not None else None
     elevation_idx = find_feature_index(feat_cols, ["elevation_m", "elevation"])
@@ -2285,16 +2516,14 @@ def main():
         # -- Load fold data --
         fold_years = list(train_years) + list(val_years)
         print(f"?? Loading data for years: {fold_years}", flush=True)
-        dynamic_tensor, label_tensor, timestamps, dyn_cols = load_or_build_fold_tensors(
+        dynamic_tensor, label_tensor, timestamps, dyn_cols = load_fold_tensors(
             data_dir=data_dir,
             city=city,
             source=args.source,
             fold_years=fold_years,
             train_years=list(train_years),
             hex_ids=hex_ids,
-            mapping_df=hex_weather_mapping,
-            cache_dir=cache_dir,
-            fold_idx=fold_idx,
+            cache_root=cache_dir.parent.parent,
         )
 
         print("?? Fold tensors ready.", flush=True)
@@ -2314,11 +2543,13 @@ def main():
             label_tensor = label_tensor[year_keep]
         gc.collect()
 
-        fold_validation_stats = collect_parquet_validation_stats(
+        fold_validation_stats = collect_temporal_cache_validation_stats(
             data_dir=data_dir,
             city=city,
+            source=args.source,
             years=fold_years,
             dynamic_feature_names=dyn_cols,
+            cache_root=cache_dir.parent.parent,
         )
 
         validate_urban_graph_data(
