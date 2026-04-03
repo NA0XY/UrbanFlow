@@ -1601,3 +1601,24 @@
     - Updated `UrbanFlow_Validation_Server.ipynb` to pass `train_years` into the validation-stats helper and attach the new `scaled_dynamic_diagnostics` block into each audit payload/report.
 - **Impact:** Validation now points directly to the offending dynamic channel and year, making it much faster to debug scaling bugs or pathological hydrology features before starting an expensive training run.
 - **Timestamp:** April 3, 2026
+
+---
+## Step 110: Stabilize Runoff Feature and Add Targeted Year Cache Rebuilds
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** Audit diagnostics showed that the extreme scaled values were coming almost entirely from `runoff_depth_mm`, with only a handful of years producing the pathological spikes. Rebuilding every cache file would have been expensive and unnecessary on the constrained HPC server.
+- **Fixes Applied:**
+    - Updated `model_training/train_gnn.py` so `runoff_depth_mm` is log-stabilized before it is cached and later scaled, which compresses the heavy hydrologic tail without changing the rest of the dynamic feature pipeline.
+    - Added a temporal feature cache version marker to the yearly cache hash so stale yearly tensor/stat files are invalidated automatically when the runoff feature engineering changes, while the static graph cache remains untouched.
+    - Extended `precompute_yearly_tensor_caches(...)` plus both server notebooks to support `YEAR_CACHE_REBUILD_YEARS`, allowing only specific years to be recomputed while all other yearly caches restore from disk as usual.
+- **Impact:** The unstable runoff channel is now much less likely to dominate z-score scaling, and cache refreshes can be limited to the suspect years instead of forcing a full recache of the entire city timeline.
+- **Timestamp:** April 3, 2026
+
+---
+## Step 111: Default Validation Notebook to Full Report-First Coverage
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** Before choosing any targeted yearly rebuilds, the safer workflow is to run the validation notebook in a report-first mode that covers the full city timeline and every expanding-window fold.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Validation_Server.ipynb` comments and startup prints so the notebook clearly defaults to full-year cache coverage, full-fold auditing, and no targeted rebuild years.
+    - Added an explicit validation-mode print so it is obvious at runtime whether the notebook is generating a full report or a sampled one.
+- **Impact:** The audit workflow is now less ambiguous, making it easier to collect a complete report first and then decide on the smallest necessary cache/data fix.
+- **Timestamp:** April 3, 2026

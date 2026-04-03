@@ -636,6 +636,20 @@ def compute_base_curve_numbers(static_df: pd.DataFrame) -> pd.Series:
     return pd.Series(values, index=static_df.index, dtype=float)
 
 
+TEMPORAL_FEATURE_CACHE_VERSION = "runoff_log1p_v1"
+
+
+def stabilize_runoff_depth_mm(runoff_values: np.ndarray) -> np.ndarray:
+    """
+    Compress the long-tailed runoff feature before caching/scaling so a few
+    hydrologic extremes do not dominate the temporal z-score.
+    """
+    runoff = np.asarray(runoff_values, dtype=np.float32)
+    runoff = np.where(np.isfinite(runoff), runoff, 0.0)
+    runoff = np.clip(runoff, 0.0, None)
+    return np.log1p(runoff).astype(np.float32, copy=False)
+
+
 def compute_cn_runoff_from_arrays(
     rainfall_matrix: np.ndarray,
     api_matrix: np.ndarray,
@@ -743,6 +757,7 @@ def build_year_feature_matrices(
         api_matrix,
         base_curve_numbers,
     )
+    runoff_matrix = stabilize_runoff_depth_mm(runoff_matrix)
     return {
         "rain": rain_matrix,
         "api": api_matrix,
@@ -1106,7 +1121,7 @@ def compute_year_temporal_hash(
     shared = base_hash or compute_temporal_base_hash(data_dir, city)
     hazard_path = data_dir / "hydrologic_components" / city / source / f"hazard_{year}.parquet"
     hazard_hash = compute_data_hash(hazard_path) if hazard_path.exists() else "missing"
-    payload = f"{shared}|{hazard_hash}|{year}"
+    payload = f"{shared}|{hazard_hash}|{year}|{TEMPORAL_FEATURE_CACHE_VERSION}"
     return hashlib.md5(payload.encode("utf-8")).hexdigest()
 
 
@@ -1682,6 +1697,7 @@ def precompute_yearly_tensor_caches(
     years: list[int],
     cache_root: Optional[Path] = None,
     force_rebuild: bool = False,
+    rebuild_years: Optional[list[int]] = None,
 ) -> dict:
     static_payload = load_or_build_static_graph_cache(
         data_dir=data_dir,
@@ -1693,6 +1709,7 @@ def precompute_yearly_tensor_caches(
     mapping_df = load_hex_weather_mapping(data_dir, city, list(static_payload["hex_ids"]))
     records: list[dict] = []
     ordered_years = sorted(set(int(year) for year in years))
+    rebuild_year_set = {int(year) for year in rebuild_years} if rebuild_years else set()
     for idx, year in enumerate(ordered_years, start=1):
         print(f"[cache] Year {year} ({idx}/{len(ordered_years)})", flush=True)
         payload, stats_record = load_or_build_year_temporal_cache(
@@ -1704,7 +1721,7 @@ def precompute_yearly_tensor_caches(
             static_payload=static_payload,
             mapping_df=mapping_df,
             base_hash=base_hash,
-            force_rebuild=force_rebuild,
+            force_rebuild=force_rebuild or year in rebuild_year_set,
         )
         records.append(
             {
@@ -1723,6 +1740,7 @@ def precompute_yearly_tensor_caches(
         "source": source,
         "static_graph_path": str(get_static_graph_cache_path(city, cache_root=cache_root)),
         "temporal_cache_dir": str(get_shared_training_cache_dir(city, source, cache_root=cache_root)),
+        "rebuild_years": sorted(rebuild_year_set),
         "years": records,
     }
 
