@@ -1622,3 +1622,36 @@
     - Added an explicit validation-mode print so it is obvious at runtime whether the notebook is generating a full report or a sampled one.
 - **Impact:** The audit workflow is now less ambiguous, making it easier to collect a complete report first and then decide on the smallest necessary cache/data fix.
 - **Timestamp:** April 3, 2026
+
+---
+## Step 112: Add Restore-Only Full Report Notebook
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The user needed a clean audit workflow that generates a full validation report without any hidden repo pulls, data fetches, cache warmups, or cache rebuilds.
+- **Fixes Applied:**
+    - Created `UrbanFlow_Validation_Report_Only.ipynb` as a separate restore-only audit notebook.
+    - Added preflight checks that verify local staged data, the server venv, the static graph cache, and every yearly temporal cache/hash before the report runs.
+    - Configured the notebook to abort if any cache is missing or stale instead of rebuilding it, so the run remains strictly report-only.
+- **Impact:** There is now a dedicated notebook for generating a full audit report from existing artifacts only, making it safe to inspect current cache health before changing any data or feature engineering.
+- **Timestamp:** April 3, 2026
+
+---
+## Step 113: Consolidate Back to a Single Validation Notebook
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The restore-only audit notebook made the validation flow too fragmented. The cleaner workflow is one validation notebook that verifies cache health, rebuilds only missing/stale years when needed, and then runs the full audit.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Validation_Server.ipynb` so Cell 5B now checks existing yearly caches first, reports valid/missing/stale years, and selectively rebuilds only the needed years unless a manual override is provided.
+    - Kept the full-audit cell gated behind that cache-check step so the notebook has a single clear path: verify, selectively rebuild if needed, then audit all folds.
+    - Removed `UrbanFlow_Validation_Report_Only.ipynb` to reduce notebook sprawl and make `UrbanFlow_Validation_Server.ipynb` the single validation entry point again.
+- **Impact:** Validation is simpler to operate, avoids unnecessary full recaches, and no longer requires deciding between multiple overlapping audit notebooks.
+- **Timestamp:** April 3, 2026
+
+---
+## Step 114: Add Low-Disk Cache Cleanup During Validation Prep
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The HPC server was running under severe disk pressure, so even selective cache rebuilds needed to free obsolete artifacts first instead of briefly storing both stale and fresh copies.
+- **Fixes Applied:**
+    - Added `YEAR_CACHE_DELETE_STALE_BEFORE_REBUILD` and `YEAR_CACHE_DELETE_LEGACY_FOLD_CACHE` controls to `UrbanFlow_Validation_Server.ipynb`.
+    - Updated the cache-prep subprocess to delete stale yearly cache files right before rebuilding those same years, and to optionally remove old `fold_*` cache artifacts that the modular yearly cache system no longer uses.
+    - Surfaced deleted-file counts in the notebook output and cache-status manifest so disk-saving behavior is visible during the run.
+- **Impact:** Validation prep now reclaims disk from obsolete cache artifacts automatically, which makes selective rebuilds safer on a nearly full server without deleting valid yearly caches that can still be reused.
+- **Timestamp:** April 3, 2026
