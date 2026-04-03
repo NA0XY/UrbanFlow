@@ -1541,8 +1541,8 @@ def load_fold_tensors(
     source: str,
     fold_years: list[int],
     train_years: list[int],
-    hex_ids: list[str] | None = None,
-    mapping_df: pd.DataFrame | None = None,
+    hex_ids: Optional[list[str]] = None,
+    mapping_df: Optional[pd.DataFrame] = None,
     cache_root: Optional[Path] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[pd.Timestamp], list[str]]:
     static_payload = load_or_build_static_graph_cache(data_dir, city, cache_root=cache_root)
