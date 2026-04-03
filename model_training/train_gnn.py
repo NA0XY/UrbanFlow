@@ -1282,7 +1282,18 @@ def build_year_temporal_cache(
         "num_nodes": int(N),
         "dynamic_dim": int(D),
     }
-    torch.save(payload, cache_path)
+    temp_cache_path = cache_path.with_suffix(cache_path.suffix + ".tmp")
+    try:
+        torch.save(payload, temp_cache_path)
+    except RuntimeError as exc:
+        if temp_cache_path.exists():
+            temp_cache_path.unlink()
+        # Some networked filesystems are flaky with the zipfile-based writer.
+        if "PytorchStreamWriter failed" in str(exc) or "unexpected pos" in str(exc):
+            torch.save(payload, temp_cache_path, _use_new_zipfile_serialization=False)
+        else:
+            raise
+    temp_cache_path.replace(cache_path)
     stats_path.write_text(json.dumps(stats_record, indent=2), encoding="utf-8")
     hash_path.write_text(
         compute_year_temporal_hash(data_dir, city, source, year, base_hash=base_hash),
