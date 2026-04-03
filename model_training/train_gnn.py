@@ -382,6 +382,7 @@ def audit_urban_graph_data(
     static_feature_names = graph_data.get("static_feature_names", [])
     dynamic_feature_names = graph_data.get("dynamic_feature_names", [])
     raw_rainfall_min = graph_data.get("raw_rainfall_min")
+    scaled_dynamic_diagnostics = graph_data.get("scaled_dynamic_diagnostics") or {}
 
     num_nodes = int(x_static.shape[0])
     num_edges = int(edge_index.shape[1])
@@ -465,6 +466,18 @@ def audit_urban_graph_data(
         for idx in dynamic_zero_var_idx[:max_report_features]
     ]
     dynamic_max_abs = float(dynamic_flat.abs().max().item()) if dynamic_flat.numel() else 0.0
+    dynamic_feature_max_abs = (
+        dynamic_flat.abs().max(dim=0).values.numpy() if dynamic_flat.numel() else np.zeros(0, dtype=np.float32)
+    )
+    dynamic_feature_rank = np.argsort(dynamic_feature_max_abs)[::-1].tolist() if len(dynamic_feature_max_abs) else []
+    top_dynamic_abs_features = [
+        {
+            "feature": dynamic_feature_names[idx] if idx < len(dynamic_feature_names) else f"dynamic_{idx}",
+            "max_abs": float(dynamic_feature_max_abs[idx]),
+        }
+        for idx in dynamic_feature_rank[:max_report_features]
+    ]
+    extreme_dynamic_feature = top_dynamic_abs_features[0] if top_dynamic_abs_features else None
 
     report["features"] = {
         "static_zero_variance_count": int(len(static_zero_var_idx)),
@@ -472,8 +485,12 @@ def audit_urban_graph_data(
         "static_zero_variance_examples": static_zero_var_features,
         "dynamic_zero_variance_examples": dynamic_zero_var_features,
         "dynamic_max_abs_value": dynamic_max_abs,
+        "dynamic_top_abs_features": top_dynamic_abs_features,
+        "dynamic_extreme_feature": extreme_dynamic_feature,
         "raw_rainfall_min_mm": None if raw_rainfall_min is None else float(raw_rainfall_min),
     }
+    if scaled_dynamic_diagnostics:
+        report["features"]["scaled_dynamic_diagnostics"] = scaled_dynamic_diagnostics
     if static_zero_var_idx:
         report["warnings"].append(
             f"{len(static_zero_var_idx)} static features have zero variance."
@@ -483,8 +500,14 @@ def audit_urban_graph_data(
             f"{len(dynamic_zero_var_idx)} dynamic features have zero variance."
         )
     if dynamic_max_abs > 25:
+        extreme_summary = ""
+        if extreme_dynamic_feature is not None:
+            extreme_summary = f" worst feature={extreme_dynamic_feature['feature']}"
+        worst_year = scaled_dynamic_diagnostics.get("worst_year")
+        if worst_year is not None:
+            extreme_summary += f", worst year={worst_year}"
         report["warnings"].append(
-            f"Dynamic tensor contains extreme scaled values (max abs={dynamic_max_abs:.2f})."
+            f"Dynamic tensor contains extreme scaled values (max abs={dynamic_max_abs:.2f}{extreme_summary})."
         )
 
     if timestamps is not None:
@@ -1513,6 +1536,7 @@ def collect_temporal_cache_validation_stats(
     source: str,
     years: list[int],
     dynamic_feature_names: list[str],
+    train_years: Optional[list[int]] = None,
     cache_root: Optional[Path] = None,
     static_payload: Optional[dict] = None,
     mapping_df: Optional[pd.DataFrame] = None,
@@ -1543,6 +1567,65 @@ def collect_temporal_cache_validation_stats(
             continue
         min_rainfall = float(year_min) if min_rainfall is None else min(min_rainfall, float(year_min))
     stats["raw_rainfall_min"] = min_rainfall
+
+    if train_years:
+        scaler_cols, means, stds = fit_dynamic_scaler_from_year_cache_stats(
+            data_dir=data_dir,
+            city=city,
+            source=source,
+            train_years=train_years,
+            cache_root=cache_root,
+            static_payload=static_payload,
+            mapping_df=mapping_df,
+            base_hash=base_hash,
+        )
+        if scaler_cols != list(dynamic_feature_names):
+            raise ValueError(
+                f"Dynamic feature columns mismatch between scaler stats and validation inputs for {city}."
+            )
+
+        per_year_diagnostics = []
+        worst_year = None
+        worst_feature = None
+        worst_feature_max_abs = 0.0
+        for year in years:
+            payload, _ = load_or_build_year_temporal_cache(
+                data_dir=data_dir,
+                city=city,
+                source=source,
+                year=year,
+                cache_root=cache_root,
+                static_payload=static_payload,
+                mapping_df=mapping_df,
+                base_hash=base_hash,
+            )
+            year_scaled = scale_dynamic_tensor(payload["x_dynamic"], scaler_cols, means, stds).to(torch.float32)
+            year_flat = year_scaled.reshape(-1, len(scaler_cols))
+            feature_max_abs = year_flat.abs().max(dim=0).values.cpu().numpy()
+            top_idx = int(feature_max_abs.argmax()) if len(feature_max_abs) else 0
+            top_feature_name = (
+                scaler_cols[top_idx] if top_idx < len(scaler_cols) else f"dynamic_{top_idx}"
+            ) if len(feature_max_abs) else None
+            year_max_abs = float(feature_max_abs[top_idx]) if len(feature_max_abs) else 0.0
+            per_year_diagnostics.append(
+                {
+                    "year": int(year),
+                    "max_abs": year_max_abs,
+                    "top_feature": top_feature_name,
+                }
+            )
+            if year_max_abs > worst_feature_max_abs:
+                worst_feature_max_abs = year_max_abs
+                worst_year = int(year)
+                worst_feature = top_feature_name
+
+        stats["scaled_dynamic_diagnostics"] = {
+            "train_years": [int(year) for year in train_years],
+            "worst_year": worst_year,
+            "worst_feature": worst_feature,
+            "worst_feature_max_abs": float(worst_feature_max_abs),
+            "per_year_max_abs": per_year_diagnostics,
+        }
     return stats
 
 
@@ -2560,6 +2643,7 @@ def main():
             source=args.source,
             years=fold_years,
             dynamic_feature_names=dyn_cols,
+            train_years=list(train_years),
             cache_root=cache_dir.parent.parent,
         )
 

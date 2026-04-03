@@ -1590,3 +1590,14 @@
     - Kept resume-critical checkpoint files local while moving non-critical visual artifacts off the server to reduce storage pressure during long runs.
 - **Impact:** Training visualizations should now leave the server continuously instead of waiting for the end-of-run sync step, which helps contain disk usage on space-constrained HPC environments.
 - **Timestamp:** April 3, 2026
+
+---
+## Step 109: Add Feature-Level Audit Diagnostics for Extreme Scaled Values
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The standalone validation audit was correctly flagging extreme scaled dynamic values, but its report only surfaced a single fold-wide maximum, which made it hard to tell which feature and which cached year were actually causing the spike.
+- **Fixes Applied:**
+    - Extended `model_training/train_gnn.py` so validation stats can reconstruct scaled yearly diagnostics from the modular tensor caches and cached scaler stats derived from `train_years`.
+    - Enhanced `audit_urban_graph_data(...)` to report the top dynamic features by absolute scaled magnitude and to include the worst feature/year inside the warning text when extreme values are detected.
+    - Updated `UrbanFlow_Validation_Server.ipynb` to pass `train_years` into the validation-stats helper and attach the new `scaled_dynamic_diagnostics` block into each audit payload/report.
+- **Impact:** Validation now points directly to the offending dynamic channel and year, making it much faster to debug scaling bugs or pathological hydrology features before starting an expensive training run.
+- **Timestamp:** April 3, 2026
