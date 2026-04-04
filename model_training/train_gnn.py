@@ -710,7 +710,8 @@ def compute_base_curve_numbers(static_df: pd.DataFrame) -> pd.Series:
     return pd.Series(values, index=static_df.index, dtype=float)
 
 
-TEMPORAL_FEATURE_CACHE_VERSION = "runoff_log1p_v1"
+TEMPORAL_FEATURE_CACHE_VERSION = "runoff_clip150_log1p_v2"
+RUNOFF_DEPTH_CAP_MM = 150.0
 
 
 def stabilize_runoff_depth_mm(runoff_values: np.ndarray) -> np.ndarray:
@@ -720,7 +721,7 @@ def stabilize_runoff_depth_mm(runoff_values: np.ndarray) -> np.ndarray:
     """
     runoff = np.asarray(runoff_values, dtype=np.float32)
     runoff = np.where(np.isfinite(runoff), runoff, 0.0)
-    runoff = np.clip(runoff, 0.0, None)
+    runoff = np.clip(runoff, 0.0, RUNOFF_DEPTH_CAP_MM)
     return np.log1p(runoff).astype(np.float32, copy=False)
 
 
