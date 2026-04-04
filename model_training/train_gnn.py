@@ -63,6 +63,78 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _summarize_feature_tensor(
+    tensor: Optional[torch.Tensor],
+    *,
+    chunk_rows: int = 250_000,
+) -> dict:
+    """Compute feature-wise std/max statistics without materializing the full tensor on CPU."""
+    if tensor is None:
+        return {
+            "std": np.zeros(0, dtype=np.float32),
+            "max_abs": np.zeros(0, dtype=np.float32),
+            "global_max_abs": 0.0,
+        }
+
+    detached = tensor.detach()
+    if detached.numel() == 0:
+        feature_dim = int(detached.shape[-1]) if detached.dim() else 0
+        return {
+            "std": np.zeros(feature_dim, dtype=np.float32),
+            "max_abs": np.zeros(feature_dim, dtype=np.float32),
+            "global_max_abs": 0.0,
+        }
+
+    if detached.dim() == 1:
+        flattened = detached.float().reshape(-1, 1)
+    else:
+        flattened = detached.float().reshape(-1, detached.shape[-1])
+
+    feature_dim = int(flattened.shape[1]) if flattened.dim() == 2 else 0
+    if feature_dim == 0:
+        return {
+            "std": np.zeros(0, dtype=np.float32),
+            "max_abs": np.zeros(0, dtype=np.float32),
+            "global_max_abs": 0.0,
+        }
+
+    sum_vec = torch.zeros(feature_dim, dtype=torch.float64)
+    sumsq_vec = torch.zeros(feature_dim, dtype=torch.float64)
+    max_abs_vec = torch.zeros(feature_dim, dtype=torch.float32)
+    total_rows = 0
+
+    for start in range(0, int(flattened.shape[0]), chunk_rows):
+        chunk = flattened[start:start + chunk_rows].cpu()
+        if not chunk.numel():
+            continue
+        total_rows += int(chunk.shape[0])
+        sum_vec += chunk.sum(dim=0, dtype=torch.float64)
+        sumsq_vec += chunk.square().sum(dim=0, dtype=torch.float64)
+        chunk_max = chunk.abs().max(dim=0).values
+        max_abs_vec = torch.maximum(max_abs_vec, chunk_max)
+        del chunk, chunk_max
+
+    if total_rows == 0:
+        std = np.zeros(feature_dim, dtype=np.float32)
+        max_abs = np.zeros(feature_dim, dtype=np.float32)
+        global_max_abs = 0.0
+    else:
+        mean_vec = sum_vec / total_rows
+        var_vec = torch.clamp((sumsq_vec / total_rows) - mean_vec.square(), min=0.0)
+        std = torch.sqrt(var_vec).to(torch.float32).numpy()
+        max_abs = max_abs_vec.numpy()
+        global_max_abs = float(max_abs_vec.max().item()) if max_abs_vec.numel() else 0.0
+
+    del flattened, sum_vec, sumsq_vec, max_abs_vec
+    gc.collect()
+
+    return {
+        "std": std,
+        "max_abs": max_abs,
+        "global_max_abs": global_max_abs,
+    }
+
+
 def append_jsonl(path: Path, record: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
@@ -450,25 +522,27 @@ def audit_urban_graph_data(
                 "Edge attributes have zero variance; slope-driven message passing may be ineffective."
             )
 
-    static_flat = x_static.detach().float().cpu()
-    static_std = static_flat.std(dim=0, unbiased=False).numpy() if static_flat.numel() else np.zeros(0, dtype=np.float32)
+    static_summary = _summarize_feature_tensor(x_static)
+    static_std = static_summary["std"]
     static_zero_var_idx = np.where(np.isclose(static_std, 0.0))[0].tolist()
     static_zero_var_features = [
         static_feature_names[idx] if idx < len(static_feature_names) else f"static_{idx}"
         for idx in static_zero_var_idx[:max_report_features]
     ]
 
-    dynamic_flat = x_dynamic.detach().float().reshape(-1, dynamic_dim).cpu() if dynamic_dim else torch.zeros((0, 0))
-    dynamic_std = dynamic_flat.std(dim=0, unbiased=False).numpy() if dynamic_flat.numel() else np.zeros(0, dtype=np.float32)
+    dynamic_summary = _summarize_feature_tensor(x_dynamic) if dynamic_dim else {
+        "std": np.zeros(0, dtype=np.float32),
+        "max_abs": np.zeros(0, dtype=np.float32),
+        "global_max_abs": 0.0,
+    }
+    dynamic_std = dynamic_summary["std"]
     dynamic_zero_var_idx = np.where(np.isclose(dynamic_std, 0.0))[0].tolist()
     dynamic_zero_var_features = [
         dynamic_feature_names[idx] if idx < len(dynamic_feature_names) else f"dynamic_{idx}"
         for idx in dynamic_zero_var_idx[:max_report_features]
     ]
-    dynamic_max_abs = float(dynamic_flat.abs().max().item()) if dynamic_flat.numel() else 0.0
-    dynamic_feature_max_abs = (
-        dynamic_flat.abs().max(dim=0).values.numpy() if dynamic_flat.numel() else np.zeros(0, dtype=np.float32)
-    )
+    dynamic_max_abs = float(dynamic_summary["global_max_abs"])
+    dynamic_feature_max_abs = dynamic_summary["max_abs"]
     dynamic_feature_rank = np.argsort(dynamic_feature_max_abs)[::-1].tolist() if len(dynamic_feature_max_abs) else []
     top_dynamic_abs_features = [
         {
