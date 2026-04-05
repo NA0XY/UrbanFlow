@@ -1655,3 +1655,14 @@
     - Surfaced deleted-file counts in the notebook output and cache-status manifest so disk-saving behavior is visible during the run.
 - **Impact:** Validation prep now reclaims disk from obsolete cache artifacts automatically, which makes selective rebuilds safer on a nearly full server without deleting valid yearly caches that can still be reused.
 - **Timestamp:** April 3, 2026
+
+---
+## Step 115: Surface Temporal Cache Version in Validation Prep
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The audit numbers were not changing after a runoff-stabilization patch, so we needed the validation notebook to prove which temporal cache version and runoff cap the HPC runtime was actually importing before any rebuild/audit began.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Validation_Server.ipynb` to import `TEMPORAL_FEATURE_CACHE_VERSION` and `RUNOFF_DEPTH_CAP_MM` from `model_training/train_gnn.py`.
+    - Added those values to the cache-check subprocess logs and the saved cache-status JSON manifest.
+    - Printed both values again in the notebook summary after the subprocess finishes so mismatches are visible immediately in the notebook output.
+- **Impact:** HPC validation runs now make the active temporal cache version and runoff cap explicit, which should make stale-code or wrong-branch debugging much faster.
+- **Timestamp:** April 5, 2026
