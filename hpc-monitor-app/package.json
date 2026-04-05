@@ -17,6 +17,7 @@
     "expo-status-bar": "~2.2.3",
     "react": "19.0.0",
     "react-native": "0.79.6",
+    "react-native-sse": "^1.2.1",
     "react-native-svg": "15.11.2",
     "victory-native": "36.9.2"
   }

@@ -5,10 +5,19 @@ export function normalizeBaseUrl(url) {
   if (!trimmed) {
     return '';
   }
-  return trimmed.replace(/\/metrics$/i, '');
+  return trimmed.replace(/\/metrics(?:\/stream)?$/i, '');
 }
 
-export async function fetchMetrics(url, timeoutMs = DEFAULT_TIMEOUT_MS) {
+export function buildMetricsStreamUrl(url, token = '') {
+  const baseUrl = normalizeBaseUrl(url);
+  if (!baseUrl) {
+    return '';
+  }
+  const encodedToken = encodeURIComponent((token || '').trim());
+  return encodedToken ? `${baseUrl}/metrics/stream?token=${encodedToken}` : `${baseUrl}/metrics/stream`;
+}
+
+export async function fetchHealth(url, timeoutMs = DEFAULT_TIMEOUT_MS) {
   const baseUrl = normalizeBaseUrl(url);
   if (!baseUrl) {
     throw new Error('Missing API URL');
@@ -18,24 +27,19 @@ export async function fetchMetrics(url, timeoutMs = DEFAULT_TIMEOUT_MS) {
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const response = await fetch(`${baseUrl}/metrics`, {
+    const response = await fetch(`${baseUrl}/health`, {
       method: 'GET',
       headers: {
-        Accept: 'application/json'
+        Accept: 'application/json',
       },
-      signal: controller.signal
+      signal: controller.signal,
     });
 
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     }
 
-    const payload = await response.json();
-    if (!payload || typeof payload !== 'object') {
-      throw new Error('Invalid JSON payload');
-    }
-
-    return payload;
+    return response.json();
   } finally {
     clearTimeout(timeoutId);
   }

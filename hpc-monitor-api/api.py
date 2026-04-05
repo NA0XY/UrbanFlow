@@ -1,6 +1,10 @@
+from __future__ import annotations
+
 import argparse
+import asyncio
 import json
 import os
+import secrets
 import signal
 import socket
 from datetime import datetime, timezone
@@ -8,8 +12,10 @@ from pathlib import Path
 from typing import Optional
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, HTTPException, Request, Security
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pyngrok import ngrok
 
 
@@ -161,6 +167,7 @@ def build_recent_events(runtime_records, limit=18):
             "avg_loss": to_number_or_none(record.get("avg_loss")),
             "val_loss": to_number_or_none(record.get("val_loss")),
             "f1": event_metric(record, "f1_at_0_5", "best_thr_f1", "f1"),
+            "drift_report": record.get("drift_report"),
         })
     return events
 
@@ -179,6 +186,10 @@ def normalize_payload(metrics_path: Path, payload: dict):
             record for record in reversed(runtime_records)
             if record.get("train_years") is not None or record.get("val_years") is not None
         ),
+        {},
+    )
+    latest_drift_event = next(
+        (record for record in reversed(runtime_records) if record.get("drift_report")),
         {},
     )
     history = build_history(epoch_events)
@@ -212,7 +223,6 @@ def normalize_payload(metrics_path: Path, payload: dict):
         start_timestamp = parse_iso_datetime(runtime_records[0].get("timestamp"))
     if start_timestamp is None:
         start_timestamp = parse_iso_datetime(raw.get("created_at"))
-    last_event_timestamp = parse_iso_datetime(latest_event.get("timestamp")) if latest_event else None
     runtime_seconds = None
     if start_timestamp is not None:
         runtime_seconds = max(0, int((datetime.now(timezone.utc) - start_timestamp).total_seconds()))
@@ -247,6 +257,7 @@ def normalize_payload(metrics_path: Path, payload: dict):
         "best_threshold": latest_epoch_event.get("best_threshold"),
         "f1_at_0_5": latest_epoch_event.get("f1_at_0_5"),
         "best_thr_f1": latest_epoch_event.get("best_thr_f1") or best_threshold_f1,
+        "drift_report": latest_drift_event.get("drift_report"),
     }
 
     if normalized["train_loss"] is None:
@@ -260,10 +271,7 @@ def normalize_payload(metrics_path: Path, payload: dict):
     if normalized["best_epoch"] is None:
         normalized["best_epoch"] = best_epoch
 
-    return {
-        **raw,
-        **normalized,
-    }
+    return {**raw, **normalized}
 
 
 def read_metrics_file(path: Path):
@@ -283,9 +291,29 @@ def read_metrics_file(path: Path):
 
 def print_box(message: str):
     width = max(len(message) + 4, 38)
-    print("╔" + ("═" * width) + "╗", flush=True)
-    print(f"║  {message.ljust(width - 2)}║", flush=True)
-    print("╚" + ("═" * width) + "╝", flush=True)
+    print("+" + ("-" * width) + "+", flush=True)
+    print(f"|  {message.ljust(width - 2)}|", flush=True)
+    print("+" + ("-" * width) + "+", flush=True)
+
+
+MONITOR_TOKEN = os.environ.get("MONITOR_TOKEN", secrets.token_hex(16))
+if not os.environ.get("MONITOR_TOKEN"):
+    print(f"No MONITOR_TOKEN set. Generated: {MONITOR_TOKEN}")
+    print("Set MONITOR_TOKEN env var to use a fixed token.")
+
+security = HTTPBearer(auto_error=False)
+
+
+def verify_token(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials = Security(security),
+):
+    provided = request.query_params.get("token")
+    if credentials is not None and credentials.credentials:
+        provided = credentials.credentials
+    if provided != MONITOR_TOKEN:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    return provided
 
 
 def create_app(metrics_file: Path, port: int, ngrok_token: Optional[str]):
@@ -299,8 +327,8 @@ def create_app(metrics_file: Path, port: int, ngrok_token: Optional[str]):
         CORSMiddleware,
         allow_origins=["*"],
         allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET"],
+        allow_headers=["Authorization"],
     )
 
     @app.on_event("startup")
@@ -337,13 +365,34 @@ def create_app(metrics_file: Path, port: int, ngrok_token: Optional[str]):
         return {"status": "ok"}
 
     @app.get("/metrics")
-    def metrics():
+    def metrics(token: str = Depends(verify_token)):
+        _ = token
         payload, file_found = read_metrics_file(app.state.metrics_file)
         return {
             **payload,
             "server_time": utc_now_iso(),
             "file_found": file_found,
         }
+
+    @app.get("/metrics/stream")
+    async def metrics_stream(token: str = Depends(verify_token)):
+        _ = token
+
+        async def event_generator():
+            last_payload = None
+            while True:
+                payload, file_found = read_metrics_file(app.state.metrics_file)
+                if payload != last_payload:
+                    last_payload = payload
+                    data = {**payload, "server_time": utc_now_iso(), "file_found": file_found}
+                    yield f"data: {json.dumps(data)}\n\n"
+                await asyncio.sleep(3)
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     return app
 
@@ -379,4 +428,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

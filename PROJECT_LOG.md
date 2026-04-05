@@ -4,7 +4,7 @@
 
 **Use Case:** Spatio-Temporal Graph Neural Network for Urban Flood Prediction  
 
-**Last Updated:** March 6, 2026
+**Last Updated:** April 2, 2026
 
 
 
@@ -1469,3 +1469,200 @@
     - Added more granular per-year progress prints during fold loading so future Step 55 failures can be localized to the exact stage/year in `logs/training_steps/step_55.log`.
 - **Impact:** Step 55 should now place much less transient pressure on host memory during later folds, especially Fold 8+, and the persisted step log should now reveal the precise loading phase if a server-side kill still occurs.
 - **Timestamp:** March 25, 2026
+
+---
+## Step 98: Add Pre-Training Validation Gate and Notebook Audit Suite
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The training path needed a fail-fast guard so corrupted parquet-backed graph tensors would be caught before GPU allocation or long training runs burned time on invalid data.
+- **Fixes Applied:**
+    - Added `validate_urban_graph_data(...)` and `audit_urban_graph_data(...)` support in `model_training/train_gnn.py` so the same parquet-to-tensor pipeline can run shape checks, NaN/Inf checks, rainfall sanity checks, graph integrity checks, label audits, and mapping audits before training starts.
+    - Updated `UrbanFlow_Training_Server.ipynb` with a dedicated pre-training parameter cell plus a CPU-only audit cell that builds fold tensors, saves a JSON audit report under `logs/pretrain_audits/`, and blocks the training cell unless validation passes.
+    - Kept the validation path aligned with the real training loader instead of a notebook-only mock path, so the audit exercises the same fold construction code that Step 55 uses.
+- **Impact:** Training can now be stopped early when the staged parquet data is inconsistent, physically invalid, or structurally incomplete, which should prevent wasted GPU sessions and make data-quality issues much easier to diagnose.
+- **Timestamp:** April 1, 2026
+
+---
+## Step 99: Expand Hydrologic Feature Engineering and Hierarchical Graph Support
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The data pipeline needed more physically grounded node features and a path toward multi-scale spatial reasoning instead of relying on rainfall-only dynamic signals.
+- **Fixes Applied:**
+    - Added API (Antecedent Precipitation Index), dynamic SCS-CN runoff features, and TWI helpers in `data_pipeline/map_advanced_features.py`.
+    - Extended the dynamic feature discovery and fold tensor build path in `model_training/train_gnn.py` so the new hydrologic features are generated directly from the parquet weather stream during scaler fitting and tensor construction.
+    - Added dual-resolution graph support in `data_pipeline/build_surface_edges.py` so the repo can build macro, micro, and cross-resolution H3 edges for future hierarchical message passing experiments.
+- **Impact:** UrbanFlow now has stronger physics-informed input features and the graph toolchain is better prepared for hierarchical weather-to-terrain propagation experiments.
+- **Timestamp:** April 1, 2026
+
+---
+## Step 100: Refactor ST-GNN Architecture and Losses for Stability
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The model stack needed safer residual behavior, better handling of edge features in GAT mode, and a less brittle objective for extreme flood-class imbalance.
+- **Fixes Applied:**
+    - Updated `model_training/models.py` so `SpatialBlock` uses a conditional skip projection, normalized edge attributes, and an edge MLP before GAT attention.
+    - Added `HierarchicalSpatialBlock` support, focal loss for flood classification, uncertainty-weighted multitask loss terms, and a physics-informed mass conservation penalty.
+    - Kept the serving output aligned with the current flood-probability-first objective while making the architecture compatible with future multi-head supervision.
+- **Impact:** The ST-GNN is now more numerically stable, more class-imbalance aware, and better aligned with the underlying downhill flow physics.
+- **Timestamp:** April 1, 2026
+
+---
+## Step 101: Harden the Training Engine for Long HPC Runs
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The trainer had grown beyond a simple fold loop and needed stronger resume behavior, faster fold reuse, more robust sampling, and better large-graph ergonomics for production-length runs.
+- **Fixes Applied:**
+    - Added fold tensor caching with raw-data hashing, gradient accumulation, curriculum sampling, SWA support, dev-mode graph slicing, and optional W&B logging in `model_training/train_gnn.py`.
+    - Switched early stopping to validation F1, added transfer-learning/freeze controls, and kept graph tensors on CPU until validation passes.
+    - Updated `model_training/evaluate_model.py` to support post-training probability calibration and export a reusable isotonic calibrator for deployment.
+- **Impact:** Training runs are now cheaper to resume, safer to debug, and better suited for long HPC sessions where fold rebuild cost and silent degradation matter.
+- **Timestamp:** April 1, 2026
+
+---
+## Step 102: Replace Mock Serving Paths with Real Inference and Monitoring Hooks
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The backend still had placeholder inference behavior and the monitor API needed production-style auth and streaming updates before it could be treated as a serious serving/control surface.
+- **Fixes Applied:**
+    - Reworked `backend/app/services/inference.py` to load city-specific weights, resolve active model versions, pull from S3 when needed, and apply stored probability calibration.
+    - Replaced the old prediction route flow in `backend/app/api/routes.py` with YAML-backed city resolution, proper 404/500 handling, Redis-backed prediction caching, and an admin label-ingestion endpoint.
+    - Upgraded `hpc-monitor-api/api.py` with bearer-token protection for metrics access plus an SSE endpoint for pushed monitor updates.
+- **Impact:** The serving stack now behaves much more like a real deployment surface instead of a mock demo path, while the monitor API is safer and more efficient for remote observation.
+- **Timestamp:** April 1, 2026
+
+---
+## Step 103: Surface Uncertainty Across the Web and Mobile Monitoring UI
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The frontend and mobile monitor were underusing model uncertainty and still depended on polling-centric assumptions that did not match the improved backend/monitor API behavior.
+- **Fixes Applied:**
+    - Updated the web map in `frontend/src/components/MapComponent.jsx` to support probability vs. uncertainty view modes, dynamic legends, and uncertainty-aware polygon styling/tooltips.
+    - Refreshed `frontend/index.html` and `frontend/src/App.jsx` so the app title and default city flow match the UrbanFlow product direction more closely.
+    - Migrated the Expo monitor app to SSE-friendly helpers and stream-driven runtime updates through `hpc-monitor-app/App.js`, `src/api.js`, and `src/usePoller.js`, including token-aware connectivity handling.
+- **Impact:** Users can now see both predicted flood risk and model confidence more clearly, and the remote monitor behaves more like a live operations client than a polling dashboard.
+- **Timestamp:** April 1, 2026
+
+---
+## Step 104: Add Operational Scaffolding for Local Deployment and Data Governance
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The repo needed a stronger bridge from experimentation to deployment, along with utility scaffolding for drift monitoring, feedback loops, and local environment spin-up.
+- **Fixes Applied:**
+    - Added `docker-compose.yml`, `backend/Dockerfile`, and `frontend/Dockerfile` so the core stack can be booted locally with Redis and mounted model/config volumes.
+    - Added `data_pipeline/drift_monitor.py` and `data_pipeline/outcome_collector.py` as scaffolds for feature-drift checks and human-in-the-loop outcome capture.
+    - Expanded `requirements.txt` and added backend smoke coverage to better support the newly introduced calibration, cache, and deployment paths.
+- **Impact:** UrbanFlow now has a clearer local deployment story and better repo-level scaffolding for operational monitoring, retraining signals, and post-deployment governance.
+- **Timestamp:** April 1, 2026
+
+---
+## Step 105: Stream Pre-Training Audit Progress in the Training Notebook
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The notebook-based pre-training audit was running in a subprocess with buffered output, which made long CPU-bound fold validation look stalled and made it hard to tell which audit stage was consuming time.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Training_Server.ipynb` so the audit subprocess streams stdout live instead of waiting for completion before printing notebook output.
+    - Added fold-by-fold progress messages for tensor loading, parquet validation stats, tensor validation, audit report generation, and per-fold completion summaries.
+    - Kept the audit path CPU-oriented because it validates parquet ingestion and tensor construction without moving tensors onto CUDA or invoking the model-training device path.
+- **Impact:** Pre-training validation is now much easier to monitor in real time, especially during long fold builds, while preserving the same fail-fast audit behavior before GPU training begins.
+- **Timestamp:** April 2, 2026
+
+---
+## Step 106: Split Validation from Training and Add Shared Fold Cache Warm-Up
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The training notebook had become too slow at startup because validation was rebuilding fold tensors and fitting scaler statistics inline, even though the same CPU-heavy artifacts were needed again during training.
+- **Fixes Applied:**
+    - Refactored `model_training/train_gnn.py` to support shared scaler-cache and fold-tensor cache helpers, including reusable cache restoration for both training and notebook-driven validation.
+    - Reworked `UrbanFlow_Training_Server.ipynb` so it now precomputes and saves shared fold caches first, then starts GPU training only after the cache warm-up step has completed.
+    - Created `UrbanFlow_Validation_Server.ipynb` as a dedicated standalone validation notebook that begins by warming the shared caches and then runs the pre-training audit against the cached tensors instead of rebuilding them from scratch.
+- **Impact:** CPU-heavy scaler fitting and tensor construction now happen once up front and can be reused across both notebooks, which should make validation reruns and training startup noticeably faster and less repetitive.
+- **Timestamp:** April 3, 2026
+
+---
+## Step 107: Replace Fold Tensor Caches with Modular Yearly Tensor Caches
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** Fold-level tensor caches were still duplicating the same temporal data across multiple expanding-window splits, which wasted disk and CPU time and made cache warm-up scale poorly as more folds were introduced.
+- **Fixes Applied:**
+    - Reworked `model_training/train_gnn.py` so the cache system is now modular: one cached static graph file per city and one cached temporal tensor file per year, with per-year summary stats used to fit train-only scalers without rereading parquet weather data.
+    - Updated fold assembly in training to load the cached static graph once, aggregate scaler statistics from the requested `train_years`, and then concatenate the requested yearly tensors along the time dimension for both train and validation sets.
+    - Refreshed `UrbanFlow_Training_Server.ipynb` and `UrbanFlow_Validation_Server.ipynb` so both notebooks warm the static graph plus yearly tensor caches first, while the validation notebook now audits datasets assembled dynamically from those yearly cache files.
+- **Impact:** Temporal data is no longer duplicated per fold, yearly cache reuse is much more storage-efficient, and both audit and training runs should spend far less time rebuilding the same historical sequences.
+- **Timestamp:** April 3, 2026
+
+---
+## Step 108: Add Live Drive Offload for Training Visualizations
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The training server was hitting severe disk pressure, and interactive maps plus visualization artifacts created during training were accumulating locally until the final manual sync step.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Training_Server.ipynb` so the training cell now starts a background live-offload loop during training.
+    - Added periodic `rclone move` handling for completed visualization/map directories under the local experiment output tree, with a final flush at task completion and notebook shutdown.
+    - Kept resume-critical checkpoint files local while moving non-critical visual artifacts off the server to reduce storage pressure during long runs.
+- **Impact:** Training visualizations should now leave the server continuously instead of waiting for the end-of-run sync step, which helps contain disk usage on space-constrained HPC environments.
+- **Timestamp:** April 3, 2026
+
+---
+## Step 109: Add Feature-Level Audit Diagnostics for Extreme Scaled Values
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The standalone validation audit was correctly flagging extreme scaled dynamic values, but its report only surfaced a single fold-wide maximum, which made it hard to tell which feature and which cached year were actually causing the spike.
+- **Fixes Applied:**
+    - Extended `model_training/train_gnn.py` so validation stats can reconstruct scaled yearly diagnostics from the modular tensor caches and cached scaler stats derived from `train_years`.
+    - Enhanced `audit_urban_graph_data(...)` to report the top dynamic features by absolute scaled magnitude and to include the worst feature/year inside the warning text when extreme values are detected.
+    - Updated `UrbanFlow_Validation_Server.ipynb` to pass `train_years` into the validation-stats helper and attach the new `scaled_dynamic_diagnostics` block into each audit payload/report.
+- **Impact:** Validation now points directly to the offending dynamic channel and year, making it much faster to debug scaling bugs or pathological hydrology features before starting an expensive training run.
+- **Timestamp:** April 3, 2026
+
+---
+## Step 110: Stabilize Runoff Feature and Add Targeted Year Cache Rebuilds
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** Audit diagnostics showed that the extreme scaled values were coming almost entirely from `runoff_depth_mm`, with only a handful of years producing the pathological spikes. Rebuilding every cache file would have been expensive and unnecessary on the constrained HPC server.
+- **Fixes Applied:**
+    - Updated `model_training/train_gnn.py` so `runoff_depth_mm` is log-stabilized before it is cached and later scaled, which compresses the heavy hydrologic tail without changing the rest of the dynamic feature pipeline.
+    - Added a temporal feature cache version marker to the yearly cache hash so stale yearly tensor/stat files are invalidated automatically when the runoff feature engineering changes, while the static graph cache remains untouched.
+    - Extended `precompute_yearly_tensor_caches(...)` plus both server notebooks to support `YEAR_CACHE_REBUILD_YEARS`, allowing only specific years to be recomputed while all other yearly caches restore from disk as usual.
+- **Impact:** The unstable runoff channel is now much less likely to dominate z-score scaling, and cache refreshes can be limited to the suspect years instead of forcing a full recache of the entire city timeline.
+- **Timestamp:** April 3, 2026
+
+---
+## Step 111: Default Validation Notebook to Full Report-First Coverage
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** Before choosing any targeted yearly rebuilds, the safer workflow is to run the validation notebook in a report-first mode that covers the full city timeline and every expanding-window fold.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Validation_Server.ipynb` comments and startup prints so the notebook clearly defaults to full-year cache coverage, full-fold auditing, and no targeted rebuild years.
+    - Added an explicit validation-mode print so it is obvious at runtime whether the notebook is generating a full report or a sampled one.
+- **Impact:** The audit workflow is now less ambiguous, making it easier to collect a complete report first and then decide on the smallest necessary cache/data fix.
+- **Timestamp:** April 3, 2026
+
+---
+## Step 112: Add Restore-Only Full Report Notebook
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The user needed a clean audit workflow that generates a full validation report without any hidden repo pulls, data fetches, cache warmups, or cache rebuilds.
+- **Fixes Applied:**
+    - Created `UrbanFlow_Validation_Report_Only.ipynb` as a separate restore-only audit notebook.
+    - Added preflight checks that verify local staged data, the server venv, the static graph cache, and every yearly temporal cache/hash before the report runs.
+    - Configured the notebook to abort if any cache is missing or stale instead of rebuilding it, so the run remains strictly report-only.
+- **Impact:** There is now a dedicated notebook for generating a full audit report from existing artifacts only, making it safe to inspect current cache health before changing any data or feature engineering.
+- **Timestamp:** April 3, 2026
+
+---
+## Step 113: Consolidate Back to a Single Validation Notebook
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The restore-only audit notebook made the validation flow too fragmented. The cleaner workflow is one validation notebook that verifies cache health, rebuilds only missing/stale years when needed, and then runs the full audit.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Validation_Server.ipynb` so Cell 5B now checks existing yearly caches first, reports valid/missing/stale years, and selectively rebuilds only the needed years unless a manual override is provided.
+    - Kept the full-audit cell gated behind that cache-check step so the notebook has a single clear path: verify, selectively rebuild if needed, then audit all folds.
+    - Removed `UrbanFlow_Validation_Report_Only.ipynb` to reduce notebook sprawl and make `UrbanFlow_Validation_Server.ipynb` the single validation entry point again.
+- **Impact:** Validation is simpler to operate, avoids unnecessary full recaches, and no longer requires deciding between multiple overlapping audit notebooks.
+- **Timestamp:** April 3, 2026
+
+---
+## Step 114: Add Low-Disk Cache Cleanup During Validation Prep
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The HPC server was running under severe disk pressure, so even selective cache rebuilds needed to free obsolete artifacts first instead of briefly storing both stale and fresh copies.
+- **Fixes Applied:**
+    - Added `YEAR_CACHE_DELETE_STALE_BEFORE_REBUILD` and `YEAR_CACHE_DELETE_LEGACY_FOLD_CACHE` controls to `UrbanFlow_Validation_Server.ipynb`.
+    - Updated the cache-prep subprocess to delete stale yearly cache files right before rebuilding those same years, and to optionally remove old `fold_*` cache artifacts that the modular yearly cache system no longer uses.
+    - Surfaced deleted-file counts in the notebook output and cache-status manifest so disk-saving behavior is visible during the run.
+- **Impact:** Validation prep now reclaims disk from obsolete cache artifacts automatically, which makes selective rebuilds safer on a nearly full server without deleting valid yearly caches that can still be reused.
+- **Timestamp:** April 3, 2026
+
+---
+## Step 115: Surface Temporal Cache Version in Validation Prep
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The audit numbers were not changing after a runoff-stabilization patch, so we needed the validation notebook to prove which temporal cache version and runoff cap the HPC runtime was actually importing before any rebuild/audit began.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Validation_Server.ipynb` to import `TEMPORAL_FEATURE_CACHE_VERSION` and `RUNOFF_DEPTH_CAP_MM` from `model_training/train_gnn.py`.
+    - Added those values to the cache-check subprocess logs and the saved cache-status JSON manifest.
+    - Printed both values again in the notebook summary after the subprocess finishes so mismatches are visible immediately in the notebook output.
+- **Impact:** HPC validation runs now make the active temporal cache version and runoff cap explicit, which should make stale-code or wrong-branch debugging much faster.
+- **Timestamp:** April 5, 2026

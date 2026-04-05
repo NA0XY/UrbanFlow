@@ -13,4 +13,10 @@ node_modules/
 # Scratch / debug outputs (never commit these)
 ddg_out.json
 test_scrapers_out.txt
-*.bin
+*.bin
+
+# Output files for notebooklm
+backend.txt
+frontend.txt
+docs.txt
+models.txt

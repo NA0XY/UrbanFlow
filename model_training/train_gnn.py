@@ -17,6 +17,7 @@ Usage
 import argparse
 import random
 import gc
+import hashlib
 import json
 import os
 import shutil
@@ -34,8 +35,15 @@ import torch
 import torch.nn as nn
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import ReduceLROnPlateau, LambdaLR
+from torch.optim.swa_utils import AveragedModel, SWALR, update_bn
 from tqdm.auto import tqdm
 import yaml
+
+try:
+    import wandb
+    WANDB_AVAILABLE = True
+except ImportError:
+    WANDB_AVAILABLE = False
 
 # Ensure repo root is in sys.path
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -45,6 +53,7 @@ sys.path.insert(0, str(REPO_ROOT / "utils"))
 
 from config_utils import get_data_dir
 from models import UrbanFlowSTGNN, UrbanFlowLoss
+from map_advanced_features import compute_api
 from training_viz import save_geographic_h3_map, save_gnn_spatial_graph
 
 
@@ -52,6 +61,78 @@ from training_viz import save_geographic_h3_map, save_gnn_spatial_graph
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _summarize_feature_tensor(
+    tensor: Optional[torch.Tensor],
+    *,
+    chunk_rows: int = 250_000,
+) -> dict:
+    """Compute feature-wise std/max statistics without materializing the full tensor on CPU."""
+    if tensor is None:
+        return {
+            "std": np.zeros(0, dtype=np.float32),
+            "max_abs": np.zeros(0, dtype=np.float32),
+            "global_max_abs": 0.0,
+        }
+
+    detached = tensor.detach()
+    if detached.numel() == 0:
+        feature_dim = int(detached.shape[-1]) if detached.dim() else 0
+        return {
+            "std": np.zeros(feature_dim, dtype=np.float32),
+            "max_abs": np.zeros(feature_dim, dtype=np.float32),
+            "global_max_abs": 0.0,
+        }
+
+    if detached.dim() == 1:
+        flattened = detached.float().reshape(-1, 1)
+    else:
+        flattened = detached.float().reshape(-1, detached.shape[-1])
+
+    feature_dim = int(flattened.shape[1]) if flattened.dim() == 2 else 0
+    if feature_dim == 0:
+        return {
+            "std": np.zeros(0, dtype=np.float32),
+            "max_abs": np.zeros(0, dtype=np.float32),
+            "global_max_abs": 0.0,
+        }
+
+    sum_vec = torch.zeros(feature_dim, dtype=torch.float64)
+    sumsq_vec = torch.zeros(feature_dim, dtype=torch.float64)
+    max_abs_vec = torch.zeros(feature_dim, dtype=torch.float32)
+    total_rows = 0
+
+    for start in range(0, int(flattened.shape[0]), chunk_rows):
+        chunk = flattened[start:start + chunk_rows].cpu()
+        if not chunk.numel():
+            continue
+        total_rows += int(chunk.shape[0])
+        sum_vec += chunk.sum(dim=0, dtype=torch.float64)
+        sumsq_vec += chunk.square().sum(dim=0, dtype=torch.float64)
+        chunk_max = chunk.abs().max(dim=0).values
+        max_abs_vec = torch.maximum(max_abs_vec, chunk_max)
+        del chunk, chunk_max
+
+    if total_rows == 0:
+        std = np.zeros(feature_dim, dtype=np.float32)
+        max_abs = np.zeros(feature_dim, dtype=np.float32)
+        global_max_abs = 0.0
+    else:
+        mean_vec = sum_vec / total_rows
+        var_vec = torch.clamp((sumsq_vec / total_rows) - mean_vec.square(), min=0.0)
+        std = torch.sqrt(var_vec).to(torch.float32).numpy()
+        max_abs = max_abs_vec.numpy()
+        global_max_abs = float(max_abs_vec.max().item()) if max_abs_vec.numel() else 0.0
+
+    del flattened, sum_vec, sumsq_vec, max_abs_vec
+    gc.collect()
+
+    return {
+        "std": std,
+        "max_abs": max_abs,
+        "global_max_abs": global_max_abs,
+    }
 
 
 def append_jsonl(path: Path, record: dict) -> None:
@@ -75,7 +156,11 @@ def build_resume_config(args) -> dict:
         "seq_len":    args.seq_len,
         "hidden":     args.hidden,
         "use_gat":    bool(args.use_gat),
+        "hierarchical": bool(args.hierarchical),
+        "grad_accum_steps": args.grad_accum_steps,
+        "curriculum": bool(args.curriculum),
         "smoke":      bool(args.smoke),
+        "dev":        bool(args.dev),
         "seed":       args.seed,
     }
 
@@ -156,6 +241,666 @@ def seed_everything(seed: int = 42) -> None:
     torch.backends.cudnn.benchmark = False
 
 
+def compute_data_hash(*file_paths: Path) -> str:
+    h = hashlib.md5()
+    for path in sorted(file_paths):
+        if not path.exists():
+            continue
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+    return h.hexdigest()
+
+
+def resolve_static_feature_path(data_dir: Path, city: str) -> Path:
+    raw_path = data_dir / "raw" / city / f"{city}_hex_grid_enriched.geojson"
+    if raw_path.exists():
+        return raw_path
+    return data_dir / "processed" / city / f"{city}_static_features.parquet"
+
+
+def load_static_feature_frame(data_dir: Path, city: str):
+    import geopandas as gpd
+
+    path = resolve_static_feature_path(data_dir, city)
+    if str(path).endswith(".geojson"):
+        return gpd.read_file(path)
+    return pd.read_parquet(path)
+
+
+def find_feature_index(feature_cols: list[str], candidates: list[str]) -> Optional[int]:
+    lowered = {col.lower(): idx for idx, col in enumerate(feature_cols)}
+    for candidate in candidates:
+        if candidate.lower() in lowered:
+            return lowered[candidate.lower()]
+    for idx, col in enumerate(feature_cols):
+        col_l = col.lower()
+        if any(candidate.lower() in col_l for candidate in candidates):
+            return idx
+    return None
+
+
+def infer_rainfall_column(columns: list[str]) -> Optional[str]:
+    for col in columns:
+        col_l = col.lower()
+        if "rain" in col_l or "precip" in col_l:
+            return col
+    return None
+
+
+def collect_parquet_validation_stats(
+    data_dir: Path,
+    city: str,
+    years: list[int],
+    dynamic_feature_names: list[str],
+) -> dict:
+    rain_col = infer_rainfall_column(dynamic_feature_names)
+    stats = {
+        "rainfall_idx": find_feature_index(dynamic_feature_names, ["precipitation_mm", "rainfall", "rain", "precip"]),
+        "raw_rainfall_min": None,
+    }
+    if rain_col is None:
+        return stats
+
+    min_rainfall = None
+    for year in years:
+        year_df = load_dynamic_features(data_dir, city, years=[year])
+        if rain_col not in year_df.columns:
+            continue
+        rain_values = pd.to_numeric(year_df[rain_col], errors="coerce").to_numpy(
+            dtype=np.float64,
+            na_value=np.nan,
+        )
+        finite = rain_values[np.isfinite(rain_values)]
+        if finite.size == 0:
+            continue
+        current_min = float(finite.min())
+        min_rainfall = current_min if min_rainfall is None else min(min_rainfall, current_min)
+        del year_df
+        gc.collect()
+
+    stats["raw_rainfall_min"] = min_rainfall
+    return stats
+
+
+def validate_urban_graph_data(graph_data, city_name="Bengaluru"):
+    print(f"Running Data Validation Suite for {city_name}...", flush=True)
+
+    x_static = graph_data["x_static"]
+    x_dynamic = graph_data["x_dynamic"]
+    edge_index = graph_data["edge_index"]
+    edge_attr = graph_data.get("edge_attr")
+    static_feature_names = graph_data.get("static_feature_names", [])
+    dynamic_feature_names = graph_data.get("dynamic_feature_names", [])
+    dynamic_is_scaled = bool(graph_data.get("dynamic_is_scaled", False))
+    rainfall_idx = graph_data.get("rainfall_idx")
+
+    if x_static.dim() != 2:
+        raise AssertionError(f"Static features must be 2D [N, F], got shape {tuple(x_static.shape)}")
+    if x_dynamic.dim() not in {3, 4}:
+        raise AssertionError(
+            f"Dynamic features must be 3D or 4D, got shape {tuple(x_dynamic.shape)}"
+        )
+    if edge_index.dim() != 2:
+        raise AssertionError(f"edge_index must be 2D [2, E], got shape {tuple(edge_index.shape)}")
+
+    num_nodes = x_static.shape[0]
+    num_edges = edge_index.shape[1]
+
+    if x_dynamic.dim() == 3:
+        if x_dynamic.shape[0] == num_nodes:
+            dynamic_node_axis = 0
+        elif x_dynamic.shape[1] == num_nodes:
+            dynamic_node_axis = 1
+        else:
+            raise AssertionError(
+                f"Mismatch: {num_nodes} static nodes but dynamic tensor shape is {tuple(x_dynamic.shape)}."
+            )
+    else:
+        if x_dynamic.shape[1] == num_nodes:
+            dynamic_node_axis = 1
+        elif x_dynamic.shape[0] == num_nodes:
+            dynamic_node_axis = 0
+        else:
+            raise AssertionError(
+                f"Mismatch: {num_nodes} static nodes but batched dynamic tensor shape is {tuple(x_dynamic.shape)}."
+            )
+
+    assert edge_index.shape[0] == 2, "edge_index must have shape [2, num_edges]"
+    if edge_attr is not None:
+        assert edge_attr.shape[0] == num_edges, (
+            f"Mismatch: {num_edges} edges but {edge_attr.shape[0]} edge attributes."
+        )
+
+    for name, tensor in [
+        ("Static Features", x_static),
+        ("Dynamic Features", x_dynamic),
+        ("Edge Attributes", edge_attr),
+    ]:
+        if tensor is None:
+            continue
+        assert not torch.isnan(tensor).any(), f"FATAL: NaNs detected in {name}!"
+        assert not torch.isinf(tensor).any(), f"FATAL: Infinite values detected in {name}!"
+
+    if rainfall_idx is None:
+        rainfall_idx = find_feature_index(
+            dynamic_feature_names,
+            ["precipitation_mm", "rainfall", "rain", "precip"],
+        )
+    raw_rainfall_min = graph_data.get("raw_rainfall_min")
+    if rainfall_idx is not None:
+        if dynamic_is_scaled:
+            if raw_rainfall_min is not None:
+                assert raw_rainfall_min >= 0.0, (
+                    f"Physical violation: Negative rainfall detected in parquet weather data (min={raw_rainfall_min:.4f} mm)."
+                )
+            else:
+                print(
+                    "WARNING: Rainfall feature is scaled and raw parquet minimum was not provided; "
+                    "skipping direct non-negative rainfall assertion.",
+                    flush=True,
+                )
+        else:
+            if x_dynamic.dim() == 3:
+                rainfall_view = x_dynamic[:, :, rainfall_idx]
+            else:
+                rainfall_view = x_dynamic[..., rainfall_idx]
+            assert (rainfall_view >= 0).all(), (
+                "Physical violation: Negative rainfall detected in dynamic features."
+            )
+
+    elevation_idx = graph_data.get("elevation_idx")
+    if elevation_idx is None:
+        elevation_idx = find_feature_index(static_feature_names, ["elevation_m", "elevation"])
+    if elevation_idx is not None:
+        max_elevation = x_static[:, elevation_idx].max().item()
+        min_elevation = x_static[:, elevation_idx].min().item()
+        if max_elevation > 8000 or min_elevation < -100:
+            print(
+                f"WARNING: Extreme elevation detected (Min: {min_elevation}, Max: {max_elevation}). Check DEM scaling.",
+                flush=True,
+            )
+
+    assert edge_index.max().item() < num_nodes, (
+        "FATAL: edge_index points to a node ID that does not exist!"
+    )
+    assert edge_index.min().item() >= 0, "FATAL: edge_index contains a negative node ID!"
+
+    print(
+        f"All data validation checks passed for {city_name}. "
+        f"(nodes={num_nodes}, edges={num_edges}, dynamic_node_axis={dynamic_node_axis})",
+        flush=True,
+    )
+    return True
+
+
+def audit_urban_graph_data(
+    graph_data,
+    city_name: str = "Bengaluru",
+    max_report_features: int = 12,
+) -> dict:
+    """
+    Build a structured pre-training audit report around the already-loaded graph
+    tensors so notebooks and scripts can fail fast before training begins.
+    """
+    x_static = graph_data["x_static"]
+    x_dynamic = graph_data["x_dynamic"]
+    edge_index = graph_data["edge_index"]
+    edge_attr = graph_data.get("edge_attr")
+    label_tensor = graph_data.get("label_tensor")
+    timestamps = graph_data.get("timestamps")
+    hex_ids = graph_data.get("hex_ids")
+    mapping_df = graph_data.get("mapping_df")
+    static_feature_names = graph_data.get("static_feature_names", [])
+    dynamic_feature_names = graph_data.get("dynamic_feature_names", [])
+    raw_rainfall_min = graph_data.get("raw_rainfall_min")
+    scaled_dynamic_diagnostics = graph_data.get("scaled_dynamic_diagnostics") or {}
+
+    num_nodes = int(x_static.shape[0])
+    num_edges = int(edge_index.shape[1])
+    dynamic_dim = int(x_dynamic.shape[-1]) if x_dynamic.dim() >= 1 else 0
+    time_steps = int(x_dynamic.shape[0]) if x_dynamic.dim() == 3 else int(x_dynamic.shape[-2])
+
+    report = {
+        "city": city_name,
+        "summary": {
+            "num_nodes": num_nodes,
+            "num_edges": num_edges,
+            "static_dim": int(x_static.shape[1]) if x_static.dim() == 2 else None,
+            "dynamic_dim": dynamic_dim,
+            "time_steps": time_steps,
+            "num_hex_ids": len(hex_ids) if hex_ids is not None else None,
+        },
+        "graph": {},
+        "features": {},
+        "labels": {},
+        "timestamps": {},
+        "mapping": {},
+        "warnings": [],
+        "failures": [],
+    }
+
+    src, dst = edge_index
+    if num_edges:
+        unique_edges = int(torch.unique(edge_index.t().contiguous(), dim=0).shape[0])
+    else:
+        unique_edges = 0
+    degree = torch.bincount(torch.cat([src, dst]), minlength=num_nodes) if num_edges else torch.zeros(num_nodes, dtype=torch.long)
+    isolated_nodes = int((degree == 0).sum().item()) if num_nodes else 0
+    self_loops = int((src == dst).sum().item()) if num_edges else 0
+    duplicate_edges = int(num_edges - unique_edges)
+
+    report["graph"] = {
+        "isolated_nodes": isolated_nodes,
+        "self_loops": self_loops,
+        "duplicate_edges": duplicate_edges,
+        "edge_density": float(num_edges / max(num_nodes, 1)),
+    }
+    if isolated_nodes:
+        report["warnings"].append(
+            f"{isolated_nodes} nodes are isolated and will never exchange graph messages."
+        )
+    if self_loops:
+        report["warnings"].append(
+            f"{self_loops} self-loop edges detected in the directed graph."
+        )
+    if duplicate_edges:
+        report["warnings"].append(
+            f"{duplicate_edges} duplicate directed edges detected."
+        )
+
+    if edge_attr is not None and edge_attr.numel():
+        edge_attr_flat = edge_attr.detach().float().reshape(-1).cpu()
+        report["graph"]["edge_attr"] = {
+            "min": float(edge_attr_flat.min().item()),
+            "max": float(edge_attr_flat.max().item()),
+            "mean": float(edge_attr_flat.mean().item()),
+            "std": float(edge_attr_flat.std(unbiased=False).item()),
+        }
+        if torch.isclose(edge_attr_flat.std(unbiased=False), torch.tensor(0.0)):
+            report["warnings"].append(
+                "Edge attributes have zero variance; slope-driven message passing may be ineffective."
+            )
+
+    static_summary = _summarize_feature_tensor(x_static)
+    static_std = static_summary["std"]
+    static_zero_var_idx = np.where(np.isclose(static_std, 0.0))[0].tolist()
+    static_zero_var_features = [
+        static_feature_names[idx] if idx < len(static_feature_names) else f"static_{idx}"
+        for idx in static_zero_var_idx[:max_report_features]
+    ]
+
+    dynamic_summary = _summarize_feature_tensor(x_dynamic) if dynamic_dim else {
+        "std": np.zeros(0, dtype=np.float32),
+        "max_abs": np.zeros(0, dtype=np.float32),
+        "global_max_abs": 0.0,
+    }
+    dynamic_std = dynamic_summary["std"]
+    dynamic_zero_var_idx = np.where(np.isclose(dynamic_std, 0.0))[0].tolist()
+    dynamic_zero_var_features = [
+        dynamic_feature_names[idx] if idx < len(dynamic_feature_names) else f"dynamic_{idx}"
+        for idx in dynamic_zero_var_idx[:max_report_features]
+    ]
+    dynamic_max_abs = float(dynamic_summary["global_max_abs"])
+    dynamic_feature_max_abs = dynamic_summary["max_abs"]
+    dynamic_feature_rank = np.argsort(dynamic_feature_max_abs)[::-1].tolist() if len(dynamic_feature_max_abs) else []
+    top_dynamic_abs_features = [
+        {
+            "feature": dynamic_feature_names[idx] if idx < len(dynamic_feature_names) else f"dynamic_{idx}",
+            "max_abs": float(dynamic_feature_max_abs[idx]),
+        }
+        for idx in dynamic_feature_rank[:max_report_features]
+    ]
+    extreme_dynamic_feature = top_dynamic_abs_features[0] if top_dynamic_abs_features else None
+
+    report["features"] = {
+        "static_zero_variance_count": int(len(static_zero_var_idx)),
+        "dynamic_zero_variance_count": int(len(dynamic_zero_var_idx)),
+        "static_zero_variance_examples": static_zero_var_features,
+        "dynamic_zero_variance_examples": dynamic_zero_var_features,
+        "dynamic_max_abs_value": dynamic_max_abs,
+        "dynamic_top_abs_features": top_dynamic_abs_features,
+        "dynamic_extreme_feature": extreme_dynamic_feature,
+        "raw_rainfall_min_mm": None if raw_rainfall_min is None else float(raw_rainfall_min),
+    }
+    if scaled_dynamic_diagnostics:
+        report["features"]["scaled_dynamic_diagnostics"] = scaled_dynamic_diagnostics
+    if static_zero_var_idx:
+        report["warnings"].append(
+            f"{len(static_zero_var_idx)} static features have zero variance."
+        )
+    if dynamic_zero_var_idx:
+        report["warnings"].append(
+            f"{len(dynamic_zero_var_idx)} dynamic features have zero variance."
+        )
+    if dynamic_max_abs > 25:
+        extreme_summary = ""
+        if extreme_dynamic_feature is not None:
+            extreme_summary = f" worst feature={extreme_dynamic_feature['feature']}"
+        worst_year = scaled_dynamic_diagnostics.get("worst_year")
+        if worst_year is not None:
+            extreme_summary += f", worst year={worst_year}"
+        report["warnings"].append(
+            f"Dynamic tensor contains extreme scaled values (max abs={dynamic_max_abs:.2f}{extreme_summary})."
+        )
+
+    if timestamps is not None:
+        ts_index = pd.DatetimeIndex(timestamps)
+        duplicate_ts = int(ts_index.duplicated().sum())
+        irregular_gaps = 0
+        if len(ts_index) > 1:
+            delta_hours = ts_index.to_series().diff().dropna()
+            irregular_gaps = int((delta_hours != pd.Timedelta(hours=1)).sum())
+        report["timestamps"] = {
+            "start": ts_index.min().isoformat() if len(ts_index) else None,
+            "end": ts_index.max().isoformat() if len(ts_index) else None,
+            "duplicate_count": duplicate_ts,
+            "irregular_gap_count": irregular_gaps,
+        }
+        if duplicate_ts:
+            report["failures"].append(
+                f"{duplicate_ts} duplicate timestamps detected in the fold tensor timeline."
+            )
+        if irregular_gaps:
+            report["warnings"].append(
+                f"{irregular_gaps} non-hourly timestamp gaps detected."
+            )
+
+    if label_tensor is not None:
+        label_cpu = label_tensor.detach().cpu()
+        unique_labels = sorted(int(v) for v in torch.unique(label_cpu).tolist())
+        positive_count = int((label_cpu > 0).sum().item())
+        total_count = int(label_cpu.numel())
+        positive_rate = float(positive_count / max(total_count, 1))
+        positive_timesteps = int((label_cpu.sum(dim=1) > 0).sum().item()) if label_cpu.dim() >= 2 else None
+        report["labels"] = {
+            "unique_values": unique_labels,
+            "positive_count": positive_count,
+            "positive_rate": positive_rate,
+            "positive_timesteps": positive_timesteps,
+        }
+        if not set(unique_labels).issubset({0, 1}):
+            report["failures"].append(
+                f"Non-binary flood labels detected: {unique_labels}"
+            )
+        if positive_count == 0:
+            report["failures"].append(
+                "Fold contains zero positive flood labels; training would be uninformative."
+            )
+        elif positive_rate < 1e-4:
+            report["warnings"].append(
+                f"Flood labels are extremely sparse (positive rate={positive_rate:.6f})."
+            )
+
+    if mapping_df is not None and "weather_node_id" in mapping_df.columns:
+        missing_weather_nodes = int(mapping_df["weather_node_id"].isna().sum())
+        unique_weather_nodes = int(mapping_df["weather_node_id"].nunique(dropna=True))
+        duplicate_hex_rows = int(mapping_df["hex_id"].duplicated().sum()) if "hex_id" in mapping_df.columns else 0
+        report["mapping"] = {
+            "missing_weather_node_ids": missing_weather_nodes,
+            "unique_weather_nodes": unique_weather_nodes,
+            "duplicate_hex_rows": duplicate_hex_rows,
+        }
+        if missing_weather_nodes:
+            report["warnings"].append(
+                f"{missing_weather_nodes} hexes are missing weather-node mappings."
+            )
+        if duplicate_hex_rows:
+            report["failures"].append(
+                f"{duplicate_hex_rows} duplicate hex rows found in the hex-weather mapping."
+            )
+
+    report["passed"] = not report["failures"]
+    return report
+
+
+def compute_base_curve_numbers(static_df: pd.DataFrame) -> pd.Series:
+    if "curve_number" in static_df.columns:
+        return pd.to_numeric(static_df["curve_number"], errors="coerce").fillna(85.0).astype(float)
+
+    def normalize_hsg(value) -> str:
+        if pd.isna(value):
+            return "C"
+        if isinstance(value, str):
+            token = value.strip().upper()
+            if token in {"A", "B", "C", "D"}:
+                return token
+        mapping = {1: "A", 2: "B", 3: "C", 4: "D"}
+        try:
+            return mapping.get(int(value), "C")
+        except (TypeError, ValueError):
+            return "C"
+
+    def infer_lulc(row: pd.Series) -> str:
+        for key in ("lulc_class", "lulc", "land_cover", "land_use", "class_name"):
+            if key in row and pd.notna(row[key]):
+                value = str(row[key]).strip().lower()
+                if any(token in value for token in ("water", "wetland", "river", "lake")):
+                    return "water body"
+                if any(token in value for token in ("impervious", "urban", "built", "road")):
+                    return "urban/impervious"
+                if "forest" in value or "tree" in value:
+                    return "forest"
+                if "crop" in value or "agri" in value:
+                    return "cropland"
+                if "grass" in value or "shrub" in value or "pasture" in value:
+                    return "grassland"
+        impervious = float(row.get("impervious_score", 0.0) or 0.0)
+        ndvi = float(row.get("ndvi_mean", 0.0) or 0.0)
+        ndbi = float(row.get("ndbi_mean", 0.0) or 0.0)
+        if impervious >= 0.6 or ndbi >= 0.12:
+            return "urban/impervious"
+        if ndvi >= 0.55:
+            return "forest"
+        if ndvi >= 0.30:
+            return "grassland"
+        return "cropland"
+
+    cn_lookup = {
+        "urban/impervious": {"A": 77, "B": 85, "C": 90, "D": 92},
+        "forest": {"A": 30, "B": 55, "C": 70, "D": 77},
+        "grassland": {"A": 49, "B": 69, "C": 79, "D": 84},
+        "cropland": {"A": 67, "B": 78, "C": 85, "D": 89},
+        "water body": {"A": 100, "B": 100, "C": 100, "D": 100},
+    }
+
+    values = []
+    for _, row in static_df.iterrows():
+        values.append(cn_lookup[infer_lulc(row)][normalize_hsg(row.get("soil_group"))])
+    return pd.Series(values, index=static_df.index, dtype=float)
+
+
+TEMPORAL_FEATURE_CACHE_VERSION = "drop_runoff_depth_v3"
+
+
+def compute_cn_runoff_from_arrays(
+    rainfall_matrix: np.ndarray,
+    api_matrix: np.ndarray,
+    base_curve_numbers: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    base_curve_numbers = np.asarray(base_curve_numbers, dtype=np.float32).reshape(1, -1)
+    base_grid = np.repeat(base_curve_numbers, rainfall_matrix.shape[0], axis=0)
+    cn_matrix = base_grid.copy()
+    amc_i = api_matrix < 35.0
+    amc_iii = api_matrix > 53.0
+    if np.any(amc_i):
+        cn_matrix[amc_i] = base_grid[amc_i] / (2.281 - 0.01281 * base_grid[amc_i])
+    if np.any(amc_iii):
+        cn_matrix[amc_iii] = base_grid[amc_iii] / (0.427 + 0.00573 * base_grid[amc_iii])
+    s_val = (25400.0 / np.clip(cn_matrix, 1.0, 100.0)) - 254.0
+    ia = 0.2 * s_val
+    runoff = np.where(
+        rainfall_matrix > ia,
+        np.square(rainfall_matrix - ia) / np.clip(rainfall_matrix - ia + s_val, 1e-6, None),
+        0.0,
+    )
+    return cn_matrix.astype(np.float32), runoff.astype(np.float32)
+
+
+def add_api_feature(dynamic_df: pd.DataFrame, rain_col: Optional[str]) -> pd.DataFrame:
+    frame = dynamic_df.copy()
+    if rain_col is None or rain_col not in frame.columns:
+        frame["api"] = 0.0
+        return frame
+
+    frame["timestamp"] = pd.to_datetime(frame["timestamp"])
+    frame[rain_col] = pd.to_numeric(frame[rain_col], errors="coerce").fillna(0.0)
+    entity_col = "hex_id" if "hex_id" in frame.columns else "weather_node_id"
+    frame["api"] = (
+        frame.sort_values([entity_col, "timestamp"])
+        .groupby(entity_col, group_keys=False)[rain_col]
+        .apply(compute_api)
+        .astype(float)
+    )
+    return frame
+
+
+def build_year_feature_matrices(
+    dynamic_df: pd.DataFrame,
+    timestamps: pd.DatetimeIndex,
+    hex_ids: list[str],
+    mapping_df: pd.DataFrame,
+    rain_col: Optional[str],
+    base_curve_numbers: np.ndarray,
+) -> dict[str, np.ndarray]:
+    T = len(timestamps)
+    N = len(hex_ids)
+    rain_matrix = np.zeros((T, N), dtype=np.float32)
+    api_matrix = np.zeros((T, N), dtype=np.float32)
+    if rain_col is None or rain_col not in dynamic_df.columns:
+        cn_matrix, _ = compute_cn_runoff_from_arrays(
+            rain_matrix,
+            api_matrix,
+            base_curve_numbers,
+        )
+        return {
+            "rain": rain_matrix,
+            "api": api_matrix,
+            "cn_dynamic": cn_matrix,
+        }
+
+    frame = dynamic_df.copy()
+    frame["timestamp"] = pd.to_datetime(frame["timestamp"])
+    entity_col = "hex_id" if "hex_id" in frame.columns else "weather_node_id"
+    frame[rain_col] = pd.to_numeric(frame[rain_col], errors="coerce").fillna(0.0)
+    if "api" not in frame.columns:
+        frame["api"] = (
+            frame.sort_values([entity_col, "timestamp"])
+            .groupby(entity_col, group_keys=False)[rain_col]
+            .apply(compute_api)
+            .astype(float)
+        )
+
+    ts_codes = pd.Categorical(frame["timestamp"], categories=timestamps, ordered=True).codes
+    if entity_col == "hex_id":
+        hex_codes = pd.Categorical(frame["hex_id"], categories=hex_ids, ordered=True).codes
+        valid = (ts_codes >= 0) & (hex_codes >= 0)
+        rain_vals = frame[rain_col].to_numpy(dtype=np.float32, na_value=0.0)
+        api_vals = frame["api"].to_numpy(dtype=np.float32, na_value=0.0)
+        rain_matrix[ts_codes[valid], hex_codes[valid]] = rain_vals[valid]
+        api_matrix[ts_codes[valid], hex_codes[valid]] = api_vals[valid]
+    else:
+        node_cats = pd.Index(mapping_df["weather_node_id"].dropna().unique())
+        node_codes = pd.Categorical(frame["weather_node_id"], categories=node_cats).codes
+        hex_node_codes = pd.Categorical(mapping_df["weather_node_id"], categories=node_cats).codes
+        valid_base = (ts_codes >= 0) & (node_codes >= 0)
+        valid_hex = hex_node_codes >= 0
+        node_rain = np.zeros((T, len(node_cats)), dtype=np.float32)
+        node_api = np.zeros((T, len(node_cats)), dtype=np.float32)
+        rain_vals = frame[rain_col].to_numpy(dtype=np.float32, na_value=0.0)
+        api_vals = frame["api"].to_numpy(dtype=np.float32, na_value=0.0)
+        node_rain[ts_codes[valid_base], node_codes[valid_base]] = rain_vals[valid_base]
+        node_api[ts_codes[valid_base], node_codes[valid_base]] = api_vals[valid_base]
+        rain_matrix[:, valid_hex] = node_rain[:, hex_node_codes[valid_hex]]
+        api_matrix[:, valid_hex] = node_api[:, hex_node_codes[valid_hex]]
+
+    cn_matrix, _ = compute_cn_runoff_from_arrays(
+        rain_matrix,
+        api_matrix,
+        base_curve_numbers,
+    )
+    return {
+        "rain": rain_matrix,
+        "api": api_matrix,
+        "cn_dynamic": cn_matrix,
+    }
+
+
+class EarlyStopping:
+    def __init__(self, patience: int = 10, min_delta: float = 0.001):
+        self.patience = patience
+        self.min_delta = min_delta
+        self.best_f1 = -float("inf")
+        self.counter = 0
+        self.should_stop = False
+
+    def step(self, val_f1: float) -> bool:
+        if val_f1 > self.best_f1 + self.min_delta:
+            self.best_f1 = val_f1
+            self.counter = 0
+        else:
+            self.counter += 1
+            if self.counter >= self.patience:
+                self.should_stop = True
+        return self.should_stop
+
+
+class CurriculumSampler(torch.utils.data.Sampler[int]):
+    """
+    Stage the training distribution from easy examples to harder boundary cases.
+    """
+
+    def __init__(self, dataset: "FloodWindowDataset"):
+        self.dataset = dataset
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
+
+    def _candidate_indices(self) -> list[int]:
+        if self.epoch < 5:
+            return self.dataset.obvious_indices
+        if self.epoch < 15:
+            return self.dataset.moderate_indices
+        return list(range(len(self.dataset)))
+
+    def __iter__(self):
+        candidates = self._candidate_indices()
+        if not candidates:
+            return iter([])
+        if self.epoch >= 15:
+            weights = self.dataset.sample_weights[candidates]
+            draws = torch.multinomial(weights, num_samples=len(candidates), replacement=True)
+            return iter([candidates[idx] for idx in draws.tolist()])
+        perm = torch.randperm(len(candidates)).tolist()
+        return iter([candidates[idx] for idx in perm])
+
+    def __len__(self) -> int:
+        candidates = self._candidate_indices()
+        return len(candidates)
+
+
+def push_to_s3(local_path: Path, city: str, run_id: str):
+    """Push model artifact to S3 with versioned key."""
+    try:
+        import boto3
+
+        bucket = os.environ.get("URBANFLOW_S3_BUCKET")
+        if not bucket:
+            return
+        s3 = boto3.client("s3")
+        key = f"models/{city}/{run_id}/best_model.pt"
+        s3.upload_file(str(local_path), bucket, key)
+        s3.copy_object(
+            Bucket=bucket,
+            CopySource={"Bucket": bucket, "Key": key},
+            Key=f"models/{city}/latest/best_model.pt",
+        )
+        print(f"OK Model pushed to s3://{bucket}/{key}", flush=True)
+    except Exception as exc:
+        print(f"WARN S3 push failed (non-fatal): {exc}", flush=True)
+
+
 # ------------------ Data Loading (Step 55) ------------------
 
 def load_graph(data_dir: Path, city: str, hex_ids: list[str] = None):
@@ -200,13 +945,7 @@ def load_static_features(data_dir: Path, city: str):
     This avoids treating 0 as a valid substitute for physically meaningful
     quantities like elevation or imperviousness.
     """
-    import geopandas as gpd
-
-    path = data_dir / "raw" / city / f"{city}_hex_grid_enriched.geojson"
-    if not path.exists():
-        path = data_dir / "processed" / city / f"{city}_static_features.parquet"
-
-    gdf = gpd.read_file(path) if str(path).endswith(".geojson") else pd.read_parquet(path)
+    gdf = load_static_feature_frame(data_dir, city)
 
     if "soil_group" in gdf.columns:
         _sg_map = {"A": 0, "B": 1, "C": 2, "D": 3}
@@ -323,10 +1062,14 @@ def get_dynamic_feature_columns(data_dir: Path, city: str) -> list[str]:
     import pyarrow.parquet as pq
 
     schema_names = pq.ParquetFile(get_weather_parquet_path(data_dir, city)).schema_arrow.names
-    return [
+    base_cols = [
         c for c in schema_names
         if c not in ("timestamp", "hex_id", "weather_node_id")
     ]
+    extra_cols = []
+    if infer_rainfall_column(base_cols):
+        extra_cols.extend(["api", "cn_dynamic"])
+    return list(dict.fromkeys(base_cols + extra_cols))
 
 
 def load_hazard_timestamps(
@@ -352,31 +1095,441 @@ def load_hazard_timestamps(
     return sorted(pd.DatetimeIndex(timestamps).unique())
 
 
-def fit_dynamic_scaler_from_years(
+def get_city_tensor_cache_dir(
+    city: str,
+    cache_root: Optional[Path] = None,
+) -> Path:
+    root = cache_root or (REPO_ROOT / ".cache" / "training")
+    path = root / city
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def get_shared_training_cache_dir(
+    city: str,
+    source: str,
+    cache_root: Optional[Path] = None,
+) -> Path:
+    path = get_city_tensor_cache_dir(city, cache_root=cache_root) / source
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def get_static_graph_cache_path(
+    city: str,
+    cache_root: Optional[Path] = None,
+) -> Path:
+    return get_city_tensor_cache_dir(city, cache_root=cache_root) / f"{city}_static_graph.pt"
+
+
+def get_static_graph_hash_path(
+    city: str,
+    cache_root: Optional[Path] = None,
+) -> Path:
+    return get_city_tensor_cache_dir(city, cache_root=cache_root) / f"{city}_static_graph_hash.txt"
+
+
+def get_year_temporal_cache_path(
+    city: str,
+    source: str,
+    year: int,
+    cache_root: Optional[Path] = None,
+) -> Path:
+    return get_shared_training_cache_dir(city, source, cache_root=cache_root) / f"{city}_dynamic_{year}.pt"
+
+
+def get_year_temporal_stats_path(
+    city: str,
+    source: str,
+    year: int,
+    cache_root: Optional[Path] = None,
+) -> Path:
+    return get_shared_training_cache_dir(city, source, cache_root=cache_root) / f"{city}_dynamic_{year}_stats.json"
+
+
+def get_year_temporal_hash_path(
+    city: str,
+    source: str,
+    year: int,
+    cache_root: Optional[Path] = None,
+) -> Path:
+    return get_shared_training_cache_dir(city, source, cache_root=cache_root) / f"{city}_dynamic_{year}_hash.txt"
+
+
+def compute_static_graph_hash(data_dir: Path, city: str) -> str:
+    static_hash_path = resolve_static_feature_path(data_dir, city)
+    edge_path = data_dir / "processed" / city / f"{city}_surface_edges.parquet"
+    return compute_data_hash(static_hash_path, edge_path)
+
+
+def compute_temporal_base_hash(data_dir: Path, city: str) -> str:
+    weather_hash_path = get_weather_parquet_path(data_dir, city)
+    static_hash_path = resolve_static_feature_path(data_dir, city)
+    mapping_hash_path = (
+        data_dir / "processed" / city / "weather_high_res" / f"{city}_hex_weather_mapping.parquet"
+    )
+    return compute_data_hash(weather_hash_path, static_hash_path, mapping_hash_path)
+
+
+def compute_year_temporal_hash(
     data_dir: Path,
     city: str,
-    train_years: list[int],
-    value_cols: list[str],
-) -> tuple[dict[str, float], dict[str, float]]:
-    sums = {col: 0.0 for col in value_cols}
-    sumsq = {col: 0.0 for col in value_cols}
-    counts = {col: 0 for col in value_cols}
+    source: str,
+    year: int,
+    base_hash: Optional[str] = None,
+) -> str:
+    shared = base_hash or compute_temporal_base_hash(data_dir, city)
+    hazard_path = data_dir / "hydrologic_components" / city / source / f"hazard_{year}.parquet"
+    hazard_hash = compute_data_hash(hazard_path) if hazard_path.exists() else "missing"
+    payload = f"{shared}|{hazard_hash}|{year}|{TEMPORAL_FEATURE_CACHE_VERSION}"
+    return hashlib.md5(payload.encode("utf-8")).hexdigest()
 
+
+def build_static_graph_cache(
+    data_dir: Path,
+    city: str,
+    cache_root: Optional[Path] = None,
+) -> dict:
+    cache_path = get_static_graph_cache_path(city, cache_root=cache_root)
+    hash_path = get_static_graph_hash_path(city, cache_root=cache_root)
+    static_df = load_static_feature_frame(data_dir, city)
+    x_static, hex_ids, feat_cols = load_static_features(data_dir, city)
+    edge_index, edge_attr = load_graph(data_dir, city, hex_ids=hex_ids)
+    static_aligned = static_df.set_index("hex_id").reindex(hex_ids).reset_index()
+    base_curve_numbers = compute_base_curve_numbers(static_aligned).to_numpy(dtype=np.float32)
+    payload = {
+        "city": city,
+        "x_static": x_static,
+        "edge_index": edge_index,
+        "edge_attr": edge_attr,
+        "hex_ids": list(hex_ids),
+        "feature_cols": list(feat_cols),
+        "base_curve_numbers": torch.tensor(base_curve_numbers, dtype=torch.float32),
+    }
+    torch.save(payload, cache_path)
+    hash_path.write_text(compute_static_graph_hash(data_dir, city), encoding="utf-8")
+    print(f"   -> Saved static graph cache to {cache_path}", flush=True)
+    return payload
+
+
+def load_or_build_static_graph_cache(
+    data_dir: Path,
+    city: str,
+    cache_root: Optional[Path] = None,
+    force_rebuild: bool = False,
+) -> dict:
+    cache_path = get_static_graph_cache_path(city, cache_root=cache_root)
+    hash_path = get_static_graph_hash_path(city, cache_root=cache_root)
+    cache_hash = compute_static_graph_hash(data_dir, city)
+    if (
+        not force_rebuild
+        and cache_path.exists()
+        and hash_path.exists()
+        and hash_path.read_text(encoding="utf-8").strip() == cache_hash
+    ):
+        print("   -> Static graph restored from cache.", flush=True)
+        return torch.load(cache_path, map_location="cpu")
+    return build_static_graph_cache(data_dir, city, cache_root=cache_root)
+
+
+def _empty_feature_stats(value_cols: list[str]) -> dict[str, dict[str, float]]:
+    return {
+        col: {"sum": 0.0, "sumsq": 0.0, "count": 0}
+        for col in value_cols
+    }
+
+
+def _update_feature_stats(stats: dict[str, float], values: np.ndarray) -> None:
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        return
+    stats["sum"] += float(finite.sum(dtype=np.float64))
+    stats["sumsq"] += float((finite * finite).sum(dtype=np.float64))
+    stats["count"] += int(finite.size)
+
+
+def build_year_temporal_cache(
+    data_dir: Path,
+    city: str,
+    source: str,
+    year: int,
+    cache_root: Optional[Path] = None,
+    static_payload: Optional[dict] = None,
+    mapping_df: Optional[pd.DataFrame] = None,
+    base_hash: Optional[str] = None,
+) -> tuple[dict, dict]:
+    cache_path = get_year_temporal_cache_path(city, source, year, cache_root=cache_root)
+    stats_path = get_year_temporal_stats_path(city, source, year, cache_root=cache_root)
+    hash_path = get_year_temporal_hash_path(city, source, year, cache_root=cache_root)
+    static_payload = static_payload or load_or_build_static_graph_cache(
+        data_dir,
+        city,
+        cache_root=cache_root,
+    )
+    hex_ids = list(static_payload["hex_ids"])
+    if mapping_df is None:
+        mapping_df = load_hex_weather_mapping(data_dir, city, hex_ids)
+    base_curve_numbers = static_payload["base_curve_numbers"].detach().cpu().numpy().astype(np.float32)
+    value_cols = get_dynamic_feature_columns(data_dir, city)
+    base_cols = [col for col in value_cols if col != "cn_dynamic"]
+    rain_col = infer_rainfall_column(value_cols)
+    value_to_idx = {col: idx for idx, col in enumerate(value_cols)}
+    timestamps = load_hazard_timestamps(data_dir, city, source, [year])
+    ts_index = pd.DatetimeIndex(timestamps)
+    T, N, D = len(ts_index), len(hex_ids), len(value_cols)
+    dynamic_np = np.zeros((T, N, D), dtype=np.float16)
+    labels_np = np.zeros((T, N), dtype=np.uint8)
+    feature_stats = _empty_feature_stats(value_cols)
+    raw_rainfall_min: Optional[float] = None
+    node_cats = pd.Index(mapping_df["weather_node_id"].dropna().unique())
+    hex_node_codes = pd.Categorical(mapping_df["weather_node_id"], categories=node_cats).codes
+    valid_hex = hex_node_codes >= 0
+
+    hazard_path = data_dir / "hydrologic_components" / city / source / f"hazard_{year}.parquet"
+    print(f"   -> Building yearly labels from {hazard_path.name}", flush=True)
+    hazard_df = pd.read_parquet(hazard_path, columns=["timestamp", "hex_id", "flood_label"])
+    hazard_df["timestamp"] = pd.to_datetime(hazard_df["timestamp"])
+    ts_codes = ts_index.get_indexer(hazard_df["timestamp"])
+    hex_codes = pd.Categorical(hazard_df["hex_id"], categories=hex_ids, ordered=True).codes
+    label_values = pd.to_numeric(hazard_df["flood_label"], errors="coerce").fillna(0).to_numpy(dtype=np.uint8)
+    valid_labels = (ts_codes >= 0) & (hex_codes >= 0)
+    labels_np[ts_codes[valid_labels], hex_codes[valid_labels]] = label_values[valid_labels]
+    del hazard_df
+    gc.collect()
+
+    print(f"   -> Building yearly dynamics from weather year {year}", flush=True)
+    dynamic_df = load_dynamic_features(data_dir, city, years=[year])
+    dynamic_df = add_api_feature(dynamic_df, rain_col)
+    dynamic_df["timestamp"] = pd.to_datetime(dynamic_df["timestamp"])
+    ts_codes = ts_index.get_indexer(dynamic_df["timestamp"])
+
+    if "hex_id" in dynamic_df.columns:
+        hex_codes = pd.Categorical(dynamic_df["hex_id"], categories=hex_ids, ordered=True).codes
+        valid_base = (ts_codes >= 0) & (hex_codes >= 0)
+        for col in base_cols:
+            idx = value_to_idx[col]
+            values = pd.to_numeric(dynamic_df[col], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+            _update_feature_stats(feature_stats[col], values)
+            finite_valid = valid_base & np.isfinite(values)
+            invalid_valid = valid_base & ~np.isfinite(values)
+            if finite_valid.any():
+                dynamic_np[ts_codes[finite_valid], hex_codes[finite_valid], idx] = values[finite_valid].astype(np.float16)
+            if invalid_valid.any():
+                dynamic_np[ts_codes[invalid_valid], hex_codes[invalid_valid], idx] = np.nan
+            if col == rain_col:
+                finite = values[np.isfinite(values)]
+                if finite.size:
+                    current_min = float(finite.min())
+                    raw_rainfall_min = current_min if raw_rainfall_min is None else min(raw_rainfall_min, current_min)
+    else:
+        node_codes = pd.Categorical(dynamic_df["weather_node_id"], categories=node_cats).codes
+        valid_base = (ts_codes >= 0) & (node_codes >= 0)
+        for col in base_cols:
+            idx = value_to_idx[col]
+            values = pd.to_numeric(dynamic_df[col], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+            _update_feature_stats(feature_stats[col], values)
+            node_mat = np.zeros((T, len(node_cats)), dtype=np.float16)
+            finite_valid = valid_base & np.isfinite(values)
+            invalid_valid = valid_base & ~np.isfinite(values)
+            if finite_valid.any():
+                node_mat[ts_codes[finite_valid], node_codes[finite_valid]] = values[finite_valid].astype(np.float16)
+            if invalid_valid.any():
+                node_mat[ts_codes[invalid_valid], node_codes[invalid_valid]] = np.nan
+            dynamic_np[:, valid_hex, idx] = node_mat[:, hex_node_codes[valid_hex]]
+            if col == rain_col:
+                finite = values[np.isfinite(values)]
+                if finite.size:
+                    current_min = float(finite.min())
+                    raw_rainfall_min = current_min if raw_rainfall_min is None else min(raw_rainfall_min, current_min)
+
+    year_timestamps = pd.DatetimeIndex(sorted(dynamic_df["timestamp"].unique()))
+    hydrology = build_year_feature_matrices(
+        dynamic_df,
+        timestamps=year_timestamps,
+        hex_ids=hex_ids,
+        mapping_df=mapping_df,
+        rain_col=rain_col,
+        base_curve_numbers=base_curve_numbers,
+    )
+    year_ts_codes = ts_index.get_indexer(year_timestamps)
+    valid_year_ts = year_ts_codes >= 0
+    for col in ("cn_dynamic",):
+        if col not in value_to_idx:
+            continue
+        hydro_values = hydrology[col].astype(np.float64)
+        _update_feature_stats(feature_stats[col], hydro_values.reshape(-1))
+        dynamic_np[year_ts_codes[valid_year_ts], :, value_to_idx[col]] = hydro_values[valid_year_ts].astype(np.float16)
+
+    payload = {
+        "city": city,
+        "source": source,
+        "year": int(year),
+        "x_dynamic": torch.from_numpy(dynamic_np),
+        "labels": torch.from_numpy(labels_np),
+        "timestamps": [pd.Timestamp(ts).isoformat() for ts in ts_index],
+        "dyn_cols": list(value_cols),
+    }
+    stats_record = {
+        "city": city,
+        "source": source,
+        "year": int(year),
+        "dyn_cols": list(value_cols),
+        "feature_stats": feature_stats,
+        "raw_rainfall_min": raw_rainfall_min,
+        "timesteps": int(T),
+        "num_nodes": int(N),
+        "dynamic_dim": int(D),
+    }
+    temp_cache_path = cache_path.with_suffix(cache_path.suffix + ".tmp")
+    try:
+        torch.save(payload, temp_cache_path)
+    except RuntimeError as exc:
+        if temp_cache_path.exists():
+            temp_cache_path.unlink()
+        # Some networked filesystems are flaky with the zipfile-based writer.
+        if "PytorchStreamWriter failed" in str(exc) or "unexpected pos" in str(exc):
+            torch.save(payload, temp_cache_path, _use_new_zipfile_serialization=False)
+        else:
+            raise
+    temp_cache_path.replace(cache_path)
+    stats_path.write_text(json.dumps(stats_record, indent=2), encoding="utf-8")
+    hash_path.write_text(
+        compute_year_temporal_hash(data_dir, city, source, year, base_hash=base_hash),
+        encoding="utf-8",
+    )
+    print(f"   -> Saved yearly tensor cache to {cache_path}", flush=True)
+    del dynamic_df
+    gc.collect()
+    return payload, stats_record
+
+
+def load_year_temporal_stats(
+    city: str,
+    source: str,
+    year: int,
+    cache_root: Optional[Path] = None,
+) -> dict:
+    stats_path = get_year_temporal_stats_path(city, source, year, cache_root=cache_root)
+    return json.loads(stats_path.read_text(encoding="utf-8"))
+
+
+def load_or_build_year_temporal_stats(
+    data_dir: Path,
+    city: str,
+    source: str,
+    year: int,
+    cache_root: Optional[Path] = None,
+    static_payload: Optional[dict] = None,
+    mapping_df: Optional[pd.DataFrame] = None,
+    base_hash: Optional[str] = None,
+    force_rebuild: bool = False,
+) -> dict:
+    cache_path = get_year_temporal_cache_path(city, source, year, cache_root=cache_root)
+    stats_path = get_year_temporal_stats_path(city, source, year, cache_root=cache_root)
+    hash_path = get_year_temporal_hash_path(city, source, year, cache_root=cache_root)
+    cache_hash = compute_year_temporal_hash(data_dir, city, source, year, base_hash=base_hash)
+    if (
+        not force_rebuild
+        and cache_path.exists()
+        and stats_path.exists()
+        and hash_path.exists()
+        and hash_path.read_text(encoding="utf-8").strip() == cache_hash
+    ):
+        return load_year_temporal_stats(city, source, year, cache_root=cache_root)
+    _, stats_record = build_year_temporal_cache(
+        data_dir=data_dir,
+        city=city,
+        source=source,
+        year=year,
+        cache_root=cache_root,
+        static_payload=static_payload,
+        mapping_df=mapping_df,
+        base_hash=base_hash,
+    )
+    return stats_record
+
+
+def load_or_build_year_temporal_cache(
+    data_dir: Path,
+    city: str,
+    source: str,
+    year: int,
+    cache_root: Optional[Path] = None,
+    static_payload: Optional[dict] = None,
+    mapping_df: Optional[pd.DataFrame] = None,
+    base_hash: Optional[str] = None,
+    force_rebuild: bool = False,
+) -> tuple[dict, dict]:
+    cache_path = get_year_temporal_cache_path(city, source, year, cache_root=cache_root)
+    stats_path = get_year_temporal_stats_path(city, source, year, cache_root=cache_root)
+    hash_path = get_year_temporal_hash_path(city, source, year, cache_root=cache_root)
+    cache_hash = compute_year_temporal_hash(data_dir, city, source, year, base_hash=base_hash)
+    if (
+        not force_rebuild
+        and cache_path.exists()
+        and stats_path.exists()
+        and hash_path.exists()
+        and hash_path.read_text(encoding="utf-8").strip() == cache_hash
+    ):
+        print(f"   -> Year {year} restored from cache.", flush=True)
+        return torch.load(cache_path, map_location="cpu"), load_year_temporal_stats(
+            city,
+            source,
+            year,
+            cache_root=cache_root,
+        )
+    return build_year_temporal_cache(
+        data_dir=data_dir,
+        city=city,
+        source=source,
+        year=year,
+        cache_root=cache_root,
+        static_payload=static_payload,
+        mapping_df=mapping_df,
+        base_hash=base_hash,
+    )
+
+
+def fit_dynamic_scaler_from_year_cache_stats(
+    data_dir: Path,
+    city: str,
+    source: str,
+    train_years: list[int],
+    cache_root: Optional[Path] = None,
+    static_payload: Optional[dict] = None,
+    mapping_df: Optional[pd.DataFrame] = None,
+    base_hash: Optional[str] = None,
+) -> tuple[list[str], dict[str, float], dict[str, float]]:
+    value_cols: Optional[list[str]] = None
+    sums: dict[str, float] = {}
+    sumsq: dict[str, float] = {}
+    counts: dict[str, int] = {}
     for year in train_years:
-        print(f"   -> Fitting scaler on weather year {year}", flush=True)
-        year_df = load_dynamic_features(data_dir, city, years=[year])
+        stats_record = load_or_build_year_temporal_stats(
+            data_dir=data_dir,
+            city=city,
+            source=source,
+            year=year,
+            cache_root=cache_root,
+            static_payload=static_payload,
+            mapping_df=mapping_df,
+            base_hash=base_hash,
+        )
+        dyn_cols = list(stats_record["dyn_cols"])
+        if value_cols is None:
+            value_cols = dyn_cols
+            sums = {col: 0.0 for col in value_cols}
+            sumsq = {col: 0.0 for col in value_cols}
+            counts = {col: 0 for col in value_cols}
+        elif dyn_cols != value_cols:
+            raise ValueError(f"Dynamic feature columns changed between cached years for {city}.")
         for col in value_cols:
-            arr = pd.to_numeric(year_df[col], errors="coerce").to_numpy(
-                dtype=np.float64, na_value=np.nan
-            )
-            finite = arr[np.isfinite(arr)]
-            if finite.size == 0:
-                continue
-            sums[col] += float(finite.sum(dtype=np.float64))
-            sumsq[col] += float((finite * finite).sum(dtype=np.float64))
-            counts[col] += int(finite.size)
-        del year_df
-        gc.collect()
+            col_stats = stats_record["feature_stats"][col]
+            sums[col] += float(col_stats["sum"])
+            sumsq[col] += float(col_stats["sumsq"])
+            counts[col] += int(col_stats["count"])
+    if value_cols is None:
+        raise RuntimeError(f"No training years available to fit scaler for {city}.")
 
     means: dict[str, float] = {}
     stds: dict[str, float] = {}
@@ -391,7 +1544,164 @@ def fit_dynamic_scaler_from_years(
         std = float(np.sqrt(var))
         means[col] = float(mean)
         stds[col] = std if np.isfinite(std) and std > 1e-6 else 1.0
-    return means, stds
+    return value_cols, means, stds
+
+
+def scale_dynamic_tensor(
+    x_dynamic: torch.Tensor,
+    dyn_cols: list[str],
+    means: dict[str, float],
+    stds: dict[str, float],
+) -> torch.Tensor:
+    mean_vec = torch.tensor([means[col] for col in dyn_cols], dtype=torch.float32).view(1, 1, -1)
+    std_vec = torch.tensor([stds[col] for col in dyn_cols], dtype=torch.float32).view(1, 1, -1)
+    scaled = x_dynamic.to(torch.float32)
+    if not torch.isfinite(scaled).all():
+        scaled = torch.where(torch.isfinite(scaled), scaled, mean_vec.expand_as(scaled))
+    scaled = (scaled - mean_vec) / std_vec
+    return scaled.to(torch.float16)
+
+
+def assemble_yearly_temporal_tensors(
+    data_dir: Path,
+    city: str,
+    source: str,
+    years: list[int],
+    dyn_cols: list[str],
+    means: dict[str, float],
+    stds: dict[str, float],
+    cache_root: Optional[Path] = None,
+    static_payload: Optional[dict] = None,
+    mapping_df: Optional[pd.DataFrame] = None,
+    base_hash: Optional[str] = None,
+) -> tuple[torch.Tensor, torch.Tensor, list[pd.Timestamp], list[str]]:
+    x_parts: list[torch.Tensor] = []
+    y_parts: list[torch.Tensor] = []
+    timestamps: list[pd.Timestamp] = []
+    expected_cols: Optional[list[str]] = None
+
+    for year in years:
+        payload, _ = load_or_build_year_temporal_cache(
+            data_dir=data_dir,
+            city=city,
+            source=source,
+            year=year,
+            cache_root=cache_root,
+            static_payload=static_payload,
+            mapping_df=mapping_df,
+            base_hash=base_hash,
+        )
+        year_cols = list(payload["dyn_cols"])
+        if expected_cols is None:
+            expected_cols = year_cols
+        elif year_cols != expected_cols:
+            raise ValueError(f"Dynamic feature columns changed between cached years for {city}.")
+        x_parts.append(scale_dynamic_tensor(payload["x_dynamic"], year_cols, means, stds))
+        y_parts.append(payload["labels"].to(torch.uint8))
+        timestamps.extend(pd.Timestamp(ts) for ts in payload["timestamps"])
+
+    if not x_parts:
+        raise FileNotFoundError(f"No yearly tensor caches found for years {years}.")
+    return torch.cat(x_parts, dim=0), torch.cat(y_parts, dim=0), timestamps, list(expected_cols or dyn_cols)
+
+
+def collect_temporal_cache_validation_stats(
+    data_dir: Path,
+    city: str,
+    source: str,
+    years: list[int],
+    dynamic_feature_names: list[str],
+    train_years: Optional[list[int]] = None,
+    cache_root: Optional[Path] = None,
+    static_payload: Optional[dict] = None,
+    mapping_df: Optional[pd.DataFrame] = None,
+    base_hash: Optional[str] = None,
+) -> dict:
+    stats = {
+        "rainfall_idx": find_feature_index(dynamic_feature_names, ["precipitation_mm", "rainfall", "rain", "precip"]),
+        "raw_rainfall_min": None,
+    }
+    rain_col = infer_rainfall_column(dynamic_feature_names)
+    if rain_col is None:
+        return stats
+
+    min_rainfall = None
+    for year in years:
+        stats_record = load_or_build_year_temporal_stats(
+            data_dir=data_dir,
+            city=city,
+            source=source,
+            year=year,
+            cache_root=cache_root,
+            static_payload=static_payload,
+            mapping_df=mapping_df,
+            base_hash=base_hash,
+        )
+        year_min = stats_record.get("raw_rainfall_min")
+        if year_min is None:
+            continue
+        min_rainfall = float(year_min) if min_rainfall is None else min(min_rainfall, float(year_min))
+    stats["raw_rainfall_min"] = min_rainfall
+
+    if train_years:
+        scaler_cols, means, stds = fit_dynamic_scaler_from_year_cache_stats(
+            data_dir=data_dir,
+            city=city,
+            source=source,
+            train_years=train_years,
+            cache_root=cache_root,
+            static_payload=static_payload,
+            mapping_df=mapping_df,
+            base_hash=base_hash,
+        )
+        if scaler_cols != list(dynamic_feature_names):
+            raise ValueError(
+                f"Dynamic feature columns mismatch between scaler stats and validation inputs for {city}."
+            )
+
+        per_year_diagnostics = []
+        worst_year = None
+        worst_feature = None
+        worst_feature_max_abs = 0.0
+        for year in years:
+            payload, _ = load_or_build_year_temporal_cache(
+                data_dir=data_dir,
+                city=city,
+                source=source,
+                year=year,
+                cache_root=cache_root,
+                static_payload=static_payload,
+                mapping_df=mapping_df,
+                base_hash=base_hash,
+            )
+            year_scaled = scale_dynamic_tensor(payload["x_dynamic"], scaler_cols, means, stds).to(torch.float32)
+            year_flat = year_scaled.reshape(-1, len(scaler_cols))
+            feature_max_abs = year_flat.abs().max(dim=0).values.cpu().numpy()
+            top_idx = int(feature_max_abs.argmax()) if len(feature_max_abs) else 0
+            top_feature_name = (
+                scaler_cols[top_idx] if top_idx < len(scaler_cols) else f"dynamic_{top_idx}"
+            ) if len(feature_max_abs) else None
+            year_max_abs = float(feature_max_abs[top_idx]) if len(feature_max_abs) else 0.0
+            per_year_diagnostics.append(
+                {
+                    "year": int(year),
+                    "max_abs": year_max_abs,
+                    "top_feature": top_feature_name,
+                }
+            )
+            if year_max_abs > worst_feature_max_abs:
+                worst_feature_max_abs = year_max_abs
+                worst_year = int(year)
+                worst_feature = top_feature_name
+
+        stats["scaled_dynamic_diagnostics"] = {
+            "train_years": [int(year) for year in train_years],
+            "worst_year": worst_year,
+            "worst_feature": worst_feature,
+            "worst_feature_max_abs": float(worst_feature_max_abs),
+            "per_year_max_abs": per_year_diagnostics,
+        }
+    return stats
 
 
 def load_fold_tensors(
@@ -400,67 +1710,100 @@ def load_fold_tensors(
     source: str,
     fold_years: list[int],
     train_years: list[int],
-    hex_ids: list[str],
-    mapping_df: pd.DataFrame,
+    hex_ids: Optional[list[str]] = None,
+    mapping_df: Optional[pd.DataFrame] = None,
+    cache_root: Optional[Path] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[pd.Timestamp], list[str]]:
-    value_cols = get_dynamic_feature_columns(data_dir, city)
-    timestamps = load_hazard_timestamps(data_dir, city, source, fold_years)
-    ts_index = pd.DatetimeIndex(timestamps)
-    means, stds = fit_dynamic_scaler_from_years(data_dir, city, train_years, value_cols)
+    static_payload = load_or_build_static_graph_cache(data_dir, city, cache_root=cache_root)
+    cached_hex_ids = list(static_payload["hex_ids"])
+    hex_ids = hex_ids or cached_hex_ids
+    full_mapping_df = load_hex_weather_mapping(data_dir, city, cached_hex_ids)
+    base_hash = compute_temporal_base_hash(data_dir, city)
+    value_cols, means, stds = fit_dynamic_scaler_from_year_cache_stats(
+        data_dir=data_dir,
+        city=city,
+        source=source,
+        train_years=train_years,
+        cache_root=cache_root,
+        static_payload=static_payload,
+        mapping_df=full_mapping_df,
+        base_hash=base_hash,
+    )
+    dynamic_tensor, label_tensor, timestamps, dyn_cols = assemble_yearly_temporal_tensors(
+        data_dir=data_dir,
+        city=city,
+        source=source,
+        years=fold_years,
+        dyn_cols=value_cols,
+        means=means,
+        stds=stds,
+        cache_root=cache_root,
+        static_payload=static_payload,
+        mapping_df=full_mapping_df,
+        base_hash=base_hash,
+    )
+    if hex_ids != cached_hex_ids:
+        cache_index = {hex_id: idx for idx, hex_id in enumerate(cached_hex_ids)}
+        node_indices = [cache_index[hex_id] for hex_id in hex_ids]
+        dynamic_tensor = dynamic_tensor[:, node_indices, :]
+        label_tensor = label_tensor[:, node_indices]
+    return dynamic_tensor, label_tensor, timestamps, dyn_cols
 
-    T, N, D = len(timestamps), len(hex_ids), len(value_cols)
-    dynamic_np = np.zeros((T, N, D), dtype=np.float16)
-    labels_np = np.zeros((T, N), dtype=np.uint8)
-    node_cats = pd.Index(mapping_df["weather_node_id"].dropna().unique())
-    hex_node_codes = pd.Categorical(mapping_df["weather_node_id"], categories=node_cats).codes
-    valid_hex = hex_node_codes >= 0
 
-    hazard_dir = data_dir / "hydrologic_components" / city / source
-    for year in fold_years:
-        hazard_path = hazard_dir / f"hazard_{year}.parquet"
-        if not hazard_path.exists():
-            continue
-        print(f"   -> Building label tensor from hazard year {year}", flush=True)
-        hazard_df = pd.read_parquet(hazard_path, columns=["timestamp", "hex_id", "flood_label"])
-        hazard_df["timestamp"] = pd.to_datetime(hazard_df["timestamp"])
-        ts_codes = ts_index.get_indexer(hazard_df["timestamp"])
-        hex_codes = pd.Categorical(hazard_df["hex_id"], categories=hex_ids, ordered=True).codes
-        values = pd.to_numeric(hazard_df["flood_label"], errors="coerce").fillna(0).to_numpy(dtype=np.uint8)
-        valid = (ts_codes >= 0) & (hex_codes >= 0)
-        labels_np[ts_codes[valid], hex_codes[valid]] = values[valid]
-        del hazard_df
+def precompute_yearly_tensor_caches(
+    data_dir: Path,
+    city: str,
+    source: str,
+    years: list[int],
+    cache_root: Optional[Path] = None,
+    force_rebuild: bool = False,
+    rebuild_years: Optional[list[int]] = None,
+) -> dict:
+    static_payload = load_or_build_static_graph_cache(
+        data_dir=data_dir,
+        city=city,
+        cache_root=cache_root,
+        force_rebuild=force_rebuild,
+    )
+    base_hash = compute_temporal_base_hash(data_dir, city)
+    mapping_df = load_hex_weather_mapping(data_dir, city, list(static_payload["hex_ids"]))
+    records: list[dict] = []
+    ordered_years = sorted(set(int(year) for year in years))
+    rebuild_year_set = {int(year) for year in rebuild_years} if rebuild_years else set()
+    for idx, year in enumerate(ordered_years, start=1):
+        print(f"[cache] Year {year} ({idx}/{len(ordered_years)})", flush=True)
+        payload, stats_record = load_or_build_year_temporal_cache(
+            data_dir=data_dir,
+            city=city,
+            source=source,
+            year=year,
+            cache_root=cache_root,
+            static_payload=static_payload,
+            mapping_df=mapping_df,
+            base_hash=base_hash,
+            force_rebuild=force_rebuild or year in rebuild_year_set,
+        )
+        records.append(
+            {
+                "year": int(year),
+                "timesteps": int(len(payload["timestamps"])),
+                "num_nodes": int(payload["x_dynamic"].shape[1]) if payload["x_dynamic"].dim() >= 2 else 0,
+                "dynamic_dim": int(payload["x_dynamic"].shape[2]) if payload["x_dynamic"].dim() >= 3 else 0,
+                "cache_path": str(get_year_temporal_cache_path(city, source, year, cache_root=cache_root)),
+                "raw_rainfall_min": stats_record.get("raw_rainfall_min"),
+            }
+        )
+        del payload
         gc.collect()
+    return {
+        "city": city,
+        "source": source,
+        "static_graph_path": str(get_static_graph_cache_path(city, cache_root=cache_root)),
+        "temporal_cache_dir": str(get_shared_training_cache_dir(city, source, cache_root=cache_root)),
+        "rebuild_years": sorted(rebuild_year_set),
+        "years": records,
+    }
 
-        print(f"   -> Building dynamic tensor from weather year {year}", flush=True)
-        dynamic_df = load_dynamic_features(data_dir, city, years=[year])
-        dynamic_df["timestamp"] = pd.to_datetime(dynamic_df["timestamp"])
-        ts_codes = ts_index.get_indexer(dynamic_df["timestamp"])
-        if "hex_id" in dynamic_df.columns:
-            hex_codes = pd.Categorical(dynamic_df["hex_id"], categories=hex_ids, ordered=True).codes
-            valid_base = (ts_codes >= 0) & (hex_codes >= 0)
-            for i, col in enumerate(value_cols):
-                arr = pd.to_numeric(dynamic_df[col], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
-                invalid = ~np.isfinite(arr)
-                if invalid.any():
-                    arr[invalid] = means[col]
-                scaled = ((arr - means[col]) / stds[col]).astype(np.float32)
-                dynamic_np[ts_codes[valid_base], hex_codes[valid_base], i] = scaled[valid_base].astype(np.float16)
-        else:
-            node_codes = pd.Categorical(dynamic_df["weather_node_id"], categories=node_cats).codes
-            valid_base = (ts_codes >= 0) & (node_codes >= 0)
-            for i, col in enumerate(value_cols):
-                arr = pd.to_numeric(dynamic_df[col], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
-                invalid = ~np.isfinite(arr)
-                if invalid.any():
-                    arr[invalid] = means[col]
-                scaled = ((arr - means[col]) / stds[col]).astype(np.float32)
-                node_mat = np.zeros((T, len(node_cats)), dtype=np.float16)
-                node_mat[ts_codes[valid_base], node_codes[valid_base]] = scaled[valid_base].astype(np.float16)
-                dynamic_np[:, valid_hex, i] = node_mat[:, hex_node_codes[valid_hex]]
-        del dynamic_df
-        gc.collect()
-
-    return torch.from_numpy(dynamic_np), torch.from_numpy(labels_np), timestamps, value_cols
 
 # ------------------ Feature Normalisation ------------------
 
@@ -636,14 +1979,16 @@ class FloodWindowDataset(torch.utils.data.Dataset):
         seq_len:        int = 6,
         dyn_cols:       list[str] = None,
         keep_dry_ratio: float = 0.10,
+        augment: bool = False,
     ):
         self.dynamic = dynamic_tensor
         self.labels  = label_tensor
         self.seq_len = seq_len
+        self.augment = augment
 
-        rain_indices: list[int] = []
+        self.rain_indices: list[int] = []
         if dyn_cols is not None:
-            rain_indices = [
+            self.rain_indices = [
                 i for i, c in enumerate(dyn_cols)
                 if "rain" in c.lower() or "precip" in c.lower()
             ]
@@ -657,9 +2002,9 @@ class FloodWindowDataset(torch.utils.data.Dataset):
 
         # -- 2. Keep every window where meaningful rain fell (cloudburst detection) --
         rain_mask = torch.zeros(T, dtype=torch.bool, device=self.labels.device)
-        if rain_indices:
+        if self.rain_indices:
             # Max rain across all hexes for each hour, then rolling window sum.
-            hourly_max  = self.dynamic[:, :, rain_indices].amax(dim=(1, 2))
+            hourly_max  = self.dynamic[:, :, self.rain_indices].amax(dim=(1, 2))
             pad         = torch.cat([torch.zeros(1, device=hourly_max.device), hourly_max])
             cumsum      = pad.cumsum(dim=0)
             # rolling_rain_sum[t] = sum of hourly_max in window (t-seq_len, t]
@@ -676,6 +2021,44 @@ class FloodWindowDataset(torch.utils.data.Dataset):
         final_mask[:seq_len] = False  # insufficient look-back
 
         self.valid_t = final_mask.nonzero(as_tuple=True)[0].tolist()
+        self.window_rain = []
+        self.window_is_flood = []
+        for t in self.valid_t:
+            self.window_is_flood.append(bool((self.labels[t] > 0).any().item()))
+            if self.rain_indices:
+                rain_score = float(
+                    self.dynamic[t - self.seq_len : t, :, self.rain_indices]
+                    .amax(dim=(1, 2))
+                    .sum()
+                    .item()
+                )
+            else:
+                rain_score = 0.0
+            self.window_rain.append(rain_score)
+
+        rain_scores = np.asarray(self.window_rain, dtype=np.float32) if self.window_rain else np.zeros(0, dtype=np.float32)
+        positive_mask = np.asarray(self.window_is_flood, dtype=bool)
+        if positive_mask.any():
+            flood_rain_threshold = float(np.quantile(rain_scores[positive_mask], 0.8))
+        else:
+            flood_rain_threshold = float("inf")
+        obvious = []
+        moderate = []
+        sample_weights = []
+        self.positive_indices = []
+        for idx, (is_flood, rain_score) in enumerate(zip(self.window_is_flood, self.window_rain)):
+            if is_flood:
+                self.positive_indices.append(idx)
+                sample_weights.append(3.0)
+            else:
+                sample_weights.append(1.0)
+            if (is_flood and rain_score >= flood_rain_threshold) or ((not is_flood) and rain_score <= 0.0):
+                obvious.append(idx)
+            if (is_flood and rain_score > 0.0) or ((not is_flood) and rain_score <= 2.0):
+                moderate.append(idx)
+        self.obvious_indices = obvious if obvious else list(range(len(self.valid_t)))
+        self.moderate_indices = moderate if moderate else list(range(len(self.valid_t)))
+        self.sample_weights = torch.tensor(sample_weights, dtype=torch.float32)
 
         original = max(T - seq_len, 1)
         new_size = len(self.valid_t)
@@ -690,9 +2073,29 @@ class FloodWindowDataset(torch.utils.data.Dataset):
         return len(self.valid_t)
 
     def __getitem__(self, idx: int):
-        t        = self.valid_t[idx]
-        x_window = self.dynamic[t - self.seq_len : t]  # (seq_len, N, D)
-        y        = self.labels[t]                       # (N,)
+        t = self.valid_t[idx]
+        if self.augment and self.window_is_flood[idx]:
+            jitter = random.choice([-1, 0, 1])
+            candidate_t = t + jitter
+            if self.seq_len <= candidate_t < self.dynamic.size(0):
+                t = candidate_t
+
+        x_window = self.dynamic[t - self.seq_len : t].clone()  # (seq_len, N, D)
+        y = self.labels[t].clone()                             # (N,)
+
+        if self.augment and self.window_is_flood[idx]:
+            if self.rain_indices:
+                scale = random.uniform(0.85, 1.15)
+                x_window[:, :, self.rain_indices] = x_window[:, :, self.rain_indices] * scale
+
+            if self.positive_indices and random.random() < 0.3:
+                mix_idx = random.choice(self.positive_indices)
+                mix_t = self.valid_t[mix_idx]
+                mix_x = self.dynamic[mix_t - self.seq_len : mix_t]
+                mix_y = self.labels[mix_t]
+                lam = np.random.beta(0.4, 0.4)
+                x_window = (lam * x_window) + ((1.0 - lam) * mix_x)
+                y = (lam * y) + ((1.0 - lam) * mix_y)
         return x_window, y
 
 
@@ -706,9 +2109,9 @@ def build_targets(y_flood: torch.Tensor) -> dict:
     loss terms are disabled (w_mse=0.0, w_risk=0.0) until real labels exist.
     """
     return {
-        "flood_label": y_flood,
-        "hazard_mm":   torch.zeros_like(y_flood),
-        "risk_score":  torch.zeros_like(y_flood),
+        "flood_label": y_flood.reshape(-1),
+        "hazard_mm":   torch.zeros_like(y_flood).reshape(-1),
+        "risk_score":  torch.zeros_like(y_flood).reshape(-1),
         "graph_total": y_flood.sum(dim=-1),
     }
 
@@ -750,6 +2153,7 @@ def train_epoch(
     edge_index,
     edge_attr,
     device,
+    elevation=None,
     scaler=None,
     amp_enabled: bool = False,
     fold_idx=None,
@@ -757,17 +2161,17 @@ def train_epoch(
     total_epochs=None,
     log_every_batches: int = 25,
     progress_callback=None,
+    grad_accum_steps: int = 1,
 ):
     model.train()
     total_loss  = 0.0
     epoch_start = time.time()
     num_batches = max(len(loader), 1)
+    optimizer.zero_grad(set_to_none=True)
 
     for batch_idx, (x_dyn, y_flood) in enumerate(loader, start=1):
         x_dyn   = x_dyn.to(device=device, dtype=torch.float32, non_blocking=True)
         y_flood = y_flood.to(device=device, dtype=torch.float32, non_blocking=True)
-
-        optimizer.zero_grad(set_to_none=True)
 
         with torch.amp.autocast(device_type="cuda", enabled=amp_enabled):
             preds = model(
@@ -779,7 +2183,13 @@ def train_epoch(
         # Loss computed in float32 outside autocast for numerical stability.
         preds = cast_prediction_dict(preds)
         targets = build_targets(y_flood)
-        loss = criterion(preds, targets)
+        raw_loss = criterion(
+            preds,
+            targets,
+            edge_index=edge_index,
+            elevation=elevation,
+        )
+        loss = raw_loss / max(grad_accum_steps, 1)
         if not torch.isfinite(loss):
             raise RuntimeError(
                 f"Non-finite train loss at fold={fold_idx} epoch={epoch_idx} batch={batch_idx}: "
@@ -788,16 +2198,20 @@ def train_epoch(
 
         if scaler is not None and amp_enabled:
             scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            scaler.step(optimizer)
-            scaler.update()
+            if (batch_idx % max(grad_accum_steps, 1) == 0) or (batch_idx == num_batches):
+                scaler.unscale_(optimizer)
+                nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
         else:
             loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            optimizer.step()
+            if (batch_idx % max(grad_accum_steps, 1) == 0) or (batch_idx == num_batches):
+                nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
 
-        total_loss += loss.item()
+        total_loss += raw_loss.item()
 
         if (
             batch_idx == 1
@@ -827,6 +2241,9 @@ def train_epoch(
     return total_loss / num_batches
 
 
+train_epoch_v2 = train_epoch
+
+
 @torch.no_grad()
 def eval_epoch(
     model,
@@ -836,6 +2253,7 @@ def eval_epoch(
     edge_index,
     edge_attr,
     device,
+    elevation=None,
     amp_enabled: bool = False,
     fold_idx=None,
     epoch_idx=None,
@@ -867,7 +2285,7 @@ def eval_epoch(
         # -- Optional: spatial graph visualisation on first batch --
         if batch_idx == 1 and exp_dir is not None:
             try:
-                sample_probs = preds["flood_prob"][0]
+                sample_probs = preds["flood_prob"].reshape(x_dyn.size(0), x_static.size(0))[0]
                 viz_dir      = Path(exp_dir) / "visualizations"
                 save_gnn_spatial_graph(edge_index, sample_probs, epoch_idx, str(viz_dir), hex_ids=hex_ids)
             except Exception as exc:
@@ -875,7 +2293,12 @@ def eval_epoch(
 
         preds = cast_prediction_dict(preds)
         targets = build_targets(y_flood)
-        batch_loss = criterion(preds, targets)
+        batch_loss = criterion(
+            preds,
+            targets,
+            edge_index=edge_index,
+            elevation=elevation,
+        )
         if not torch.isfinite(batch_loss):
             raise RuntimeError(
                 f"Non-finite val loss at fold={fold_idx} epoch={epoch_idx} batch={batch_idx}: "
@@ -1003,10 +2426,20 @@ def main():
                         help="Progress rendering: auto disables tqdm outside TTY")
     parser.add_argument("--min_batch_size", type=int, default=1,
                         help="Smallest batch size to fall back to after CUDA OOM")
-    parser.add_argument("--early_stop_patience", type=int, default=8,
-                        help="Stop a fold after this many epochs without f1_at_0_5 improvement")
-    parser.add_argument("--early_stop_min_delta", type=float, default=1e-4,
-                        help="Minimum f1_at_0_5 improvement to reset early-stopping patience")
+    parser.add_argument("--early_stop_patience", type=int, default=15,
+                        help="Stop a fold after this many epochs without validation F1 improvement")
+    parser.add_argument("--early_stop_min_delta", type=float, default=1e-3,
+                        help="Minimum validation F1 improvement to reset early stopping")
+    parser.add_argument("--grad_accum_steps", type=int, default=1)
+    parser.add_argument("--curriculum", action="store_true")
+    parser.add_argument("--swa_start_epoch", type=int, default=None)
+    parser.add_argument("--use_wandb", action="store_true")
+    parser.add_argument("--dev", action="store_true")
+    parser.add_argument("--hierarchical", action="store_true")
+    parser.add_argument("--lambda_physics", type=float, default=0.01)
+    parser.add_argument("--push_s3", action="store_true")
+    parser.add_argument("--pretrained_from", type=str, default=None)
+    parser.add_argument("--freeze_spatial_layers", type=int, default=0)
     parser.add_argument("--no_resume",  action="store_true",
                         help="Start fresh instead of resuming the latest checkpoint")
     parser.add_argument("--smoke",      action="store_true",
@@ -1014,6 +2447,12 @@ def main():
     parser.add_argument("--seed",       type=int, default=42)
     args = parser.parse_args()
     configure_streams()
+
+    if args.dev:
+        args.epochs = min(args.epochs, 3)
+        print("\n" + "=" * 56, flush=True)
+        print("WARNING DEV MODE: 100 nodes, 2 years, 3 epochs", flush=True)
+        print("=" * 56 + "\n", flush=True)
 
     seed_everything(args.seed)
     device     = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1030,6 +2469,8 @@ def main():
         resume_name += f"_{args.exp_name}"
     if args.smoke:
         resume_name += "_smoke"
+    if args.dev:
+        resume_name += "_dev"
 
     resume_dir        = exp_root / f"_resume_{resume_name}"
     checkpoints_dir   = resume_dir / "checkpoints"
@@ -1086,6 +2527,16 @@ def main():
         "config":    resume_config,
         "exp_dir":   str(exp_dir),
     })
+    wandb_run = None
+    if args.use_wandb:
+        if WANDB_AVAILABLE:
+            wandb_run = wandb.init(
+                project="urbanflow",
+                name=args.exp_name or f"{city}-{run_id[:8]}",
+                config=vars(args),
+            )
+        else:
+            print("WARN Weights & Biases requested but wandb is not installed.", flush=True)
     print(f"?? Training data root: {data_dir}", flush=True)
     print(f"?? Final artifact dir: {exp_dir}", flush=True)
     print(f"??  Resume state dir:  {resume_dir}", flush=True)
@@ -1149,13 +2600,28 @@ def main():
             **payload,
         })
 
-    # -- Static data (loaded once; moved to GPU once) --
-    X_static, hex_ids, feat_cols = load_static_features(data_dir, city)
-    hex_weather_mapping           = load_hex_weather_mapping(data_dir, city, hex_ids)
-    edge_index, edge_attr         = load_graph(data_dir, city, hex_ids=hex_ids)
-    X_static   = X_static.to(device)
-    edge_index = edge_index.to(device)
-    edge_attr  = edge_attr.to(device) if edge_attr is not None else None
+    # -- Static data (kept on CPU until validation passes) --
+    static_payload = load_or_build_static_graph_cache(data_dir, city)
+    X_static_cpu = static_payload["x_static"]
+    hex_ids = list(static_payload["hex_ids"])
+    feat_cols = list(static_payload["feature_cols"])
+    edge_index_cpu = static_payload["edge_index"]
+    edge_attr_cpu = static_payload["edge_attr"]
+    if args.dev:
+        max_nodes = min(100, len(hex_ids))
+        keep_mask = (edge_index_cpu[0] < max_nodes) & (edge_index_cpu[1] < max_nodes)
+        X_static_cpu = X_static_cpu[:max_nodes]
+        hex_ids = hex_ids[:max_nodes]
+        edge_index_cpu = edge_index_cpu[:, keep_mask]
+        edge_attr_cpu = edge_attr_cpu[keep_mask] if edge_attr_cpu is not None else None
+    elevation_idx = find_feature_index(feat_cols, ["elevation_m", "elevation"])
+    elevation_tensor_cpu = (
+        X_static_cpu[:, elevation_idx] if elevation_idx is not None else None
+    )
+    X_static = None
+    edge_index = None
+    edge_attr = None
+    elevation_tensor = None
 
     # -- Resolve available years --
     weather_path = (
@@ -1170,7 +2636,19 @@ def main():
     gc.collect()
 
     # -- Build CV splits --
-    splits = list(expanding_window_splits(ts_years))
+    if args.dev:
+        dev_years = ts_years[: min(len(ts_years), 4)]
+        splits = []
+        for start_idx in range(max(min(len(dev_years) - 2, 2), 0)):
+            train_years = dev_years[start_idx : start_idx + 2]
+            val_years = dev_years[start_idx + 2 : start_idx + 3]
+            if len(train_years) == 2 and len(val_years) == 1:
+                splits.append((train_years, val_years))
+        if not splits and len(ts_years) >= 3:
+            splits = [(ts_years[:2], ts_years[2:3])]
+        splits = splits[:2]
+    else:
+        splits = list(expanding_window_splits(ts_years))
 
     dyn_cols = get_dynamic_feature_columns(data_dir, city)
     gc.collect()
@@ -1179,6 +2657,9 @@ def main():
     # Track the single best (fold, epoch) pair across all CV folds.
     best_fold_checkpoint_path: Optional[Path] = None
     best_fold_f1: float = float("-inf")
+    best_fold_meta: dict[str, int] = {"fold": 0, "epoch": 0}
+    swa_export_path: Optional[Path] = None
+    cache_dir = get_shared_training_cache_dir(city, args.source)
 
     print(f"?? Expanding-window splits: {len(splits)} folds", flush=True)
 
@@ -1208,7 +2689,13 @@ def main():
         fold_years = list(train_years) + list(val_years)
         print(f"?? Loading data for years: {fold_years}", flush=True)
         dynamic_tensor, label_tensor, timestamps, dyn_cols = load_fold_tensors(
-            data_dir, city, args.source, fold_years, list(train_years), hex_ids, hex_weather_mapping
+            data_dir=data_dir,
+            city=city,
+            source=args.source,
+            fold_years=fold_years,
+            train_years=list(train_years),
+            hex_ids=hex_ids,
+            cache_root=cache_dir.parent.parent,
         )
 
         print("?? Fold tensors ready.", flush=True)
@@ -1217,21 +2704,70 @@ def main():
             print(f"   ?? Smoke mode: {len(timestamps)} timesteps", flush=True)
             dynamic_tensor = dynamic_tensor[:len(timestamps)]
             label_tensor = label_tensor[:len(timestamps)]
+        if args.dev:
+            train_year_limit = sorted(set(train_years))[:2]
+            val_year_limit = sorted(set(val_years))[:1]
+            ts_arr_dev = pd.DatetimeIndex(timestamps)
+            year_keep_np = np.asarray(ts_arr_dev.year.isin(train_year_limit + val_year_limit), dtype=bool)
+            timestamps = [ts for ts, keep in zip(timestamps, year_keep_np) if keep]
+            year_keep = torch.as_tensor(year_keep_np, dtype=torch.bool)
+            dynamic_tensor = dynamic_tensor[year_keep]
+            label_tensor = label_tensor[year_keep]
         gc.collect()
+
+        fold_validation_stats = collect_temporal_cache_validation_stats(
+            data_dir=data_dir,
+            city=city,
+            source=args.source,
+            years=fold_years,
+            dynamic_feature_names=dyn_cols,
+            train_years=list(train_years),
+            cache_root=cache_dir.parent.parent,
+        )
+
+        validate_urban_graph_data(
+            {
+                "x_static": X_static_cpu,
+                "x_dynamic": dynamic_tensor,
+                "edge_index": edge_index_cpu,
+                "edge_attr": edge_attr_cpu,
+                "static_feature_names": feat_cols,
+                "dynamic_feature_names": dyn_cols,
+                "dynamic_is_scaled": True,
+                "elevation_idx": elevation_idx,
+                "rainfall_idx": fold_validation_stats.get("rainfall_idx"),
+                "raw_rainfall_min": fold_validation_stats.get("raw_rainfall_min"),
+            },
+            city_name=city.title(),
+        )
+
+        if X_static is None:
+            X_static = X_static_cpu.to(device)
+            edge_index = edge_index_cpu.to(device)
+            edge_attr = edge_attr_cpu.to(device) if edge_attr_cpu is not None else None
+            elevation_tensor = (
+                elevation_tensor_cpu.to(device) if elevation_tensor_cpu is not None else None
+            )
 
         # -- Split into train / val subsets --
         ts_arr     = pd.DatetimeIndex(timestamps)
-        train_mask = ts_arr.year.isin(train_years)
-        val_mask   = ts_arr.year.isin(val_years)
+        train_mask = torch.as_tensor(np.asarray(ts_arr.year.isin(train_years), dtype=bool), dtype=torch.bool)
+        val_mask   = torch.as_tensor(np.asarray(ts_arr.year.isin(val_years), dtype=bool), dtype=torch.bool)
 
         train_ds = FloodWindowDataset(
             dynamic_tensor[train_mask], label_tensor[train_mask],
-            seq_len=args.seq_len, dyn_cols=dyn_cols, keep_dry_ratio=0.30,
+            seq_len=args.seq_len,
+            dyn_cols=dyn_cols,
+            keep_dry_ratio=0.30,
+            augment=True,
         )
         # Validation keeps all eligible windows so metrics are unbiased.
         val_ds = FloodWindowDataset(
             dynamic_tensor[val_mask], label_tensor[val_mask],
-            seq_len=args.seq_len, dyn_cols=dyn_cols, keep_dry_ratio=1.0,
+            seq_len=args.seq_len,
+            dyn_cols=dyn_cols,
+            keep_dry_ratio=1.0,
+            augment=False,
         )
 
         if len(train_ds) == 0 or len(val_ds) == 0:
@@ -1255,6 +2791,7 @@ def main():
             w_mse=0.0,
             w_risk=0.0,
             w_graph=0.05,
+            lambda_physics=args.lambda_physics,
         ).to(device)
 
         current_batch_size = (
@@ -1263,11 +2800,17 @@ def main():
         )
         current_batch_size = max(args.min_batch_size, current_batch_size)
 
+        curriculum_sampler = CurriculumSampler(train_ds) if args.curriculum else None
+
         def make_loaders(batch_size: int):
             pin     = device.type == "cuda"
             persist = args.persistent_workers and args.num_workers > 0
             tl = torch.utils.data.DataLoader(
-                train_ds, batch_size=batch_size, shuffle=True, drop_last=True,
+                train_ds,
+                batch_size=batch_size,
+                shuffle=curriculum_sampler is None,
+                sampler=curriculum_sampler,
+                drop_last=True,
                 num_workers=args.num_workers, pin_memory=pin,
                 persistent_workers=persist,
             )
@@ -1293,12 +2836,37 @@ def main():
 
         # -- Re-create model from scratch for this fold --
         model = UrbanFlowSTGNN(
-            static_dim=X_static.shape[1],
+            static_dim=X_static_cpu.shape[1],
             dynamic_dim=len(dyn_cols),
             hidden_dim=args.hidden,
             seq_len=args.seq_len,
             use_gat=args.use_gat,
+            hierarchical=args.hierarchical,
         ).to(device)
+
+        if args.pretrained_from:
+            pretrain_root = REPO_ROOT / "model_training" / "weights" / args.pretrained_from
+            pretrain_ptr = pretrain_root / "latest_model.txt"
+            pretrain_path = pretrain_root / "best_model.pt"
+            if pretrain_ptr.exists():
+                candidate = pretrain_root / pretrain_ptr.read_text(encoding="utf-8").strip()
+                if candidate.exists():
+                    pretrain_path = candidate
+            if pretrain_path.exists():
+                pretrained_state = torch.load(pretrain_path, map_location=device)
+                if isinstance(pretrained_state, dict) and "model_state" in pretrained_state:
+                    pretrained_state = pretrained_state["model_state"]
+                model.load_state_dict(pretrained_state, strict=False)
+                print(f"OK Loaded pre-trained weights from: {args.pretrained_from}", flush=True)
+            else:
+                print(f"WARN Pre-trained weights not found at {pretrain_path}, training from scratch.", flush=True)
+
+        if args.freeze_spatial_layers > 0:
+            for i, block in enumerate(model.spatial_blocks):
+                if i < args.freeze_spatial_layers:
+                    for param in block.parameters():
+                        param.requires_grad = False
+            print(f"Froze first {args.freeze_spatial_layers} spatial blocks for fine-tuning.", flush=True)
 
         # Exclude biases and LayerNorm parameters from weight decay
         decay_params = []
@@ -1310,6 +2878,7 @@ def main():
                 no_decay_params.append(param)
             else:
                 decay_params.append(param)
+        no_decay_params.extend([param for param in criterion.parameters() if param.requires_grad])
         optimizer = AdamW([
             {"params": decay_params, "weight_decay": 1e-4},
             {"params": no_decay_params, "weight_decay": 0.0},
@@ -1326,6 +2895,14 @@ def main():
             lr_lambda=lambda ep: min(1.0, (ep + 1) / warmup_epochs),
         )
         amp_scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
+        early_stopper = EarlyStopping(
+            patience=args.early_stop_patience,
+            min_delta=args.early_stop_min_delta,
+        )
+        swa_start_epoch = args.swa_start_epoch or max(1, int(np.ceil(args.epochs * 0.8)))
+        is_final_fold = fold_idx == (len(splits) - 1)
+        swa_model = AveragedModel(model).to(device) if is_final_fold else None
+        swa_scheduler = SWALR(optimizer, swa_lr=0.001) if is_final_fold else None
 
         best_f1      = 0.0
         stale_epochs = 0
@@ -1350,6 +2927,8 @@ def main():
                     amp_scaler.load_state_dict(ckpt["scaler_state"])
                 best_f1      = float(ckpt.get("best_f1", 0.0))
                 stale_epochs = int(ckpt.get("stale_epochs", 0))
+                early_stopper.best_f1 = best_f1
+                early_stopper.counter = stale_epochs
                 start_epoch  = min(int(ckpt.get("epoch", 0)) + 1, args.epochs)
                 print(
                     f"   ? Loaded {cp_path.name}; resuming at epoch {start_epoch}",
@@ -1377,6 +2956,13 @@ def main():
             runtime_state["batch_size"] = current_batch_size
             runtime_state["best_f1"]    = best_f1
             runtime_state["stale_epochs"] = stale_epochs
+            if curriculum_sampler is not None:
+                curriculum_sampler.set_epoch(epoch)
+            if args.freeze_spatial_layers > 0 and epoch == 6:
+                for block in model.spatial_blocks:
+                    for param in block.parameters():
+                        param.requires_grad = True
+                print("Unfroze all spatial layers after epoch 5.", flush=True)
 
             while True:  # retry loop for CUDA OOM
                 t0 = time.time()
@@ -1389,11 +2975,13 @@ def main():
                     train_loss = train_epoch(
                         model, train_loader, criterion, optimizer,
                         X_static, edge_index, edge_attr, device,
+                        elevation=elevation_tensor,
                         scaler=amp_scaler, amp_enabled=amp_enabled,
                         fold_idx=fold_idx + 1, epoch_idx=epoch,
                         total_epochs=args.epochs,
                         log_every_batches=args.log_every_batches,
                         progress_callback=record_progress,
+                        grad_accum_steps=args.grad_accum_steps,
                     )
                     # Step warmup scheduler during warmup phase, then plateau scheduler
                     if epoch <= warmup_epochs:
@@ -1402,6 +2990,7 @@ def main():
                     val_metrics = eval_epoch(
                         model, val_loader, criterion,
                         X_static, edge_index, edge_attr, device,
+                        elevation=elevation_tensor,
                         amp_enabled=amp_enabled,
                         fold_idx=fold_idx + 1, epoch_idx=epoch,
                         total_epochs=args.epochs,
@@ -1472,14 +3061,25 @@ def main():
                 "loss":    f"{train_loss:.4f}",
                 "f1@0.5":  f"{val_metrics['f1_at_0_5']:.4f}",
             })
-            # -- Step ReduceLROnPlateau after warmup --
-            if epoch > warmup_epochs:
-                scheduler.step(val_metrics["f1_at_0_5"])
+            if args.use_wandb and WANDB_AVAILABLE and wandb_run is not None:
+                wandb.log({
+                    "epoch": epoch,
+                    "train_loss": train_loss,
+                    "val_loss": val_metrics["loss"],
+                    "val_f1": val_metrics["best_f1"],
+                    "val_auc_pr": val_metrics["auc_pr"],
+                    "lr": optimizer.param_groups[0]["lr"],
+                })
 
-            # -- Early stopping: compare against f1_at_0_5 (honest metric) --
-            improved = val_metrics["f1_at_0_5"] > (best_f1 + args.early_stop_min_delta)
+            if is_final_fold and swa_model is not None and swa_scheduler is not None and epoch >= swa_start_epoch:
+                swa_model.update_parameters(model)
+                swa_scheduler.step()
+            elif epoch > warmup_epochs:
+                scheduler.step(val_metrics["best_f1"])
+
+            improved = val_metrics["best_f1"] > (best_f1 + args.early_stop_min_delta)
             if improved:
-                best_f1      = val_metrics["f1_at_0_5"]
+                best_f1      = val_metrics["best_f1"]
                 stale_epochs = 0
             else:
                 stale_epochs += 1
@@ -1505,9 +3105,10 @@ def main():
                 }, cp_path)
 
                 # Track the globally best (fold, epoch) for final model export.
-                if val_metrics["f1_at_0_5"] > best_fold_f1:
-                    best_fold_f1               = val_metrics["f1_at_0_5"]
+                if val_metrics["best_f1"] > best_fold_f1:
+                    best_fold_f1               = val_metrics["best_f1"]
                     best_fold_checkpoint_path  = cp_path
+                    best_fold_meta = {"fold": fold_idx + 1, "epoch": epoch}
 
             state = {
                 "run_id":            run_id,
@@ -1541,10 +3142,10 @@ def main():
                 "checkpoint_path":  str(cp_path) if cp_path else None,
             })
 
-            if stale_epochs >= args.early_stop_patience:
+            if early_stopper.step(val_metrics["best_f1"]):
                 print(
                     f"   [Fold {fold_idx + 1}] Early stopping after "
-                    f"{stale_epochs} stale epochs; best f1@0.5={best_f1:.4f}",
+                    f"{stale_epochs} stale epochs; best val_f1={best_f1:.4f}",
                     flush=True,
                 )
                 append_jsonl(runtime_log_path, {
@@ -1556,6 +3157,7 @@ def main():
                     "best_f1":      best_f1,
                     "stale_epochs": stale_epochs,
                     "patience":     args.early_stop_patience,
+                    "message":      f"Early stopping triggered at epoch {epoch}",
                 })
                 break
 
@@ -1587,6 +3189,13 @@ def main():
             "train_years": train_years,
             "val_years":   val_years,
         })
+        if is_final_fold and swa_model is not None and epoch >= swa_start_epoch:
+            try:
+                update_bn(train_loader, swa_model, device=device)
+            except TypeError:
+                update_bn(train_loader, swa_model)
+            swa_export_path = exp_dir / "swa_model.pt"
+            torch.save(swa_model.state_dict(), swa_export_path)
         saved_state  = load_resume_state(resume_state_path)
         resume_epoch = 1
 
@@ -1605,21 +3214,43 @@ def main():
     # -------------- Export Artifacts (Step 61) ------------------
     print("\n?? Exporting artifacts...", flush=True)
     exp_dir.mkdir(parents=True, exist_ok=True)
+    weights_dir = REPO_ROOT / "model_training" / "weights" / city
+    weights_dir.mkdir(parents=True, exist_ok=True)
 
     # Export the best epoch from the best CV fold as the serving model.
     # This avoids saving the last fold's weights (which may not be the best).
     if best_fold_checkpoint_path and best_fold_checkpoint_path.exists():
         best_ckpt = torch.load(best_fold_checkpoint_path, map_location="cpu", weights_only=True)
+        version = f"model_v{best_fold_meta['fold']}_{best_fold_meta['epoch']:03d}.pt"
+        versioned_path = exp_dir / version
+        torch.save(best_ckpt["model_state"], versioned_path)
         torch.save(best_ckpt["model_state"], exp_dir / "model.pt")
+        torch.save(best_ckpt["model_state"], exp_dir / "best_model.pt")
         shutil.copy2(best_fold_checkpoint_path, exp_dir / "best_fold_checkpoint.pt")
+        shutil.copy2(versioned_path, weights_dir / version)
+        shutil.copy2(versioned_path, weights_dir / "best_model.pt")
+        (exp_dir / "latest_model.txt").write_text(version, encoding="utf-8")
+        (weights_dir / "latest_model.txt").write_text(version, encoding="utf-8")
         print(
             f"   Best checkpoint: {best_fold_checkpoint_path.name} "
             f"(f1@0.5={best_fold_f1:.4f})",
             flush=True,
         )
+        if args.push_s3:
+            push_to_s3(exp_dir / "best_model.pt", city, run_id)
     else:
         # Fallback: no improved epoch was recorded (e.g. smoke run).
+        fallback_version = f"model_v0_{args.epochs:03d}.pt"
         torch.save(model.state_dict(), exp_dir / "model.pt")
+        torch.save(model.state_dict(), exp_dir / "best_model.pt")
+        torch.save(model.state_dict(), exp_dir / fallback_version)
+        torch.save(model.state_dict(), weights_dir / "best_model.pt")
+        torch.save(model.state_dict(), weights_dir / fallback_version)
+        (exp_dir / "latest_model.txt").write_text(fallback_version, encoding="utf-8")
+        (weights_dir / "latest_model.txt").write_text(fallback_version, encoding="utf-8")
+
+    if swa_export_path and swa_export_path.exists():
+        shutil.copy2(swa_export_path, weights_dir / "swa_model.pt")
 
     with open(exp_dir / "metrics.json", "w") as f:
         json.dump(all_metrics, f, indent=2, default=str)
@@ -1627,10 +3258,14 @@ def main():
     cfg_snap = vars(args).copy()
     cfg_snap["run_id"]       = run_id
     cfg_snap["feature_cols"] = feat_cols
+    cfg_snap["static_dim"]   = X_static_cpu.shape[1]
+    cfg_snap["dynamic_dim"]  = len(dyn_cols)
+    cfg_snap["dynamic_feature_cols"] = dyn_cols
     cfg_snap["num_hexes"]    = len(hex_ids)
     cfg_snap["device"]       = str(device)
     with open(exp_dir / "config_snapshot.yaml", "w") as f:
         yaml.dump(cfg_snap, f)
+    shutil.copy2(exp_dir / "config_snapshot.yaml", weights_dir / "config_snapshot.yaml")
 
     save_resume_state(resume_state_path, {
         "run_id":            run_id,
@@ -1653,6 +3288,8 @@ def main():
         "exp_dir":    str(exp_dir),
         "num_folds":  len(all_metrics),
     })
+    if wandb_run is not None:
+        wandb.finish()
 
     print(f"? Artifacts saved to: {exp_dir}", flush=True)
     print("? Training complete.", flush=True)

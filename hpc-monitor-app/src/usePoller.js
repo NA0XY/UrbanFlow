@@ -1,15 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
+import EventSource from 'react-native-sse';
 
-import { fetchMetrics } from './api';
+import { buildMetricsStreamUrl, fetchHealth } from './api';
 
-export default function usePoller(url, intervalMs = 5000) {
+export default function usePoller(url, token = '') {
   const [data, setData] = useState(null);
   const [previousData, setPreviousData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [failCount, setFailCount] = useState(0);
   const [lastSuccessAt, setLastSuccessAt] = useState(null);
-  const intervalRef = useRef(null);
   const latestDataRef = useRef(null);
 
   useEffect(() => {
@@ -28,48 +28,64 @@ export default function usePoller(url, intervalMs = 5000) {
     }
 
     let cancelled = false;
+    let source = null;
 
-    const poll = async (isInitial = false) => {
-      if (isInitial) {
-        setLoading(true);
-      }
-
+    const connect = async () => {
+      setLoading(true);
       try {
-        const nextData = await fetchMetrics(url);
+        await fetchHealth(url);
         if (cancelled) {
           return;
         }
-        setPreviousData(latestDataRef.current);
-        setData(nextData);
-        setError(null);
-        setFailCount(0);
-        setLastSuccessAt(Date.now());
-      } catch (err) {
-        if (cancelled) {
-          return;
-        }
-        setError(err);
-        setFailCount((count) => count + 1);
-      } finally {
-        if (!cancelled && isInitial) {
+
+        source = new EventSource(buildMetricsStreamUrl(url, token), {
+          pollingInterval: 0,
+        });
+
+        source.addEventListener('message', (event) => {
+          if (cancelled) {
+            return;
+          }
+          try {
+            const nextData = JSON.parse(event.data);
+            setPreviousData(latestDataRef.current);
+            setData(nextData);
+            setError(null);
+            setFailCount(0);
+            setLastSuccessAt(Date.now());
+            setLoading(false);
+          } catch (parseError) {
+            setError(parseError);
+          }
+        });
+
+        source.addEventListener('error', (streamError) => {
+          if (cancelled) {
+            return;
+          }
+          setError(streamError);
+          setFailCount((count) => count + 1);
           setLoading(false);
+        });
+      } catch (healthError) {
+        if (cancelled) {
+          return;
         }
+        setError(healthError);
+        setFailCount((count) => count + 1);
+        setLoading(false);
       }
     };
 
-    poll(true);
-    intervalRef.current = setInterval(() => {
-      poll(false);
-    }, intervalMs);
+    connect();
 
     return () => {
       cancelled = true;
-      if (intervalRef.current) {
-        clearInterval(intervalRef.current);
-        intervalRef.current = null;
+      if (source) {
+        source.close();
       }
     };
-  }, [url, intervalMs]);
+  }, [url, token]);
 
   return {
     data,
@@ -78,6 +94,6 @@ export default function usePoller(url, intervalMs = 5000) {
     error,
     failCount,
     lastSuccessAt,
-    offline: !!url && failCount >= 3
+    offline: !!url && failCount >= 1,
   };
 }

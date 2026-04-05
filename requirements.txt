@@ -22,4 +22,14 @@ dateparser
 fiona
 captum
 earthengine-api
-pydeck
+pydeck
+
+redis
+
+boto3
+
+scikit-learn
+
+joblib
+
+pyngrok
