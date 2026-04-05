@@ -710,19 +710,7 @@ def compute_base_curve_numbers(static_df: pd.DataFrame) -> pd.Series:
     return pd.Series(values, index=static_df.index, dtype=float)
 
 
-TEMPORAL_FEATURE_CACHE_VERSION = "runoff_clip150_log1p_v2"
-RUNOFF_DEPTH_CAP_MM = 150.0
-
-
-def stabilize_runoff_depth_mm(runoff_values: np.ndarray) -> np.ndarray:
-    """
-    Compress the long-tailed runoff feature before caching/scaling so a few
-    hydrologic extremes do not dominate the temporal z-score.
-    """
-    runoff = np.asarray(runoff_values, dtype=np.float32)
-    runoff = np.where(np.isfinite(runoff), runoff, 0.0)
-    runoff = np.clip(runoff, 0.0, RUNOFF_DEPTH_CAP_MM)
-    return np.log1p(runoff).astype(np.float32, copy=False)
+TEMPORAL_FEATURE_CACHE_VERSION = "drop_runoff_depth_v3"
 
 
 def compute_cn_runoff_from_arrays(
@@ -780,7 +768,7 @@ def build_year_feature_matrices(
     rain_matrix = np.zeros((T, N), dtype=np.float32)
     api_matrix = np.zeros((T, N), dtype=np.float32)
     if rain_col is None or rain_col not in dynamic_df.columns:
-        cn_matrix, runoff_matrix = compute_cn_runoff_from_arrays(
+        cn_matrix, _ = compute_cn_runoff_from_arrays(
             rain_matrix,
             api_matrix,
             base_curve_numbers,
@@ -789,7 +777,6 @@ def build_year_feature_matrices(
             "rain": rain_matrix,
             "api": api_matrix,
             "cn_dynamic": cn_matrix,
-            "runoff_depth_mm": runoff_matrix,
         }
 
     frame = dynamic_df.copy()
@@ -827,17 +814,15 @@ def build_year_feature_matrices(
         rain_matrix[:, valid_hex] = node_rain[:, hex_node_codes[valid_hex]]
         api_matrix[:, valid_hex] = node_api[:, hex_node_codes[valid_hex]]
 
-    cn_matrix, runoff_matrix = compute_cn_runoff_from_arrays(
+    cn_matrix, _ = compute_cn_runoff_from_arrays(
         rain_matrix,
         api_matrix,
         base_curve_numbers,
     )
-    runoff_matrix = stabilize_runoff_depth_mm(runoff_matrix)
     return {
         "rain": rain_matrix,
         "api": api_matrix,
         "cn_dynamic": cn_matrix,
-        "runoff_depth_mm": runoff_matrix,
     }
 
 
@@ -1083,7 +1068,7 @@ def get_dynamic_feature_columns(data_dir: Path, city: str) -> list[str]:
     ]
     extra_cols = []
     if infer_rainfall_column(base_cols):
-        extra_cols.extend(["api", "cn_dynamic", "runoff_depth_mm"])
+        extra_cols.extend(["api", "cn_dynamic"])
     return list(dict.fromkeys(base_cols + extra_cols))
 
 
@@ -1286,7 +1271,7 @@ def build_year_temporal_cache(
         mapping_df = load_hex_weather_mapping(data_dir, city, hex_ids)
     base_curve_numbers = static_payload["base_curve_numbers"].detach().cpu().numpy().astype(np.float32)
     value_cols = get_dynamic_feature_columns(data_dir, city)
-    base_cols = [col for col in value_cols if col not in {"cn_dynamic", "runoff_depth_mm"}]
+    base_cols = [col for col in value_cols if col != "cn_dynamic"]
     rain_col = infer_rainfall_column(value_cols)
     value_to_idx = {col: idx for idx, col in enumerate(value_cols)}
     timestamps = load_hazard_timestamps(data_dir, city, source, [year])
@@ -1368,7 +1353,7 @@ def build_year_temporal_cache(
     )
     year_ts_codes = ts_index.get_indexer(year_timestamps)
     valid_year_ts = year_ts_codes >= 0
-    for col in ("cn_dynamic", "runoff_depth_mm"):
+    for col in ("cn_dynamic",):
         if col not in value_to_idx:
             continue
         hydro_values = hydrology[col].astype(np.float64)
