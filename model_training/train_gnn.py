@@ -2089,7 +2089,9 @@ class FloodWindowDataset(torch.utils.data.Dataset):
                 t = candidate_t
 
         x_window = self.dynamic[t - self.seq_len : t].clone()  # (seq_len, N, D)
-        y = self.labels[t].clone()                             # (N,)
+        # Keep label dtype stable across plain and augmented samples so
+        # DataLoader collation never mixes uint8 labels with float mixup labels.
+        y = self.labels[t].clone().to(torch.float32)           # (N,)
 
         if self.augment and self.window_is_flood[idx]:
             if self.rain_indices:
@@ -2100,7 +2102,7 @@ class FloodWindowDataset(torch.utils.data.Dataset):
                 mix_idx = random.choice(self.positive_indices)
                 mix_t = self.valid_t[mix_idx]
                 mix_x = self.dynamic[mix_t - self.seq_len : mix_t]
-                mix_y = self.labels[mix_t]
+                mix_y = self.labels[mix_t].to(torch.float32)
                 lam = np.random.beta(0.4, 0.4)
                 x_window = (lam * x_window) + ((1.0 - lam) * mix_x)
                 y = (lam * y) + ((1.0 - lam) * mix_y)
