@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import subprocess
 import secrets
 import signal
 import socket
@@ -14,7 +15,7 @@ from typing import Optional
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request, Security
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pyngrok import ngrok
 
@@ -28,6 +29,12 @@ def parse_args():
     parser.add_argument("--file", required=True, help="Path to resume_state.json or training_runtime_log.jsonl")
     parser.add_argument("--port", type=int, default=8000, help="Port to bind the FastAPI server to")
     parser.add_argument("--ngrok-token", dest="ngrok_token", default=None, help="Ngrok authtoken")
+    parser.add_argument(
+        "--drive-root",
+        dest="drive_root",
+        default=os.environ.get("MONITOR_DRIVE_ROOT", "gdrive:UrbanFlow_Data/data/experiments/model_outputs"),
+        help="rclone remote root for offloaded visualization artifacts",
+    )
     return parser.parse_args()
 
 
@@ -151,6 +158,102 @@ def build_epoch_results(epoch_events):
             "timestamp": event.get("timestamp"),
         })
     return results
+
+
+def derive_exp_dir(metrics_path: Path, payload: dict) -> Optional[Path]:
+    exp_dir = payload.get("exp_dir")
+    if exp_dir:
+        return Path(exp_dir).expanduser().resolve()
+
+    checkpoint_path = payload.get("checkpoint_path")
+    if checkpoint_path:
+        cp = Path(checkpoint_path).expanduser()
+        if cp.parent.name == "checkpoints":
+            return cp.parent.parent.resolve()
+
+    for event in reversed(payload.get("epoch_results", [])):
+        cp = event.get("checkpoint_path")
+        if not cp:
+            continue
+        cp_path = Path(cp).expanduser()
+        if cp_path.parent.name == "checkpoints":
+            return cp_path.parent.parent.resolve()
+    return None
+
+
+def derive_model_output_relative(exp_dir: Path) -> Optional[Path]:
+    parts = list(exp_dir.parts)
+    if "model_outputs" not in parts:
+        return None
+    idx = parts.index("model_outputs")
+    tail = parts[idx + 1 :]
+    return Path(*tail) if tail else Path()
+
+
+def build_artifact_url(base_url: str, token: str, rel_path: Path) -> str:
+    token_q = f"&token={token}" if token else ""
+    return f"{base_url.rstrip('/')}/artifact?rel={rel_path.as_posix()}{token_q}"
+
+
+def attach_epoch_visualizations(
+    metrics_path: Path,
+    payload: dict,
+    *,
+    base_url: str,
+    token: str,
+    drive_root: Optional[str],
+):
+    exp_dir = derive_exp_dir(metrics_path, payload)
+    if exp_dir is None:
+        return payload
+
+    model_output_rel = derive_model_output_relative(exp_dir)
+    drive_prefix = (drive_root or "").rstrip("/")
+    epoch_results = payload.get("epoch_results", [])
+    enriched = []
+    for item in epoch_results:
+        epoch = item.get("epoch")
+        if epoch is None:
+            enriched.append(item)
+            continue
+        try:
+            epoch_num = int(epoch)
+        except (TypeError, ValueError):
+            enriched.append(item)
+            continue
+
+        graph_rel = Path("visualizations") / f"gnn_spatial_epoch_{epoch_num:03d}.png"
+        map_rel = Path("visualizations") / f"h3_flood_map_epoch_{epoch_num:03d}.html"
+        graph_local = exp_dir / graph_rel
+        map_local = exp_dir / map_rel
+
+        graph_drive = None
+        map_drive = None
+        if model_output_rel is not None and drive_prefix:
+            graph_drive = f"{drive_prefix}/{(model_output_rel / graph_rel).as_posix()}"
+            map_drive = f"{drive_prefix}/{(model_output_rel / map_rel).as_posix()}"
+
+        enriched.append(
+            {
+                **item,
+                "artifacts": {
+                    "graph_png": {
+                        "rel_path": graph_rel.as_posix(),
+                        "local_exists": graph_local.exists(),
+                        "url": build_artifact_url(base_url, token, graph_rel),
+                        "drive_path": graph_drive,
+                    },
+                    "h3_map_html": {
+                        "rel_path": map_rel.as_posix(),
+                        "local_exists": map_local.exists(),
+                        "url": build_artifact_url(base_url, token, map_rel),
+                        "drive_path": map_drive,
+                    },
+                },
+            }
+        )
+
+    return {**payload, "epoch_results": enriched}
 
 
 def build_recent_events(runtime_records, limit=18):
@@ -289,6 +392,17 @@ def read_metrics_file(path: Path):
         return {}, True
 
 
+def read_rclone_artifact(remote_path: str) -> bytes:
+    proc = subprocess.run(
+        ["rclone", "cat", remote_path],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise FileNotFoundError(remote_path)
+    return proc.stdout
+
+
 def print_box(message: str):
     width = max(len(message) + 4, 38)
     print("+" + ("-" * width) + "+", flush=True)
@@ -316,12 +430,13 @@ def verify_token(
     return provided
 
 
-def create_app(metrics_file: Path, port: int, ngrok_token: Optional[str]):
+def create_app(metrics_file: Path, port: int, ngrok_token: Optional[str], drive_root: Optional[str]):
     app = FastAPI(title="HPC Monitor API")
     app.state.metrics_file = metrics_file
     app.state.port = port
     app.state.ngrok_token = ngrok_token
     app.state.ngrok_tunnel = None
+    app.state.drive_root = drive_root
 
     app.add_middleware(
         CORSMiddleware,
@@ -365,9 +480,15 @@ def create_app(metrics_file: Path, port: int, ngrok_token: Optional[str]):
         return {"status": "ok"}
 
     @app.get("/metrics")
-    def metrics(token: str = Depends(verify_token)):
-        _ = token
+    def metrics(request: Request, token: str = Depends(verify_token)):
         payload, file_found = read_metrics_file(app.state.metrics_file)
+        payload = attach_epoch_visualizations(
+            app.state.metrics_file,
+            payload,
+            base_url=str(request.base_url).rstrip("/"),
+            token=token,
+            drive_root=app.state.drive_root,
+        )
         return {
             **payload,
             "server_time": utc_now_iso(),
@@ -375,13 +496,19 @@ def create_app(metrics_file: Path, port: int, ngrok_token: Optional[str]):
         }
 
     @app.get("/metrics/stream")
-    async def metrics_stream(token: str = Depends(verify_token)):
-        _ = token
+    async def metrics_stream(request: Request, token: str = Depends(verify_token)):
 
         async def event_generator():
             last_payload = None
             while True:
                 payload, file_found = read_metrics_file(app.state.metrics_file)
+                payload = attach_epoch_visualizations(
+                    app.state.metrics_file,
+                    payload,
+                    base_url=str(request.base_url).rstrip("/"),
+                    token=token,
+                    drive_root=app.state.drive_root,
+                )
                 if payload != last_payload:
                     last_payload = payload
                     data = {**payload, "server_time": utc_now_iso(), "file_found": file_found}
@@ -393,6 +520,47 @@ def create_app(metrics_file: Path, port: int, ngrok_token: Optional[str]):
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    @app.get("/artifact")
+    def artifact(rel: str, token: str = Depends(verify_token)):
+        _ = token
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            raise HTTPException(status_code=400, detail="Invalid artifact path")
+
+        payload, file_found = read_metrics_file(app.state.metrics_file)
+        if not file_found:
+            raise HTTPException(status_code=404, detail="Metrics file not found")
+
+        exp_dir = derive_exp_dir(app.state.metrics_file, payload)
+        if exp_dir is None:
+            raise HTTPException(status_code=404, detail="Experiment directory unavailable")
+
+        local_path = (exp_dir / rel_path).resolve()
+        try:
+            local_path.relative_to(exp_dir.resolve())
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Artifact path escapes experiment directory")
+
+        if local_path.exists() and local_path.is_file():
+            return FileResponse(local_path)
+
+        model_output_rel = derive_model_output_relative(exp_dir)
+        if model_output_rel is None or not app.state.drive_root:
+            raise HTTPException(status_code=404, detail="Artifact not found locally")
+
+        remote_path = f"{app.state.drive_root.rstrip('/')}/{(model_output_rel / rel_path).as_posix()}"
+        try:
+            blob = read_rclone_artifact(remote_path)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Artifact not found in drive offload")
+
+        media_type = "application/octet-stream"
+        if local_path.suffix.lower() == ".png":
+            media_type = "image/png"
+        elif local_path.suffix.lower() == ".html":
+            media_type = "text/html; charset=utf-8"
+        return StreamingResponse(iter([blob]), media_type=media_type)
 
     return app
 
@@ -415,7 +583,12 @@ def main():
     metrics_file = Path(args.file).expanduser().resolve()
 
     register_signal_handlers()
-    app = create_app(metrics_file=metrics_file, port=args.port, ngrok_token=ngrok_token)
+    app = create_app(
+        metrics_file=metrics_file,
+        port=args.port,
+        ngrok_token=ngrok_token,
+        drive_root=args.drive_root,
+    )
 
     try:
         uvicorn.run(app, host="0.0.0.0", port=args.port)
