@@ -60,7 +60,17 @@ MAX_RESIDUAL_MM = 500.0
 
 # Flood label threshold — 95th percentile of residual_water column
 FLOOD_PERCENTILE = 0.95
-DEFAULT_MAX_WORKERS = max(1, min(2, os.cpu_count() or 1))
+
+
+def get_available_cpu_count() -> int:
+    """Respect CPU affinity on shared Linux hosts and fall back safely elsewhere."""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
+DEFAULT_MAX_WORKERS = get_available_cpu_count()
 
 
 # ──────────────── SCS-CN physics ────────────────
@@ -604,7 +614,7 @@ def main():
     parser.add_argument("--decay", type=float, default=DEFAULT_DECAY_LAMBDA,
                         help="Residual water decay factor λ (default 0.75)")
     parser.add_argument("--workers", type=int, default=DEFAULT_MAX_WORKERS,
-                        help="Number of parallel year workers (default: min(2, CPU count))")
+                        help="Number of parallel year workers (default: available CPU cores)")
     args = parser.parse_args()
 
     city = args.city.lower()

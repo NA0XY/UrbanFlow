@@ -63,6 +63,14 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def get_available_cpu_count() -> int:
+    """Respect CPU affinity on shared Linux hosts and fall back safely elsewhere."""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
 def _summarize_feature_tensor(
     tensor: Optional[torch.Tensor],
     *,
@@ -2413,8 +2421,8 @@ def main():
     parser.add_argument("--seq_len",      type=int,   default=6)
     parser.add_argument("--hidden",       type=int,   default=128)
     parser.add_argument("--use_gat",      action="store_true")
-    parser.add_argument("--num_workers",  type=int,   default=4,
-                        help="DataLoader worker count; set 0 for debugging")
+    parser.add_argument("--num_workers",  type=int,   default=get_available_cpu_count(),
+                        help="DataLoader worker count; defaults to available CPU cores, set 0 for debugging")
     parser.add_argument("--persistent_workers", action="store_true",
                         help="Keep DataLoader workers alive across epochs for speed")
     parser.add_argument("--no_amp",       action="store_true",
