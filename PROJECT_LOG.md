@@ -1666,3 +1666,57 @@
     - Printed both values again in the notebook summary after the subprocess finishes so mismatches are visible immediately in the notebook output.
 - **Impact:** HPC validation runs now make the active temporal cache version and runoff cap explicit, which should make stale-code or wrong-branch debugging much faster.
 - **Timestamp:** April 5, 2026
+
+---
+## Step 116: Remove Cached Runoff Depth from Dynamic Training Features
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** Even after adding a capped `log1p` transform, validation audits showed that `runoff_depth_mm` was still dominating the scaled dynamic tensors while the underlying rainfall, API, and CN channels remained comparatively well-behaved.
+- **Fixes Applied:**
+    - Updated `model_training/train_gnn.py` to remove `runoff_depth_mm` from the cached yearly dynamic feature set while retaining `precipitation_mm`, `api`, `soil_moisture`, and `cn_dynamic`.
+    - Bumped the temporal cache version to `drop_runoff_depth_v3` so existing yearly caches are invalidated automatically when the feature layout changes.
+    - Kept hydrologic CN-related computation available where needed, but stopped carrying the unstable derived runoff channel into downstream cached tensors and scaling diagnostics.
+- **Impact:** The yearly cache layout is now simpler and less prone to pathological scaling, which should make validation and training focus on the more stable hydrometeorological signals.
+- **Timestamp:** April 7, 2026
+
+---
+## Step 117: Make Validation Cache Prep Tolerate Optional Runoff Cap Metadata
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** Once `runoff_depth_mm` and its cap constant were removed from the cached feature pipeline, the validation notebook still tried to hard-import `RUNOFF_DEPTH_CAP_MM`, causing cache-check runs to fail before any rebuild could start.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Validation_Server.ipynb` so the cache-check subprocess imports `model_training.train_gnn` once and reads `TEMPORAL_FEATURE_CACHE_VERSION` / `RUNOFF_DEPTH_CAP_MM` via `getattr(...)`.
+    - Preserved the version-and-cap reporting in notebook logs and the saved cache manifest while allowing `RUNOFF_DEPTH_CAP_MM` to be absent.
+    - Kept the rest of the validation cache-check flow unchanged so the notebook still verifies, selectively rebuilds, and then audits in the same order.
+- **Impact:** Validation cache prep is now resilient to future feature-pipeline cleanups and no longer breaks just because a previously logged optional constant has been removed.
+- **Timestamp:** April 7, 2026
+
+---
+## Step 118: Use Affinity-Aware CPU Defaults Across Training and Extraction
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The HPC environment exposed far more CPU cores than the old hardcoded defaults used by hazard extraction and training workers, which left available server capacity underutilized when the notebooks or scripts did not pass an explicit worker count.
+- **Fixes Applied:**
+    - Added an affinity-aware available-core helper in the Python pipeline so Linux jobs can respect `os.sched_getaffinity(0)` instead of relying only on `os.cpu_count()`.
+    - Updated `data_pipeline/hazard_engine.py` and `model_training/train_gnn.py` defaults to derive worker counts from the available CPU allotment instead of older low fixed values.
+    - Refreshed `UrbanFlow_Training_Server.ipynb`, `UrbanFlow_Extraction_Colab.ipynb`, and `UrbanFlow_Colab_Master.ipynb` so they explicitly pass through detected CPU worker counts when launching extraction or training subprocesses.
+- **Impact:** Notebook and script launches now align better with the cores actually allocated to the job environment, making CPU-bound preparation stages easier to scale intentionally.
+- **Timestamp:** April 7, 2026
+
+---
+## Step 119: Parallelize Year-Cache Rebuilds in Controlled Small Batches
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** Rebuilding all stale yearly caches at once created too many idle Python workers and wasted memory, while rebuilding fully serially underused the server. The validation prep step needed a smaller, predictable middle ground.
+- **Fixes Applied:**
+    - Extended `UrbanFlow_Validation_Server.ipynb` with `YEAR_CACHE_REBUILD_BATCH_SIZE` and `YEAR_CACHE_REBUILD_WORKERS` controls so cache refreshes can be chunked and parallelized intentionally.
+    - Reworked the cache-prep subprocess in the validation notebook to rebuild years batch-by-batch and to run a limited number of per-year cache builds concurrently inside each batch.
+    - Added explicit notebook/subprocess logging for batch size, worker count, batch membership, and per-year completion so runtime behavior is obvious during long HPC rebuilds.
+- **Impact:** Year-cache refreshes can now use a few cores at a time without recreating the earlier “too many idle workers” problem, making the rebuild stage more stable on memory-constrained servers.
+- **Timestamp:** April 7, 2026
+
+---
+## Step 120: Raise Validation Rebuild Parallelism to Four-at-a-Time
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** After confirming that small-batch rebuilds were much healthier on the HPC server, the next step was to modestly increase throughput without returning to the earlier uncontrolled full-core fanout.
+- **Fixes Applied:**
+    - Updated `UrbanFlow_Validation_Server.ipynb` defaults to `YEAR_CACHE_REBUILD_BATCH_SIZE = 4` and `YEAR_CACHE_REBUILD_WORKERS = 4`.
+    - Kept the same batched rebuild flow and logging so the notebook still makes it clear how many years and workers are active at a time.
+- **Impact:** Validation cache prep should now make better use of the server while staying bounded enough to avoid the memory-heavy many-worker pattern seen in earlier runs.
+- **Timestamp:** April 7, 2026
