@@ -2928,7 +2928,7 @@ def main():
                     checkpoints_dir, fold_idx, max_epoch=resume_epoch
                 )
             if cp_path and cp_path.exists():
-                ckpt = torch.load(cp_path, map_location=device, weights_only=True)
+                ckpt = torch.load(cp_path, map_location=device, weights_only=False)
                 model.load_state_dict(ckpt["model_state"])
                 optimizer.load_state_dict(ckpt["optimizer_state"])
                 scheduler.load_state_dict(ckpt["scheduler_state"])
@@ -3231,7 +3231,7 @@ def main():
     # Export the best epoch from the best CV fold as the serving model.
     # This avoids saving the last fold's weights (which may not be the best).
     if best_fold_checkpoint_path and best_fold_checkpoint_path.exists():
-        best_ckpt = torch.load(best_fold_checkpoint_path, map_location="cpu", weights_only=True)
+        best_ckpt = torch.load(best_fold_checkpoint_path, map_location="cpu", weights_only=False)
         version = f"model_v{best_fold_meta['fold']}_{best_fold_meta['epoch']:03d}.pt"
         versioned_path = exp_dir / version
         torch.save(best_ckpt["model_state"], versioned_path)
