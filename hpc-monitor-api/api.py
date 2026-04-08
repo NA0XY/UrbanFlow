@@ -147,6 +147,7 @@ def build_epoch_results(epoch_events):
     results = []
     for event in epoch_events:
         results.append({
+            "fold": event.get("fold"),
             "epoch": event.get("epoch"),
             "train_loss": to_number_or_none(event.get("train_loss")),
             "val_loss": to_number_or_none(event.get("val_loss")),
@@ -212,18 +213,21 @@ def attach_epoch_visualizations(
     epoch_results = payload.get("epoch_results", [])
     enriched = []
     for item in epoch_results:
+        fold = item.get("fold")
         epoch = item.get("epoch")
-        if epoch is None:
+        if epoch is None or fold is None:
             enriched.append(item)
             continue
         try:
+            fold_num = int(fold)
             epoch_num = int(epoch)
         except (TypeError, ValueError):
             enriched.append(item)
             continue
 
-        graph_rel = Path("visualizations") / f"gnn_spatial_epoch_{epoch_num:03d}.png"
-        map_rel = Path("visualizations") / f"h3_flood_map_epoch_{epoch_num:03d}.html"
+        fold_rel = Path("visualizations") / f"fold_{fold_num:02d}"
+        graph_rel = fold_rel / f"gnn_spatial_epoch_{epoch_num:03d}.png"
+        map_rel = fold_rel / f"h3_flood_map_epoch_{epoch_num:03d}.html"
         graph_local = exp_dir / graph_rel
         map_local = exp_dir / map_rel
 

@@ -2296,7 +2296,8 @@ def eval_epoch(
         if batch_idx == 1 and exp_dir is not None:
             try:
                 sample_probs = preds["flood_prob"].reshape(x_dyn.size(0), x_static.size(0))[0]
-                viz_dir      = Path(exp_dir) / "visualizations"
+                fold_label = f"fold_{int(fold_idx):02d}" if fold_idx is not None else "fold_unknown"
+                viz_dir = Path(exp_dir) / "visualizations" / fold_label
                 save_gnn_spatial_graph(edge_index, sample_probs, epoch_idx, str(viz_dir), hex_ids=hex_ids)
             except Exception as exc:
                 print(f"    ??  Could not generate graph viz: {exc}", flush=True)
