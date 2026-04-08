@@ -63,6 +63,14 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def get_available_cpu_count() -> int:
+    """Respect CPU affinity on shared Linux hosts and fall back safely elsewhere."""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
 def _summarize_feature_tensor(
     tensor: Optional[torch.Tensor],
     *,
@@ -2081,7 +2089,9 @@ class FloodWindowDataset(torch.utils.data.Dataset):
                 t = candidate_t
 
         x_window = self.dynamic[t - self.seq_len : t].clone()  # (seq_len, N, D)
-        y = self.labels[t].clone()                             # (N,)
+        # Keep label dtype stable across plain and augmented samples so
+        # DataLoader collation never mixes uint8 labels with float mixup labels.
+        y = self.labels[t].clone().to(torch.float32)           # (N,)
 
         if self.augment and self.window_is_flood[idx]:
             if self.rain_indices:
@@ -2092,7 +2102,7 @@ class FloodWindowDataset(torch.utils.data.Dataset):
                 mix_idx = random.choice(self.positive_indices)
                 mix_t = self.valid_t[mix_idx]
                 mix_x = self.dynamic[mix_t - self.seq_len : mix_t]
-                mix_y = self.labels[mix_t]
+                mix_y = self.labels[mix_t].to(torch.float32)
                 lam = np.random.beta(0.4, 0.4)
                 x_window = (lam * x_window) + ((1.0 - lam) * mix_x)
                 y = (lam * y) + ((1.0 - lam) * mix_y)
@@ -2286,7 +2296,8 @@ def eval_epoch(
         if batch_idx == 1 and exp_dir is not None:
             try:
                 sample_probs = preds["flood_prob"].reshape(x_dyn.size(0), x_static.size(0))[0]
-                viz_dir      = Path(exp_dir) / "visualizations"
+                fold_label = f"fold_{int(fold_idx):02d}" if fold_idx is not None else "fold_unknown"
+                viz_dir = Path(exp_dir) / "visualizations" / fold_label
                 save_gnn_spatial_graph(edge_index, sample_probs, epoch_idx, str(viz_dir), hex_ids=hex_ids)
             except Exception as exc:
                 print(f"    ??  Could not generate graph viz: {exc}", flush=True)
@@ -2413,8 +2424,8 @@ def main():
     parser.add_argument("--seq_len",      type=int,   default=6)
     parser.add_argument("--hidden",       type=int,   default=128)
     parser.add_argument("--use_gat",      action="store_true")
-    parser.add_argument("--num_workers",  type=int,   default=4,
-                        help="DataLoader worker count; set 0 for debugging")
+    parser.add_argument("--num_workers",  type=int,   default=get_available_cpu_count(),
+                        help="DataLoader worker count; defaults to available CPU cores, set 0 for debugging")
     parser.add_argument("--persistent_workers", action="store_true",
                         help="Keep DataLoader workers alive across epochs for speed")
     parser.add_argument("--no_amp",       action="store_true",
@@ -2917,7 +2928,7 @@ def main():
                     checkpoints_dir, fold_idx, max_epoch=resume_epoch
                 )
             if cp_path and cp_path.exists():
-                ckpt = torch.load(cp_path, map_location=device, weights_only=True)
+                ckpt = torch.load(cp_path, map_location=device, weights_only=False)
                 model.load_state_dict(ckpt["model_state"])
                 optimizer.load_state_dict(ckpt["optimizer_state"])
                 scheduler.load_state_dict(ckpt["scheduler_state"])
@@ -3220,7 +3231,7 @@ def main():
     # Export the best epoch from the best CV fold as the serving model.
     # This avoids saving the last fold's weights (which may not be the best).
     if best_fold_checkpoint_path and best_fold_checkpoint_path.exists():
-        best_ckpt = torch.load(best_fold_checkpoint_path, map_location="cpu", weights_only=True)
+        best_ckpt = torch.load(best_fold_checkpoint_path, map_location="cpu", weights_only=False)
         version = f"model_v{best_fold_meta['fold']}_{best_fold_meta['epoch']:03d}.pt"
         versioned_path = exp_dir / version
         torch.save(best_ckpt["model_state"], versioned_path)

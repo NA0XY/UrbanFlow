@@ -417,16 +417,10 @@ class UrbanFlowSTGNN(nn.Module):
         hazard_mm = self.head_hazard(node_hidden_flat).squeeze(-1)
         risk_score = self.head_risk(node_hidden_flat).squeeze(-1)
 
-        if batch is None:
-            if batched:
-                batch = torch.arange(
-                    batch_size,
-                    dtype=torch.long,
-                    device=node_hidden_flat.device,
-                ).repeat_interleave(num_nodes)
-            else:
-                batch = torch.zeros(num_nodes, dtype=torch.long, device=node_hidden_flat.device)
-        graph_total = self.head_graph(global_add_pool(node_hidden_flat.float(), batch)).squeeze(-1)
+        if batched:
+            graph_total = flood_prob.reshape(batch_size, num_nodes).sum(dim=1)
+        else:
+            graph_total = flood_prob.reshape(1, num_nodes).sum(dim=1)
 
         return {
             "flood_logits": flood_logits.float(),
