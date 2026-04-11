@@ -1,0 +1,141 @@
+# Edge Deployment Guide
+
+This guide describes the production web deployment path for UrbanFlow:
+
+- Cloudflare Pages for the React/Vite frontend
+- Cloudflare Workers for the public API gateway
+- Cloudflare D1 for saved map metadata and optional rate-limit tracking
+- Cloudflare R2 for model artifacts, yearly tensor caches, and saved map snapshots
+- Hugging Face Docker Space for private FastAPI inference
+
+## Architecture
+
+Request flow:
+
+1. Frontend calls the Cloudflare Worker.
+2. Worker validates input, rate limits, and injects the Hugging Face bearer secret.
+3. Worker proxies the request to the Hugging Face Space.
+4. Hugging Face loads model artifacts from R2 and runs inference.
+5. Worker returns the prediction response or a `202 waking_up` cold-start response.
+
+## 1. Frontend (Cloudflare Pages)
+
+Workspace: [frontend](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/frontend)
+
+Required environment variables:
+
+- `VITE_WORKER_API_BASE`
+- `VITE_MAPBOX_TOKEN`
+
+Build command:
+
+```bash
+cd frontend
+npm install
+npm run build
+```
+
+Deploy the `dist/` output to Cloudflare Pages.
+
+## 2. Cloudflare Worker
+
+Workspace: [cloudflare-worker](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/cloudflare-worker)
+
+Required bindings and secrets:
+
+- D1 database bound as `DB`
+- R2 bucket bound as `ARTIFACTS`
+- `HF_SECRET_TOKEN`
+- `HF_BASE_URL`
+- `ALLOWED_ORIGIN`
+- optional tuning values in `wrangler.toml`
+
+Local development:
+
+```bash
+cd cloudflare-worker
+npm install
+copy .dev.vars.example .dev.vars
+npm run dev
+```
+
+Create the D1 schema:
+
+```bash
+npx wrangler d1 migrations apply urbanflow-db
+```
+
+Deploy:
+
+```bash
+npm run deploy
+```
+
+## 3. Hugging Face Inference Space
+
+Workspace: [hf-inference](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/hf-inference)
+
+Required secrets:
+
+- `HF_SECRET_TOKEN`
+- `R2_ACCESS_KEY_ID`
+- `R2_SECRET_ACCESS_KEY`
+- `R2_BUCKET_NAME`
+- `R2_ENDPOINT_URL`
+- optional `MODEL_PREFIX`, `CACHE_PREFIX`, `DEFAULT_CITY`
+
+Expected artifact layout in R2:
+
+- `models/<city>/best_model.pt`
+- `models/<city>/config_snapshot.yaml`
+- `yearly-cache/<city>/<city>_static_graph.pt`
+- `yearly-cache/<city>/<city>_dynamic_<year>.pt`
+
+Local container test:
+
+```bash
+docker build -f hf-inference/Dockerfile -t urbanflow-hf .
+docker run --env-file hf-inference/.env.example -p 7860:7860 urbanflow-hf
+```
+
+## 4. Cloudflare R2 Layout
+
+Recommended prefixes:
+
+- `models/<city>/...`
+- `yearly-cache/<city>/...`
+- `saved-maps/<city>/<year>/<uuid>.json.gz`
+
+Saved map metadata goes to D1; payload blobs go to R2 only.
+
+## 5. Cold Start Behavior
+
+The Worker normalizes Hugging Face warmup responses:
+
+- upstream `503`, `504`, or warmup `429`
+- become Worker `202`
+- response payload:
+
+```json
+{
+  "status": "waking_up",
+  "retry_in": 5000
+}
+```
+
+The frontend should keep polling through the Worker only.
+
+## 6. First Deploy Checklist
+
+1. Upload the model artifacts and yearly caches to R2.
+2. Create the D1 database and apply the Worker migration.
+3. Set Worker secrets and R2 bindings.
+4. Set Hugging Face Space secrets for R2 and the shared bearer token.
+5. Deploy the Worker.
+6. Deploy the frontend with the Worker URL and Mapbox token.
+7. Verify:
+   - Worker `/health`
+   - HF `/health`
+   - cold-start `202` loop
+   - successful prediction response
+   - save-map flow to R2 + D1

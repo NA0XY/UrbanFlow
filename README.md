@@ -25,6 +25,16 @@ Unlike traditional hydrological models that rely on computationally expensive Pa
 
 The system is currently centered on **Bengaluru**, with pipeline support for Mumbai, Chennai, Delhi, and Hyderabad.
 
+Production web serving now uses a Cloudflare edge architecture:
+
+- Cloudflare Pages for the frontend
+- Cloudflare Worker as the only public API
+- Cloudflare D1 for saved-map metadata
+- Cloudflare R2 for model artifacts, yearly tensor caches, and saved snapshots
+- Hugging Face Docker Space for private FastAPI inference
+
+Deployment guide: [EDGE_DEPLOYMENT.md](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/docs/EDGE_DEPLOYMENT.md)
+
 ---
 
 ## Architecture
@@ -69,16 +79,23 @@ The full end-to-end flow:
 | GNN Architecture | GCNConv / GATv2Conv, GRU, LayerNorm |
 | Geospatial | H3, GeoPandas, Shapely, OSMnx, Rasterio |
 | Weather Sources | Open-Meteo API, NASA IMERG (via GEE) |
-| Backend | FastAPI, Uvicorn, Redis |
-| Frontend | React 19, Vite, Leaflet, React-Leaflet |
+| Public API Edge | Cloudflare Workers, Hono.js, D1, R2 |
+| Inference Runtime | FastAPI, Uvicorn, PyTorch |
+| Frontend | React 19, Vite, Deck.gl, Mapbox, GSAP |
 | Mobile Monitor | Expo (React Native), Victory Native charts |
 | Data Format | Parquet (PyArrow), GeoJSON |
-| Infrastructure | Docker Compose, DVC |
+| Infrastructure | Cloudflare Pages, Cloudflare Workers, Hugging Face Docker Spaces, DVC |
 | Notebooks | Google Colab (data extraction + training) |
 
 ---
 
 ## Repository Layout
+
+The code block below still shows the legacy local stack. The production web stack now also includes:
+
+- [cloudflare-worker](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/cloudflare-worker) for the Hono Worker API gateway
+- [hf-inference](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/hf-inference) for the Hugging Face FastAPI inference service
+- [frontend](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/frontend) as the Cloudflare Pages app using Deck.gl + Mapbox
 
 ```
 UrbanFlow/
@@ -213,7 +230,7 @@ The `hazard_engine.py` generates physics-grounded flood labels:
 
 ## Quick Start
 
-### Docker (recommended)
+### Docker (legacy local stack)
 
 ```bash
 docker-compose up
@@ -223,7 +240,7 @@ docker-compose up
 - Backend API: http://localhost:8000
 - Redis: localhost:6379
 
-### Manual Setup
+### Manual Setup (legacy local backend + frontend)
 
 ```bash
 # Install dependencies
@@ -234,6 +251,19 @@ uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --reload
 
 # Run frontend
 cd frontend && npm install && npm run dev
+```
+
+### Production Web Workspaces
+
+```bash
+# Frontend (Cloudflare Pages)
+cd frontend && npm install && npm run build
+
+# Cloudflare Worker
+cd cloudflare-worker && npm install && npm run typecheck
+
+# Hugging Face inference service
+python -m compileall hf-inference/hf_inference
 ```
 
 ### Training
@@ -313,13 +343,12 @@ Checkpoints are saved to `_resume_<run_name>/checkpoints/` and include model wei
 
 ## Environment Variables
 
-Copy `.env.example` and fill in:
+Service-specific templates:
 
 ```bash
-REDIS_HOST=redis
-ADMIN_TOKEN=your-secret-token
-URBANFLOW_S3_BUCKET=your-bucket   # optional, for S3 model weight sync
-URBANFLOW_LABEL_DIR=./runtime_labels
+frontend/.env.example
+cloudflare-worker/.dev.vars.example
+hf-inference/.env.example
 ```
 
 ---
@@ -327,6 +356,7 @@ URBANFLOW_LABEL_DIR=./runtime_labels
 ## Documentation
 
 - [Project Guide](docs/PROJECT_GUIDE.md) — detailed operational reference
+- [Edge Deployment Guide](docs/EDGE_DEPLOYMENT.md) — Pages + Worker + R2 + HF Space rollout
 - [Project Log](PROJECT_LOG.md) — development diary and architectural decisions
 - [Architecture Overview](docs/exports/ARCHITECTURE_OVERVIEW.txt) — system layers and data flow
 
