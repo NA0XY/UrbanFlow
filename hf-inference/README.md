@@ -20,3 +20,11 @@ Required environment variables:
 - `MODEL_PREFIX` (defaults to `models`)
 - `CACHE_PREFIX` (defaults to `yearly-cache`)
 - `DEFAULT_CITY` (defaults to `bengaluru`)
+- `HF_SKIP_ARTIFACT_WARMUP` (optional test/dev override; set to `1` to skip startup artifact warmup)
+
+Local tests:
+
+```bash
+pip install -r hf-inference/requirements-dev.txt
+PYTHONPATH=hf-inference:. HF_SECRET_TOKEN=test-secret HF_SKIP_ARTIFACT_WARMUP=1 pytest hf-inference/tests
+```

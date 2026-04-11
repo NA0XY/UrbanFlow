@@ -20,6 +20,11 @@ from .config import get_supported_cities
 from .state import runtime_state
 
 
+def load_torch_artifact(path: Path, *, weights_only: bool = False) -> Any:
+    # R2 artifacts are written by our training pipeline; CPU mapping keeps Spaces portable.
+    return torch.load(path, map_location=torch.device("cpu"), weights_only=weights_only)
+
+
 class InferenceRuntime:
     def __init__(self, store: ArtifactStore) -> None:
         self.store = store
@@ -56,13 +61,13 @@ class InferenceRuntime:
         model_path, config_path, static_path = self._download_model_bundle(city)
         snapshot = self._load_snapshot(config_path)
         model = self._build_model(snapshot)
-        weights = torch.load(model_path, map_location=torch.device("cpu"))
+        weights = load_torch_artifact(model_path, weights_only=False)
         if isinstance(weights, dict) and "model_state" in weights:
             weights = weights["model_state"]
         model.load_state_dict(weights, strict=False)
         model.eval()
 
-        static_payload = torch.load(static_path, map_location=torch.device("cpu"), weights_only=False)
+        static_payload = load_torch_artifact(static_path, weights_only=False)
         runtime_state.model = model
         runtime_state.model_snapshot = snapshot
         runtime_state.static_payloads[city] = static_payload
@@ -76,7 +81,7 @@ class InferenceRuntime:
         year_path = runtime_state.local_cache_dir / city / f"{city}_dynamic_{year}.pt"
         if not year_path.exists():
             self.store.download(self.store.cache_key(city, f"{city}_dynamic_{year}.pt"), year_path)
-        payload = torch.load(year_path, map_location=torch.device("cpu"), weights_only=False)
+        payload = load_torch_artifact(year_path, weights_only=False)
         runtime_state.year_payloads[cache_key] = payload
         runtime_state.loaded_years_by_city.setdefault(city, set()).add(year)
         return payload
