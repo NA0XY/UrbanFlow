@@ -16,6 +16,7 @@ if str(REPO_ROOT) not in sys.path:
 from model_training.models import UrbanFlowSTGNN  # noqa: E402
 
 from .artifact_store import ArtifactStore
+from .config import get_supported_cities
 from .state import runtime_state
 
 
@@ -94,6 +95,9 @@ class InferenceRuntime:
     def predict(self, city: str, year: int, target_timestamp: str) -> list[dict[str, float | str]]:
         if runtime_state.status != "ready" or runtime_state.model is None:
             raise HTTPException(status_code=503, detail="Model loading")
+
+        if city not in get_supported_cities():
+            raise HTTPException(status_code=400, detail=f"Unsupported city '{city}'")
 
         static_payload = runtime_state.static_payloads.get(city)
         if static_payload is None:

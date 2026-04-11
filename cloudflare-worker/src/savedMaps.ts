@@ -31,12 +31,12 @@ export async function saveMapArtifact(
     targetTimestamp: string;
     avgRisk: number;
     rows: PredictionRow[];
-  }
+  },
+  options: { artifactPrefix: string }
 ) {
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
-  const prefix = env.SAVE_ARTIFACT_PREFIX || 'saved-maps';
-  const artifactKey = `${prefix}/${input.city}/${input.year}/${id}.json.gz`;
+  const artifactKey = `${options.artifactPrefix}/${input.city}/${input.year}/${id}.json.gz`;
   const compressed = await gzipJson(input.rows);
 
   await env.ARTIFACTS.put(artifactKey, compressed, {

@@ -19,10 +19,10 @@ const INSERT_SQL = `
 export async function enforceRateLimit(
   env: Env,
   actorKey: string,
-  routeKey: string
+  routeKey: string,
+  options: { limit: number; windowSeconds: number }
 ): Promise<{ allowed: boolean; remaining: number; resetAt: number }> {
-  const limit = Number(env.PREDICT_RATE_LIMIT || '5');
-  const windowSeconds = Number(env.PREDICT_RATE_WINDOW_SECONDS || '60');
+  const { limit, windowSeconds } = options;
   const nowSeconds = Math.floor(Date.now() / 1000);
   const windowStart = nowSeconds - windowSeconds;
 

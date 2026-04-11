@@ -1,19 +1,19 @@
 from __future__ import annotations
 
 import asyncio
-import os
 
 from fastapi import Depends, FastAPI
 
 from .artifact_store import ArtifactStore
 from .auth import verify_bearer_token
+from .config import get_default_city
 from .schemas import HealthResponse, PredictRequest
 from .service import InferenceRuntime
 from .state import runtime_state
 
 app = FastAPI(title="UrbanFlow Hugging Face Inference")
 
-runtime_state.default_city = os.environ.get("DEFAULT_CITY", "bengaluru")
+runtime_state.default_city = get_default_city()
 store = ArtifactStore()
 runtime = InferenceRuntime(store)
 

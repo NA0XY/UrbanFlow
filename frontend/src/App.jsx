@@ -8,46 +8,20 @@ import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import { RadialBarChart, RadialBar, PolarAngleAxis, ResponsiveContainer } from 'recharts';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cellToLatLng } from 'h3-js';
+import platformConfig from './config/platformConfig';
 import './App.css';
 
 gsap.registerPlugin(ScrollTrigger);
 
-const API_BASE = import.meta.env.VITE_WORKER_API_BASE ?? 'http://localhost:8787';
-const MAPBOX_TOKEN = import.meta.env.VITE_MAPBOX_TOKEN ?? '';
+const API_BASE = platformConfig.apiBase;
+const MAPBOX_TOKEN = platformConfig.mapboxToken;
 
-const CITY = 'bengaluru';
-const YEAR = 2024;
-const BASE_DATE = '2024-08-15';
+const CITY = platformConfig.defaultCity;
+const YEAR = platformConfig.defaultYear;
+const BASE_DATE = platformConfig.defaultBaseDate;
 
-const STATUS_STEPS = [
-  'Connecting to R2 Storage',
-  'Downloading Model Weights',
-  'Loading Graph Tensors',
-  'Ready',
-];
-
-const TIMELINE_ITEMS = [
-  {
-    icon: '☁️',
-    title: 'Atmospheric Moisture',
-    copy: 'We stage moisture transport signals before the storm cell fully matures.',
-  },
-  {
-    icon: '🌧️',
-    title: 'Precipitation Event',
-    copy: 'High-resolution rainfall intensities are aligned onto the H3 lattice hour by hour.',
-  },
-  {
-    icon: '🌊',
-    title: 'Surface Runoff',
-    copy: 'Soil saturation and hydrologic memory reshape how rain becomes local surface stress.',
-  },
-  {
-    icon: '🧠',
-    title: 'Graph Neural Network',
-    copy: 'A GATv2 + GRU stack fuses topology and time before it emits flood intelligence.',
-  },
-];
+const STATUS_STEPS = platformConfig.coldStart.statusSteps;
+const TIMELINE_ITEMS = platformConfig.frontend.timelineItems;
 
 function buildTimestamp(hourIndex) {
   const hh = String(hourIndex).padStart(2, '0');
@@ -111,8 +85,8 @@ function buildAmbientPoints() {
     const ring = index % 10;
     return {
       position: [
-        77.15 + Math.cos(angle) * (0.2 + ring * 0.012),
-        12.97 + Math.sin(angle) * (0.18 + ring * 0.01),
+        platformConfig.map.heroLongitude + Math.cos(angle) * (0.2 + ring * 0.012),
+        platformConfig.map.heroLatitude + Math.sin(angle) * (0.18 + ring * 0.01),
       ],
       radius: 650 + ring * 60,
     };
@@ -122,8 +96,8 @@ function buildAmbientPoints() {
 function usePredictionController(targetHour) {
   const [rows, setRows] = useState([]);
   const [status, setStatus] = useState('idle');
-  const [retryIn, setRetryIn] = useState(5000);
-  const [countdown, setCountdown] = useState(28);
+  const [retryIn, setRetryIn] = useState(platformConfig.coldStart.retryInMs);
+  const [countdown, setCountdown] = useState(platformConfig.coldStart.defaultEstimatedTimeSeconds);
   const pollRef = useRef(null);
   const countdownRef = useRef(null);
 
@@ -155,13 +129,13 @@ function usePredictionController(targetHour) {
       if (response.status === 202) {
         const body = await response.json();
         setStatus('waking');
-        setRetryIn(body.retry_in ?? 5000);
-        setCountdown(Math.max(Math.ceil((body.estimated_time ?? 30)), 5));
+        setRetryIn(body.retry_in ?? platformConfig.coldStart.retryInMs);
+        setCountdown(Math.max(Math.ceil(body.estimated_time ?? platformConfig.coldStart.defaultEstimatedTimeSeconds), 5));
         stopPolling();
         countdownRef.current = setInterval(() => {
           setCountdown((value) => Math.max(value - 1, 0));
         }, 1000);
-        pollRef.current = setTimeout(fetchPrediction, body.retry_in ?? 5000);
+        pollRef.current = setTimeout(fetchPrediction, body.retry_in ?? platformConfig.coldStart.retryInMs);
         return;
       }
 
@@ -217,7 +191,7 @@ function HeroSection({ onExplore }) {
   return (
     <section className="hero-shell" ref={heroRef}>
       <div className="hero-card">
-        <p className="eyebrow">Bengaluru · Real-time ST-GNN · H3 Resolution 9</p>
+        <p className="eyebrow">{platformConfig.frontend.heroEyebrow}</p>
         <h1 className="hero-title">{splitHeadline('Urban Flood Intelligence')}</h1>
         <p className="hero-subline">
           Cloud-native flood intelligence orchestrated across Cloudflare Edge and a private Hugging Face inference engine.
@@ -296,7 +270,16 @@ function ScrollStory() {
 }
 
 function ColdStartOverlay({ status, countdown }) {
-  const activeIndex = status === 'waking' ? Math.min(STATUS_STEPS.length - 1, Math.floor((28 - countdown) / 7)) : -1;
+  const statusStepSeconds = Math.max(
+    Math.ceil(platformConfig.coldStart.defaultEstimatedTimeSeconds / STATUS_STEPS.length),
+    1
+  );
+  const activeIndex = status === 'waking'
+    ? Math.min(
+        STATUS_STEPS.length - 1,
+        Math.floor((platformConfig.coldStart.defaultEstimatedTimeSeconds - countdown) / statusStepSeconds)
+      )
+    : -1;
 
   return (
     <AnimatePresence>
@@ -377,11 +360,11 @@ function Dashboard({ rows, targetHour, setTargetHour, onSave, status }) {
           controller
           useDevicePixels={1.5}
           initialViewState={{
-            longitude: 77.5946,
-            latitude: 12.9716,
-            zoom: 11,
-            pitch: 45,
-            bearing: -12,
+            longitude: platformConfig.map.centerLongitude,
+            latitude: platformConfig.map.centerLatitude,
+            zoom: platformConfig.map.dashboardZoom,
+            pitch: platformConfig.map.dashboardPitch,
+            bearing: platformConfig.map.dashboardBearing,
           }}
           layers={layers}
         >
@@ -393,7 +376,7 @@ function Dashboard({ rows, targetHour, setTargetHour, onSave, status }) {
         </DeckGL>
 
         <div className="weather-pill">
-          <span>🌧️ {weather.rain}mm/hr</span>
+          <span>Rain {weather.rain}mm/hr</span>
           <span>Soil Sat. {weather.soil}%</span>
           <span>CN {weather.cn}</span>
         </div>
@@ -430,7 +413,7 @@ function Dashboard({ rows, targetHour, setTargetHour, onSave, status }) {
               <span>Show AI Confidence</span>
               <input type="checkbox" checked={showConfidence} onChange={() => setShowConfidence((value) => !value)} />
             </label>
-            <div className="metadata-chip">ST-GNN · GATv2 · 9-hop radius · Updated {String(targetHour).padStart(2, '0')}:00 IST</div>
+            <div className="metadata-chip">ST-GNN - GATv2 - 9-hop radius - Updated {String(targetHour).padStart(2, '0')}:00 IST</div>
             <button className="save-button" type="button" onClick={onSave} disabled={status !== 'ready'}>
               Save Current Map
             </button>
@@ -468,7 +451,7 @@ function Dashboard({ rows, targetHour, setTargetHour, onSave, status }) {
 }
 
 function App() {
-  const [targetHour, setTargetHour] = useState(14);
+  const [targetHour, setTargetHour] = useState(platformConfig.defaultTargetHour);
   const [enteredDashboard, setEnteredDashboard] = useState(false);
   const [saveState, setSaveState] = useState('idle');
   const { rows, status, countdown } = usePredictionController(targetHour);
@@ -526,7 +509,13 @@ function App() {
         layers={globeLayers}
         views={new MapView({ repeat: true })}
         controller={false}
-        initialViewState={{ longitude: 77.5946, latitude: 12.9716, zoom: 7.2, pitch: 24, bearing: -14 }}
+        initialViewState={{
+          longitude: platformConfig.map.heroLongitude,
+          latitude: platformConfig.map.heroLatitude,
+          zoom: platformConfig.map.heroZoom,
+          pitch: platformConfig.map.heroPitch,
+          bearing: platformConfig.map.heroBearing,
+        }}
       />
       <HeroSection onExplore={handleExplore} />
       <ScrollStory />
@@ -534,7 +523,7 @@ function App() {
       <ColdStartOverlay status={status} countdown={countdown} />
       {enteredDashboard && saveState !== 'idle' ? (
         <div className={`toast toast-${saveState}`}>
-          {saveState === 'saving' ? 'Saving map snapshot…' : saveState === 'saved' ? 'Map snapshot saved.' : 'Unable to save snapshot.'}
+          {saveState === 'saving' ? 'Saving map snapshot...' : saveState === 'saved' ? 'Map snapshot saved.' : 'Unable to save snapshot.'}
         </div>
       ) : null}
     </div>

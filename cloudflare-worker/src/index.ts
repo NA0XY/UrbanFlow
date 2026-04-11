@@ -5,6 +5,7 @@ import { predictRequestSchema, saveMapSchema } from './validation';
 import { enforceRateLimit } from './rateLimit';
 import { proxyPrediction } from './hfClient';
 import { getSavedMap, getSavedMapArtifact, listSavedMaps, saveMapArtifact } from './savedMaps';
+import { getWorkerConfig } from './config';
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -20,14 +21,18 @@ app.use('*', async (c, next) => {
 });
 
 app.get('/health', (c) => {
+  const config = getWorkerConfig(c.env);
   return c.json({
     status: 'ok',
     service: 'urbanflow-api',
     inference_upstream: c.env.HF_BASE_URL,
+    default_city: config.defaultCity,
+    supported_cities: config.supportedCities,
   });
 });
 
 app.post('/api/predict', async (c) => {
+  const config = getWorkerConfig(c.env);
   const payload = await c.req.json().catch(() => null);
   const parsed = predictRequestSchema.safeParse(payload);
   if (!parsed.success) {
@@ -38,23 +43,36 @@ app.post('/api/predict', async (c) => {
     );
   }
 
+  if (!config.supportedCities.includes(parsed.data.city.toLowerCase())) {
+    return buildJsonResponse(
+      { error: `Unsupported city '${parsed.data.city}'`, supported_cities: config.supportedCities },
+      400,
+      c.env.ALLOWED_ORIGIN
+    );
+  }
+
   const actorKey = getClientKey(c.req.raw);
-  const rateResult = await enforceRateLimit(c.env, actorKey, 'predict');
+  const rateResult = await enforceRateLimit(c.env, actorKey, 'predict', {
+    limit: config.rateLimit,
+    windowSeconds: config.rateWindowSeconds,
+  });
   if (!rateResult.allowed) {
     return buildJsonResponse(
       {
         status: 'rate_limited',
-        retry_in: Number(c.env.PREDICT_RATE_WINDOW_SECONDS || '60') * 1000,
+        retry_in: config.rateWindowSeconds * 1000,
       },
       429,
       c.env.ALLOWED_ORIGIN
     );
   }
 
-  const result = await proxyPrediction(c.env, parsed.data);
+  const result = await proxyPrediction(c.env, parsed.data, {
+    estimatedWarmupSeconds: config.estimatedWarmupSeconds,
+  });
   if (result.kind === 'waking') {
     return buildJsonResponse(
-      { status: 'waking_up', retry_in: 5000, estimated_time: result.estimatedTime },
+      { status: 'waking_up', retry_in: config.retryInMs, estimated_time: result.estimatedTime },
       202,
       c.env.ALLOWED_ORIGIN
     );
@@ -72,6 +90,7 @@ app.post('/api/predict', async (c) => {
 });
 
 app.post('/api/maps', async (c) => {
+  const config = getWorkerConfig(c.env);
   const payload = await c.req.json().catch(() => null);
   const parsed = saveMapSchema.safeParse(payload);
   if (!parsed.success) {
@@ -89,7 +108,7 @@ app.post('/api/maps', async (c) => {
     targetTimestamp: parsed.data.target_timestamp,
     avgRisk: parsed.data.avg_risk,
     rows: parsed.data.prediction_rows,
-  });
+  }, { artifactPrefix: config.savedMapsPrefix });
 
   return buildJsonResponse(
     {

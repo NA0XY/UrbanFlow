@@ -7,7 +7,8 @@ export type HfProxyResult =
 
 export async function proxyPrediction(
   env: Env,
-  payload: { city: string; year: number; target_timestamp: string }
+  payload: { city: string; year: number; target_timestamp: string },
+  options: { estimatedWarmupSeconds: number }
 ): Promise<HfProxyResult> {
   const response = await fetch(`${env.HF_BASE_URL.replace(/\/$/, '')}/predict`, {
     method: 'POST',
@@ -24,7 +25,7 @@ export async function proxyPrediction(
   }
 
   if ([429, 503, 504].includes(response.status)) {
-    let estimatedTime = 30;
+    let estimatedTime = options.estimatedWarmupSeconds;
     try {
       const body = (await response.json()) as { estimated_time?: number };
       estimatedTime = body.estimated_time ?? estimatedTime;

@@ -5,12 +5,14 @@ from pathlib import Path
 
 import boto3
 
+from .config import get_storage_prefix
+
 
 class ArtifactStore:
     def __init__(self) -> None:
         self.bucket = os.environ["R2_BUCKET_NAME"]
-        self.model_prefix = os.environ.get("MODEL_PREFIX", "models")
-        self.cache_prefix = os.environ.get("CACHE_PREFIX", "yearly-cache")
+        self.model_prefix = get_storage_prefix("MODEL_PREFIX", "modelPrefix")
+        self.cache_prefix = get_storage_prefix("CACHE_PREFIX", "cachePrefix")
         self.client = boto3.client(
             "s3",
             endpoint_url=os.environ["R2_ENDPOINT_URL"],
