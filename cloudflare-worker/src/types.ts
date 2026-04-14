@@ -7,11 +7,12 @@ export type PredictionRow = {
 
 export type Env = {
   DB: D1Database;
-  ARTIFACTS: R2Bucket;
+  ARTIFACTS?: R2Bucket;
   ALLOWED_ORIGIN: string;
   DEFAULT_CITY: string;
   HF_BASE_URL: string;
   HF_SECRET_TOKEN: string;
+  HF_TIMEOUT_MS?: string;
   PREDICT_RATE_LIMIT: string;
   PREDICT_RETRY_IN_MS: string;
   PREDICT_RATE_WINDOW_SECONDS: string;

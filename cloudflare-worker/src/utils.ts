@@ -14,6 +14,42 @@ export function buildJsonResponse<T>(body: T, status = 200, origin?: string) {
   return new Response(JSON.stringify(body), { status, headers });
 }
 
+function wildcardToRegExp(pattern: string): RegExp {
+  const escaped = pattern
+    .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`, 'i');
+}
+
+export function resolveCorsOrigin(requestOrigin: string | undefined, allowedOriginConfig: string): string {
+  const allowed = allowedOriginConfig
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean);
+
+  if (!allowed.length) {
+    return '*';
+  }
+
+  const incoming = (requestOrigin ?? '').trim();
+  if (!incoming) {
+    return allowed[0];
+  }
+
+  if (allowed.includes('*')) {
+    return incoming;
+  }
+
+  const matches = allowed.some((rule) => {
+    if (rule.includes('*')) {
+      return wildcardToRegExp(rule).test(incoming);
+    }
+    return rule.toLowerCase() === incoming.toLowerCase();
+  });
+
+  return matches ? incoming : allowed[0];
+}
+
 export function getClientKey(request: Request): string {
   const cfConnectingIp = request.headers.get('CF-Connecting-IP');
   const xForwardedFor = request.headers.get('X-Forwarded-For');

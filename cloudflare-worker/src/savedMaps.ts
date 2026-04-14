@@ -34,6 +34,10 @@ export async function saveMapArtifact(
   },
   options: { artifactPrefix: string }
 ) {
+  if (!env.ARTIFACTS) {
+    throw new Error('R2 binding ARTIFACTS is not configured.');
+  }
+
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
   const artifactKey = `${options.artifactPrefix}/${input.city}/${input.year}/${id}.json.gz`;
@@ -85,5 +89,8 @@ export async function getSavedMap(env: Env, id: string): Promise<SaveMapRecord |
 }
 
 export async function getSavedMapArtifact(env: Env, artifactKey: string): Promise<R2ObjectBody | null> {
+  if (!env.ARTIFACTS) {
+    return null;
+  }
   return await env.ARTIFACTS.get(artifactKey);
 }

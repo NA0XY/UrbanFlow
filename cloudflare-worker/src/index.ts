@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import type { Env } from './types';
-import { buildJsonResponse, corsHeaders, getClientKey } from './utils';
+import { buildJsonResponse, corsHeaders, getClientKey, resolveCorsOrigin } from './utils';
 import { predictRequestSchema, saveMapSchema } from './validation';
 import { enforceRateLimit } from './rateLimit';
 import { proxyPrediction } from './hfClient';
@@ -10,7 +10,7 @@ import { getWorkerConfig } from './config';
 const app = new Hono<{ Bindings: Env }>();
 
 app.use('*', async (c, next) => {
-  const origin = c.env.ALLOWED_ORIGIN;
+  const origin = resolveCorsOrigin(c.req.header('Origin'), c.env.ALLOWED_ORIGIN);
   if (c.req.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: corsHeaders(origin) });
   }
@@ -69,6 +69,7 @@ app.post('/api/predict', async (c) => {
 
   const result = await proxyPrediction(c.env, parsed.data, {
     estimatedWarmupSeconds: config.estimatedWarmupSeconds,
+    requestTimeoutMs: config.hfTimeoutMs,
   });
   if (result.kind === 'waking') {
     return buildJsonResponse(
@@ -90,6 +91,14 @@ app.post('/api/predict', async (c) => {
 });
 
 app.post('/api/maps', async (c) => {
+  if (!c.env.ARTIFACTS) {
+    return buildJsonResponse(
+      { error: 'Saved maps are unavailable: R2 binding ARTIFACTS is not configured.' },
+      503,
+      c.env.ALLOWED_ORIGIN
+    );
+  }
+
   const config = getWorkerConfig(c.env);
   const payload = await c.req.json().catch(() => null);
   const parsed = saveMapSchema.safeParse(payload);
@@ -145,6 +154,14 @@ app.get('/api/maps/:id', async (c) => {
 });
 
 app.get('/api/maps/:id/artifact', async (c) => {
+  if (!c.env.ARTIFACTS) {
+    return buildJsonResponse(
+      { error: 'Artifacts are unavailable: R2 binding ARTIFACTS is not configured.' },
+      503,
+      c.env.ALLOWED_ORIGIN
+    );
+  }
+
   const record = await getSavedMap(c.env, c.req.param('id'));
   if (!record) {
     return buildJsonResponse({ error: 'Saved map not found' }, 404, c.env.ALLOWED_ORIGIN);
