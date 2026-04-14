@@ -5,8 +5,12 @@ This guide describes the production web deployment path for UrbanFlow:
 - Cloudflare Pages for the React/Vite frontend
 - Cloudflare Workers for the public API gateway
 - Cloudflare D1 for saved map metadata and optional rate-limit tracking
-- Cloudflare R2 for model artifacts, yearly tensor caches, and saved map snapshots
+- Hugging Face Dataset Hub for model artifacts and yearly tensor caches
+- Cloudflare R2 for optional saved map snapshots
 - Hugging Face Docker Space for private FastAPI inference
+
+For a quick secret-and-binding checklist, see `docs/R2_CREDENTIAL_CARDS.md`.
+For concrete Hugging Face Space secret values, see `docs/HF_SPACE_SECRETS_VALUES.md`.
 
 ## Architecture
 
@@ -44,10 +48,10 @@ Workspace: [cloudflare-worker](/D:/Code/Major%20Project/Geospatial-Urban-Flood-A
 Required bindings and secrets:
 
 - D1 database bound as `DB`
-- R2 bucket bound as `ARTIFACTS`
 - `HF_SECRET_TOKEN`
 - `HF_BASE_URL`
 - `ALLOWED_ORIGIN`
+- Optional: R2 bucket bound as `ARTIFACTS` (required only for `/api/maps` artifact storage)
 - optional tuning values in `wrangler.toml`
 
 Local development:
@@ -78,13 +82,11 @@ Workspace: [hf-inference](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analyt
 Required secrets:
 
 - `HF_SECRET_TOKEN`
-- `R2_ACCESS_KEY_ID`
-- `R2_SECRET_ACCESS_KEY`
-- `R2_BUCKET_NAME`
-- `R2_ENDPOINT_URL`
+- `HF_ARTIFACT_REPO_ID`
+- optional `HF_ARTIFACT_REPO_TYPE`, `HF_ARTIFACT_REVISION`, `HF_ARTIFACT_TOKEN`
 - optional `MODEL_PREFIX`, `CACHE_PREFIX`, `DEFAULT_CITY`
 
-Expected artifact layout in R2:
+Expected artifact layout in Hugging Face dataset repo:
 
 - `models/<city>/best_model.pt`
 - `models/<city>/config_snapshot.yaml`
@@ -98,9 +100,9 @@ docker build -f hf-inference/Dockerfile -t urbanflow-hf .
 docker run --env-file hf-inference/.env.example -p 7860:7860 urbanflow-hf
 ```
 
-## 4. Cloudflare R2 Layout
+## 4. Optional Cloudflare R2 Layout
 
-Recommended prefixes:
+Recommended prefix when using Worker saved maps:
 
 - `models/<city>/...`
 - `yearly-cache/<city>/...`
