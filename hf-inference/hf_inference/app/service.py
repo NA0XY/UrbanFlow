@@ -13,7 +13,11 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from model_training.models import UrbanFlowSTGNN  # noqa: E402
+try:
+    from model_training.models import UrbanFlowSTGNN  # noqa: E402
+except ModuleNotFoundError:
+    # Space deployments can run without the monorepo root; use bundled model defs.
+    from .model_defs import UrbanFlowSTGNN
 
 from .artifact_store import ArtifactStore
 from .config import get_supported_cities
@@ -117,7 +121,12 @@ class InferenceRuntime:
         edge_index = static_payload["edge_index"]
         edge_attr = static_payload.get("edge_attr")
         x_dynamic = year_payload["x_dynamic"].to(torch.float32)
-        window = x_dynamic[idx - seq_len:idx].unsqueeze(0)
+        window_raw = x_dynamic[idx - seq_len:idx]
+        if window_raw.dim() != 3:
+            raise HTTPException(status_code=500, detail=f"Unexpected x_dynamic window shape: {tuple(window_raw.shape)}")
+
+        # Model expects batched dynamic tensors shaped as (batch, nodes, seq, features).
+        window = window_raw.permute(1, 0, 2).unsqueeze(0)
 
         model = runtime_state.model
         with torch.no_grad():

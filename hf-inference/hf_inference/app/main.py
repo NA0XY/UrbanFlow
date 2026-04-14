@@ -4,10 +4,11 @@ import asyncio
 import os
 from typing import Protocol
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 
 from .auth import verify_bearer_token
-from .config import get_default_city
+from .config import get_default_city, get_default_estimated_time_seconds
 from .schemas import HealthResponse, PredictRequest
 from .state import runtime_state
 
@@ -70,10 +71,30 @@ async def health() -> HealthResponse:
 
 @app.post("/predict")
 async def predict(request: PredictRequest, _token: str = Depends(verify_bearer_token)):
-    rows = await asyncio.to_thread(
-        get_runtime().predict,
-        request.city.lower(),
-        request.year,
-        request.target_timestamp,
-    )
-    return rows
+    if runtime_state.status != "ready":
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": "Model loading",
+                "estimated_time": get_default_estimated_time_seconds(),
+            },
+        )
+
+    try:
+        rows = await asyncio.to_thread(
+            get_runtime().predict,
+            request.city.lower(),
+            request.year,
+            request.target_timestamp,
+        )
+        return rows
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        if isinstance(exc.detail, dict):
+            payload = {**exc.detail}
+        else:
+            payload = {"error": "Model loading"}
+        payload.setdefault("error", "Model loading")
+        payload.setdefault("estimated_time", get_default_estimated_time_seconds())
+        return JSONResponse(status_code=503, content=payload)

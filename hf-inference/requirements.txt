@@ -1,9 +1,8 @@
 fastapi==0.115.12
 uvicorn[standard]==0.34.2
-boto3==1.38.8
+huggingface_hub==0.33.5
 torch
-torch-geometric==2.8.0
+torch-geometric
 numpy
 pyyaml
 pydantic==2.11.3
-captum==0.7.0

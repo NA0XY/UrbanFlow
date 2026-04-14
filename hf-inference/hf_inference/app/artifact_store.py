@@ -1,29 +1,35 @@
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 
-import boto3
+from huggingface_hub import hf_hub_download
 
 from .config import get_storage_prefix
 
 
 class ArtifactStore:
     def __init__(self) -> None:
-        self.bucket = os.environ["R2_BUCKET_NAME"]
+        self.repo_id = os.environ["HF_ARTIFACT_REPO_ID"]
+        self.repo_type = os.environ.get("HF_ARTIFACT_REPO_TYPE", "dataset")
+        self.revision = os.environ.get("HF_ARTIFACT_REVISION")
+        self.token = os.environ.get("HF_ARTIFACT_TOKEN") or os.environ.get("HF_SECRET_TOKEN")
+        self.hub_cache_dir = Path(os.environ.get("HF_ARTIFACT_CACHE_DIR", "/tmp/urbanflow-hub-cache"))
         self.model_prefix = get_storage_prefix("MODEL_PREFIX", "modelPrefix")
         self.cache_prefix = get_storage_prefix("CACHE_PREFIX", "cachePrefix")
-        self.client = boto3.client(
-            "s3",
-            endpoint_url=os.environ["R2_ENDPOINT_URL"],
-            aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
-            aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
-            region_name=os.environ.get("R2_REGION", "auto"),
-        )
 
     def download(self, key: str, destination: Path) -> Path:
         destination.parent.mkdir(parents=True, exist_ok=True)
-        self.client.download_file(self.bucket, key, str(destination))
+        hub_path = hf_hub_download(
+            repo_id=self.repo_id,
+            filename=key,
+            repo_type=self.repo_type,
+            revision=self.revision,
+            token=self.token,
+            cache_dir=str(self.hub_cache_dir),
+        )
+        shutil.copy2(hub_path, destination)
         return destination
 
     def model_key(self, city: str, filename: str) -> str:
