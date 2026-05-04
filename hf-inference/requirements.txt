@@ -1,0 +1,8 @@
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+huggingface_hub==0.33.5
+torch
+torch-geometric
+numpy
+pyyaml
+pydantic==2.11.3

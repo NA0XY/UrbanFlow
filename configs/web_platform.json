@@ -1,0 +1,70 @@
+{
+  "defaultCity": "bengaluru",
+  "defaultYear": 2024,
+  "defaultBaseDate": "2024-08-15",
+  "defaultTargetHour": 14,
+  "supportedCities": [
+    "bengaluru",
+    "mumbai",
+    "chennai",
+    "delhi",
+    "hyderabad"
+  ],
+  "coldStart": {
+    "retryInMs": 5000,
+    "defaultEstimatedTimeSeconds": 30,
+    "statusSteps": [
+      "Connecting to R2 Storage",
+      "Downloading Model Weights",
+      "Loading Graph Tensors",
+      "Ready"
+    ]
+  },
+  "storage": {
+    "modelPrefix": "models",
+    "cachePrefix": "yearly-cache",
+    "savedMapsPrefix": "saved-maps"
+  },
+  "worker": {
+    "predictRateLimit": 5,
+    "predictRateWindowSeconds": 60,
+    "mapArtifactTtlSeconds": 86400
+  },
+  "map": {
+    "centerLongitude": 77.5946,
+    "centerLatitude": 12.9716,
+    "heroLongitude": 77.5946,
+    "heroLatitude": 12.9716,
+    "heroZoom": 7.2,
+    "heroPitch": 24,
+    "heroBearing": -14,
+    "dashboardZoom": 11,
+    "dashboardPitch": 45,
+    "dashboardBearing": -12
+  },
+  "frontend": {
+    "heroEyebrow": "Bengaluru · Real-time ST-GNN · H3 Resolution 9",
+    "timelineItems": [
+      {
+        "icon": "☁️",
+        "title": "Atmospheric Moisture",
+        "copy": "We stage moisture transport signals before the storm cell fully matures."
+      },
+      {
+        "icon": "🌧️",
+        "title": "Precipitation Event",
+        "copy": "High-resolution rainfall intensities are aligned onto the H3 lattice hour by hour."
+      },
+      {
+        "icon": "🌊",
+        "title": "Surface Runoff",
+        "copy": "Soil saturation and hydrologic memory reshape how rain becomes local surface stress."
+      },
+      {
+        "icon": "🧠",
+        "title": "Graph Neural Network",
+        "copy": "A graph encoder + GRU stack fuses topology and time before it emits flood intelligence."
+      }
+    ]
+  }
+}

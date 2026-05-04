@@ -1,0 +1,19 @@
+name = "urbanflow-api"
+main = "src/index.ts"
+compatibility_date = "2026-04-11"
+
+[vars]
+ALLOWED_ORIGIN = "http://localhost:5173,https://urbanflow-frontend.pages.dev,https://*.urbanflow-frontend.pages.dev"
+DEFAULT_CITY = "bengaluru"
+HF_BASE_URL = "https://na0xy-urbanflow-inference.hf.space"
+HF_TIMEOUT_MS = 30000
+PREDICT_RATE_LIMIT = 5
+PREDICT_RETRY_IN_MS = 5000
+PREDICT_RATE_WINDOW_SECONDS = 60
+SAVE_ARTIFACT_PREFIX = "saved-maps"
+MAP_ARTIFACT_TTL_SECONDS = 86400
+
+[[d1_databases]]
+binding = "DB"
+database_name = "urbanflow-db"
+database_id = "ad26f226-1f84-4f44-ae6a-7a562aaf7938"

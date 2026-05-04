@@ -4,7 +4,7 @@
 
 **Use Case:** Spatio-Temporal Graph Neural Network for Urban Flood Prediction  
 
-**Last Updated:** April 2, 2026
+**Last Updated:** April 15, 2026
 
 
 
@@ -1720,3 +1720,123 @@
     - Kept the same batched rebuild flow and logging so the notebook still makes it clear how many years and workers are active at a time.
 - **Impact:** Validation cache prep should now make better use of the server while staying bounded enough to avoid the memory-heavy many-worker pattern seen in earlier runs.
 - **Timestamp:** April 7, 2026
+
+---
+## Step 121: Scaffold the Cloudflare Edge Platform and Hugging Face Inference Service
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The web product needed to move beyond the earlier monolithic serving assumptions and adopt the target production split: Cloudflare Pages for UI, a Worker as the only public API boundary, and a private Hugging Face inference surface for heavy model execution.
+- **Fixes Applied:**
+    - Added a new `cloudflare-worker/` workspace with a Hono-based API entrypoint, request validation, rate limiting, saved-map persistence helpers, Hugging Face proxy client, and initial D1 migration scaffolding.
+    - Added a new `hf-inference/` workspace with FastAPI app wiring, auth checks, health/status modeling, artifact access helpers, and a prediction service skeleton designed for yearly modular cache loading.
+    - Expanded the web app scaffold in `frontend/` so the repo now has a dedicated edge-oriented frontend surface instead of relying on the older backend/UI assumptions alone.
+- **Impact:** UrbanFlow now has a clear production-oriented platform skeleton that separates UI, edge orchestration, and heavyweight inference into the right deployment surfaces.
+- **Timestamp:** April 11, 2026
+
+---
+## Step 122: Add Edge Deployment Runbooks and Refresh Platform Documentation
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** Once the new edge architecture existed in code, the repo needed deployment guidance that was specific to Cloudflare bindings, Worker secrets, Hugging Face runtime expectations, and the overall end-to-end flow.
+- **Fixes Applied:**
+    - Updated `README.md` to reflect the new edge-platform direction more clearly.
+    - Added `docs/EDGE_DEPLOYMENT.md` with deployment guidance for Pages, Workers, D1, R2, and the Hugging Face inference service.
+    - Refreshed `docs/PROJECT_GUIDE.md` so architectural guidance better matches the emerging production split.
+- **Impact:** The repo now documents not just how UrbanFlow is trained, but how the production web platform is expected to be deployed and operated.
+- **Timestamp:** April 11, 2026
+
+---
+## Step 123: Centralize Runtime Configuration for the Web Platform
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The frontend, Worker, and inference service were all beginning to accumulate repeated city defaults, timing values, prefixes, and deployment toggles, which would make cross-surface changes brittle very quickly.
+- **Fixes Applied:**
+    - Added `configs/web_platform.json` as a shared runtime configuration source for the web stack.
+    - Wired `cloudflare-worker/`, `frontend/`, and `hf-inference/` to read shared config-backed values instead of repeating the same literals in multiple places.
+    - Centralized defaults covering city metadata, supported cities, wake-up behavior, map coordinates, storage prefixes, and edge-facing runtime controls.
+- **Impact:** Platform behavior is now easier to reason about and safer to update because the main runtime knobs are defined once and consumed consistently across surfaces.
+- **Timestamp:** April 11, 2026
+
+---
+## Step 124: Add Contract Tests for the Cloudflare Worker Edge API
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The Worker is the public contract boundary for the platform, so its request validation, cold-start translation, rate limiting, and persistence behavior needed explicit tests before further frontend/backend coupling was added.
+- **Fixes Applied:**
+    - Added `cloudflare-worker/test/edge.test.mjs` with a lightweight test harness for Worker behavior.
+    - Covered payload validation, rate-limiting behavior, and cold-start handling that folds upstream `503`, `504`, and boot-time `429` responses into `202 waking_up` responses for the frontend.
+    - Added coverage for saved-map persistence paths so the Worker stores metadata in D1 while using R2 for heavier snapshot payloads.
+- **Impact:** The edge API now has automated regression coverage around its most important production behaviors, especially the wake-up and persistence flows the frontend depends on.
+- **Timestamp:** April 11, 2026
+
+---
+## Step 125: Harden Hugging Face Inference Startup and Add Service-Level Tests
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The Hugging Face service needed to boot more defensively in constrained environments and remain testable even when heavyweight artifact loading or graph-library imports were unavailable locally.
+- **Fixes Applied:**
+    - Reworked `hf-inference/hf_inference/app/main.py` and related runtime code so artifact/service initialization is lazy and easier to test safely.
+    - Added a test-mode warmup bypass and centralized CPU-safe artifact loading behavior, including explicit `map_location` handling for checkpoint loads.
+    - Added pytest coverage for health reporting, bearer-token enforcement, fake-runtime prediction flows, unsupported-city rejection, and timestamp/runtime behavior in `hf-inference/tests/`.
+- **Impact:** The inference service is now significantly more resilient during startup and much easier to validate without needing a full production artifact environment every time.
+- **Timestamp:** April 11, 2026
+
+---
+## Step 126: Switch Inference Artifacts Toward Dataset-Backed Loading and Stronger Runtime Definitions
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The early inference scaffold still needed more portable artifact-loading behavior and clearer runtime model definitions to support remote serving without depending on the exact HPC filesystem layout.
+- **Fixes Applied:**
+    - Updated `hf-inference/hf_inference/app/artifact_store.py`, `config.py`, and `service.py` to support a dataset-backed artifact path and stronger startup/runtime handling.
+    - Added `hf-inference/hf_inference/app/model_defs.py` so model/runtime definitions are more explicit and portable inside the serving surface.
+    - Refined startup/README/env examples so the Hugging Face deployment path is clearer and less tightly coupled to older local assumptions.
+- **Impact:** The inference service is better aligned with a real hosted deployment model, where artifacts and model definitions need to be transportable and boot behavior must be more defensive.
+- **Timestamp:** April 15, 2026
+
+---
+## Step 127: Make the Worker More Resilient to Upstream Wake-Up and Origin Variance
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The Worker needed to deal more gracefully with real upstream variability from the private inference service, while also supporting a cleaner deployment story across multiple frontend origins.
+- **Fixes Applied:**
+    - Hardened `cloudflare-worker/src/hfClient.ts` so upstream failures are handled more defensively.
+    - Added dynamic CORS allowlist support and related utility/config updates across `cloudflare-worker/src/index.ts`, `utils.ts`, and `wrangler.toml`.
+    - Tightened saved-map/config typing and documentation so the Worker is easier to operate across environments.
+- **Impact:** The public edge boundary is now better prepared for real wake-up/error conditions and more flexible when the frontend origin or deployment topology changes.
+- **Timestamp:** April 15, 2026
+
+---
+## Step 128: Route Backend Predictions Through the Worker Wake-Up Contract
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** Even with the Worker and HF service in place, older backend routes still needed to align with the new proxy model so all prediction requests follow the same waking/ready semantics.
+- **Fixes Applied:**
+    - Reworked `backend/app/api/routes.py` so prediction requests are routed through the Worker-oriented proxy flow.
+    - Added support for returning the new `waking_up` style response behavior instead of assuming immediate inference availability.
+- **Impact:** Prediction routing is now more consistent across the stack, which reduces architectural drift between the legacy backend surface and the new edge-first serving model.
+- **Timestamp:** April 15, 2026
+
+---
+## Step 129: Build the Frontend Toward the Cinematic Heatmap-Driven Product Flow
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The web app needed to evolve from earlier map scaffolding into the intended product flow: a richer spatial dashboard with cinematic transitions, city-aware controls, and a prediction-first visualization model.
+- **Fixes Applied:**
+    - Expanded `frontend/src/App.jsx` and `frontend/src/App.css` with the newer scene flow, map interactions, and dashboard-oriented UI behavior.
+    - Added support for heatmap-centric prediction views, city switching, and updated frontend dependencies/config to support the newer rendering path.
+    - Refined the shared platform config to better support the frontend’s evolving runtime needs.
+- **Impact:** The frontend is now much closer to the intended product experience and is better aligned with the Cloudflare Worker and inference-service contract it will sit on top of.
+- **Timestamp:** April 15, 2026
+
+---
+## Step 130: Add Deployment Secret Checklists for the New Edge Stack
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** As the new edge stack solidified, the repo needed explicit secret/reference docs so deployments would not rely on memory or ad hoc environment setup.
+- **Fixes Applied:**
+    - Added `docs/HF_SPACE_SECRETS_VALUES.md` to capture Hugging Face Space secret requirements.
+    - Added `docs/R2_CREDENTIAL_CARDS.md` to capture the Cloudflare R2 credential/reference setup.
+    - Refined `docs/EDGE_DEPLOYMENT.md` and `.gitignore` to better support the operational deployment workflow.
+- **Impact:** Deployment preparation is now less error-prone because the critical cross-platform secret requirements are documented in one place.
+- **Timestamp:** April 15, 2026
+
+---
+## Step 131: Prepare Repo-Local Tensor Cache Mirroring from the Jupyter Server
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The yearly Bengaluru tensor caches needed to be mirrored from the remote Jupyter/HPC environment into the local repo workspace for inspection and future artifact management, but without polluting Git history or requiring large zip archives.
+- **Fixes Applied:**
+    - Added `data/server_tensor_caches/` to the root `.gitignore` so locally mirrored cache artifacts remain outside version control.
+    - Verified key-based SSH access to the Jupyter server and confirmed the remote cache layout under `.cache/training/bengaluru/` plus the saved yearly cache manifest.
+    - Established a resumable SCP-based workflow that can download only the missing cache files into the repo-local `data/server_tensor_caches/` path.
+- **Impact:** Remote yearly tensor caches can now be mirrored locally in a controlled way without bloating the repository or forcing a one-shot archive download.
+- **Timestamp:** April 15, 2026

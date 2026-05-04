@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 import h3
 from fastapi import APIRouter, Depends, HTTPException, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from ..core.config_loader import load_cities_config
@@ -66,6 +70,13 @@ def build_geojson_from_predictions(
 _inference_service = InferenceService()
 
 
+class UpstreamWakingError(RuntimeError):
+    def __init__(self, retry_in_ms: int, estimated_time: int | None = None):
+        self.retry_in_ms = retry_in_ms
+        self.estimated_time = estimated_time
+        super().__init__("Inference upstream is warming up.")
+
+
 @router.get("/predict/{city_name}")
 async def predict(city_name: str):
     city_key = city_name.lower()
@@ -88,6 +99,17 @@ async def predict(city_name: str):
             city_key,
             city_cfg,
         )
+    except UpstreamWakingError as exc:
+        return JSONResponse(
+            status_code=202,
+            content={
+                "status": "waking_up",
+                "retry_in": exc.retry_in_ms,
+                "estimated_time": exc.estimated_time,
+            },
+        )
+    except HTTPException:
+        raise
     except NotImplementedError as exc:
         raise HTTPException(status_code=501, detail=str(exc))
     except Exception as exc:
@@ -105,10 +127,69 @@ async def predict(city_name: str):
 
 def _run_inference(city_key: str, city_cfg: dict) -> dict:
     """Synchronous inference worker. Runs in executor thread."""
-    raise NotImplementedError(
-        "Data loading for live inference not yet implemented. "
-        "Implement graph loading from city_cfg in _run_inference()."
+    _ = city_cfg
+    worker_url = os.environ.get(
+        "URBANFLOW_WORKER_URL",
+        "https://urbanflow-api.successstairway52.workers.dev",
+    ).rstrip("/")
+    timeout_seconds = float(os.environ.get("URBANFLOW_WORKER_TIMEOUT_SECONDS", "30"))
+
+    now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    payload = {
+        "city": city_key,
+        "year": int(now_utc.year),
+        "target_timestamp": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+    request = Request(
+        url=f"{worker_url}/api/predict",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
     )
+
+    try:
+        with urlopen(request, timeout=timeout_seconds) as response:
+            body = response.read().decode("utf-8")
+            status = response.getcode()
+    except HTTPError as exc:
+        body = exc.read().decode("utf-8") if exc.fp else ""
+        status = exc.code
+    except URLError as exc:
+        raise RuntimeError(f"Worker upstream unreachable: {exc.reason}") from exc
+
+    parsed_body = None
+    if body:
+        try:
+            parsed_body = json.loads(body)
+        except json.JSONDecodeError:
+            parsed_body = None
+
+    if status == 202:
+        retry_in = 5000
+        estimated = None
+        if isinstance(parsed_body, dict):
+            retry_in = int(parsed_body.get("retry_in", retry_in))
+            estimated_value = parsed_body.get("estimated_time")
+            estimated = int(estimated_value) if estimated_value is not None else None
+        raise UpstreamWakingError(retry_in_ms=retry_in, estimated_time=estimated)
+
+    if status != 200:
+        raise RuntimeError(f"Worker upstream failed with status {status}: {body}")
+
+    if not isinstance(parsed_body, list):
+        raise RuntimeError("Unexpected worker payload. Expected list of prediction rows.")
+
+    hex_ids = [str(row.get("h3")) for row in parsed_body]
+    flood_prob = [float(row.get("p", 0.0)) for row in parsed_body]
+    uncertainty = [float(row.get("u", 0.0)) for row in parsed_body]
+
+    return {
+        "hex_ids": hex_ids,
+        "flood_prob": flood_prob,
+        "uncertainty": uncertainty,
+        "calibrated_prob": flood_prob,
+    }
 
 
 class LabelEventRequest(BaseModel):

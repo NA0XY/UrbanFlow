@@ -27,6 +27,8 @@ Core folders:
 - [utils](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/utils)
 - [backend](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/backend)
 - [frontend](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/frontend)
+- [cloudflare-worker](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/cloudflare-worker)
+- [hf-inference](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/hf-inference)
 - [hpc-monitor-api](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/hpc-monitor-api)
 - [hpc-monitor-app](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/hpc-monitor-app)
 
@@ -36,6 +38,7 @@ Important top-level notebooks/scripts:
 - [UrbanFlow_Training_Server.ipynb](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/UrbanFlow_Training_Server.ipynb)
 - [UrbanFlow_Training_Server.py](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/UrbanFlow_Training_Server.py)
 - [UrbanFlow_Training_Visualizations.ipynb](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/UrbanFlow_Training_Visualizations.ipynb)
+- [EDGE_DEPLOYMENT.md](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/docs/EDGE_DEPLOYMENT.md)
 
 ## End-to-End Flow
 
