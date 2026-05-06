@@ -75,6 +75,14 @@ Deploy:
 npm run deploy
 ```
 
+For the current Pages project rename, make sure `ALLOWED_ORIGIN` matches the live Pages hostname family, for example:
+
+```toml
+ALLOWED_ORIGIN = "http://localhost:5173,https://quantis.pages.dev,https://*.quantis.pages.dev"
+```
+
+If Cloudflare Pages environment variables were created under the old project/subdomain, update them in the Pages dashboard so the frontend points at the correct Worker URL after rebuild.
+
 ## 3. Hugging Face Inference Space
 
 Workspace: [hf-inference](/D:/Code/Major%20Project/Geospatial-Urban-Flood-Analytics/hf-inference)
