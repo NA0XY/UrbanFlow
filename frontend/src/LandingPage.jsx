@@ -265,7 +265,17 @@ export default function LandingPage({ onExplore, transitioning }) {
 
   {/* ① HERO — Starry Background with Earth Curve */}
   <section id="hero" className="viewport-panel animate-section">
-    <div className="scanline-overlay"></div>
+    {/* Holographic Sky HUD overlays */}
+    <div className="hero-hud-left">
+      <div className="hud-tag">STATUS // ACTIVE</div>
+      <div className="hud-line">SYSTEM: ST-GNN CORE</div>
+      <div className="hud-line">EPOCH: 412_CONV</div>
+    </div>
+    <div className="hero-hud-right">
+      <div className="hud-tag">GRID // TARGET</div>
+      <div className="hud-line">COORD: 12.97° N, 77.59° E</div>
+      <div className="hud-line">RADAR: ACTIVE</div>
+    </div>
     {/* Glowing Sunrise rising behind Earth limb */}
     <div className="sun-glow"></div>
     <div className="sun-beam"></div>
@@ -295,13 +305,39 @@ export default function LandingPage({ onExplore, transitioning }) {
 
   {/* ② STICKY PANEL — "The City Doesn't Know It's About to Flood" */}
   <section id="seconds-count" className="viewport-panel sticky-panel animate-section">
-    <div className="content-container">
+    <div className="content-container sticky-split-container">
       <div className="text-block-left">
         <div className="amber-rule animate-reveal delay-1"></div>
         <h2 className="headline-large animate-reveal delay-2">THE CITY<br />DOESN'T KNOW</h2>
         <p className="body-desc-light animate-reveal delay-3">
           Every year, Indian cities lose billions to flooding that could have been predicted. UrbanFlow watches the sky, reads the soil, and maps the risk — hours before the first drain overflows.
         </p>
+      </div>
+
+      <div className="side-graphic-box right animate-reveal delay-3">
+        <div className="hologram-card">
+          <div className="card-header">CASCADE SIMULATOR</div>
+          <svg className="cascade-svg" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg">
+            <line x1="100" y1="30" x2="50" y2="100" className="cascade-edge" />
+            <line x1="100" y1="30" x2="150" y2="100" className="cascade-edge" />
+            <line x1="50" y1="100" x2="50" y2="170" className="cascade-edge" />
+            <line x1="150" y1="100" x2="150" y2="170" className="cascade-edge" />
+            <line x1="50" y1="100" x2="100" y2="170" className="cascade-edge" />
+            <line x1="150" y1="100" x2="100" y2="170" className="cascade-edge" />
+
+            <circle r="3.5" className="cascade-pulse-dot" style={{ animationDelay: '0s' }}><animateMotion dur="2.5s" repeatCount="indefinite" path="M100,30 L50,100 L50,170" /></circle>
+            <circle r="3.5" className="cascade-pulse-dot" style={{ animationDelay: '0.8s' }}><animateMotion dur="2.5s" repeatCount="indefinite" path="M100,30 L150,100 L150,170" /></circle>
+            <circle r="3.5" className="cascade-pulse-dot" style={{ animationDelay: '1.6s' }}><animateMotion dur="2.5s" repeatCount="indefinite" path="M50,100 L100,170" /></circle>
+
+            <circle cx="100" cy="30" r="8" className="cascade-node root" />
+            <circle cx="50" cy="100" r="6" className="cascade-node leaf" />
+            <circle cx="150" cy="100" r="6" className="cascade-node leaf" />
+            <circle cx="50" cy="170" r="5" className="cascade-node leaf" />
+            <circle cx="100" cy="170" r="6" className="cascade-node sink" />
+            <circle cx="150" cy="170" r="5" className="cascade-node leaf" />
+          </svg>
+          <div className="card-footer">RISK LEVEL: 78.4% // DANGER</div>
+        </div>
       </div>
     </div>
   </section>
@@ -424,7 +460,41 @@ export default function LandingPage({ onExplore, transitioning }) {
 
   {/* ④ STICKY PANEL — "Reading Rain in Real Time" */}
   <section id="reading-rain" className="viewport-panel sticky-panel animate-section">
-    <div className="content-container">
+    <div className="content-container sticky-split-container">
+      <div className="side-graphic-box left animate-reveal delay-3">
+        <div className="telemetry-gauge-cluster">
+          {/* Gauge 1: Rain */}
+          <div className="hud-gauge-card">
+            <svg className="hud-circular-gauge" viewBox="0 0 100 100">
+              <circle cx="50" cy="50" r="40" className="gauge-bg" />
+              <circle cx="50" cy="50" r="40" className="gauge-fill rain" style={{ strokeDashoffset: 251.2 - (251.2 * rainVal) / 14 }} />
+              <text x="50" y="55" className="gauge-value">{rainVal}</text>
+            </svg>
+            <span className="gauge-label">RAIN (mm/h)</span>
+          </div>
+
+          {/* Gauge 2: Soil */}
+          <div className="hud-gauge-card">
+            <svg className="hud-circular-gauge" viewBox="0 0 100 100">
+              <circle cx="50" cy="50" r="40" className="gauge-bg" />
+              <circle cx="50" cy="50" r="40" className="gauge-fill soil" style={{ strokeDashoffset: 251.2 - (251.2 * soilVal) / 100 }} />
+              <text x="50" y="55" className="gauge-value">{soilVal}%</text>
+            </svg>
+            <span className="gauge-label">SOIL SAT.</span>
+          </div>
+
+          {/* Gauge 3: CN */}
+          <div className="hud-gauge-card">
+            <svg className="hud-circular-gauge" viewBox="0 0 100 100">
+              <circle cx="50" cy="50" r="40" className="gauge-bg" />
+              <circle cx="50" cy="50" r="40" className="gauge-fill cn" style={{ strokeDashoffset: 251.2 - (251.2 * (cnVal - 50)) / 50 }} />
+              <text x="50" y="55" className="gauge-value">{cnVal}</text>
+            </svg>
+            <span className="gauge-label">CURVE NUM.</span>
+          </div>
+        </div>
+      </div>
+
       <div className="text-block-right">
         <span className="section-tag animate-reveal delay-1">REAL-TIME INPUTS</span>
         <h2 className="display-data-readout animate-reveal delay-2">

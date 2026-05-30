@@ -861,7 +861,14 @@
     
     /* ⑥ STICKY PANEL — Six Cities */
     #six-cities {
-      background-image: url('https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=1920&q=80');
+      background-image: 
+        radial-gradient(circle at center, rgba(0, 240, 255, 0.08) 0%, transparent 60%),
+        radial-gradient(circle at center, transparent 30%, rgba(0, 240, 255, 0.05) 30.5%, rgba(0, 240, 255, 0.05) 31%, transparent 31.5%),
+        radial-gradient(circle at center, transparent 50%, rgba(0, 240, 255, 0.03) 50.5%, rgba(0, 240, 255, 0.03) 51%, transparent 51.5%),
+        linear-gradient(to bottom, rgba(3, 6, 17, 0.8) 0%, rgba(3, 6, 17, 0.8) 100%),
+        url('https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=1920&q=80');
+      background-size: cover;
+      background-position: center;
       display: flex;
       align-items: center;
     }
@@ -1219,27 +1226,241 @@
         align-items: center;
       }
     }
-    
-.scanline-overlay {
-  position: absolute;
-  top: 0;
-  left: 0;
+
+/* Interactive GNN Cascade & Weather Gauges layouts */
+.sticky-split-container {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
   width: 100%;
-  height: 3px;
-  background: linear-gradient(to right, transparent, rgba(0, 240, 255, 0.15), var(--color-cyan), rgba(0, 240, 255, 0.15), transparent);
-  box-shadow: 0 0 10px var(--color-cyan);
-  pointer-events: none;
-  z-index: 5;
-  animation: scanlineMove 8s infinite linear;
+  gap: 4rem;
 }
 
-@keyframes scanlineMove {
-  0% { top: -4px; opacity: 0; }
-  5% { opacity: 0.7; }
-  95% { opacity: 0.7; }
-  100% { top: 100%; opacity: 0; }
+.side-graphic-box {
+  flex: 1;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  max-width: 480px;
 }
 
+.hologram-card {
+  width: 100%;
+  max-width: 320px;
+  background: rgba(7, 14, 32, 0.45);
+  border: 1px dashed rgba(0, 240, 255, 0.3);
+  border-radius: 8px;
+  padding: 1.5rem;
+  box-shadow: 0 0 30px rgba(0, 240, 255, 0.05), inset 0 0 15px rgba(0, 240, 255, 0.05);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  position: relative;
+  text-align: center;
+}
+
+.card-header {
+  font-family: monospace;
+  font-size: 0.65rem;
+  letter-spacing: 0.15em;
+  color: var(--color-cyan);
+  border-bottom: 1px dashed rgba(0, 240, 255, 0.2);
+  padding-bottom: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.card-footer {
+  font-family: monospace;
+  font-size: 0.6rem;
+  letter-spacing: 0.1em;
+  color: var(--color-crimson);
+  text-shadow: 0 0 4px rgba(255, 42, 75, 0.4);
+  border-top: 1px dashed rgba(0, 240, 255, 0.2);
+  padding-top: 0.5rem;
+  margin-top: 1rem;
+  animation: dangerPulse 1s infinite alternate;
+}
+
+@keyframes dangerPulse {
+  0% { opacity: 0.6; }
+  100% { opacity: 1; }
+}
+
+.cascade-svg {
+  width: 160px;
+  height: 160px;
+  display: block;
+  margin: 0 auto;
+}
+
+.cascade-edge {
+  stroke: rgba(0, 240, 255, 0.15);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 4;
+}
+
+.cascade-pulse-dot {
+  fill: var(--color-cyan);
+  filter: drop-shadow(0 0 4px var(--color-cyan));
+}
+
+.cascade-node {
+  transform-origin: center;
+  transform-box: fill-box;
+}
+
+.cascade-node.root {
+  fill: var(--color-crimson);
+  filter: drop-shadow(0 0 6px var(--color-crimson));
+  animation: rootNodePulse 2s infinite ease-in-out;
+}
+
+.cascade-node.leaf {
+  fill: var(--color-cyan);
+  filter: drop-shadow(0 0 4px var(--color-cyan));
+}
+
+.cascade-node.sink {
+  fill: var(--color-amber);
+  filter: drop-shadow(0 0 5px var(--color-amber));
+}
+
+@keyframes rootNodePulse {
+  0%, 100% { r: 7; }
+  50% { r: 9; }
+}
+
+/* Gauge Cluster */
+.telemetry-gauge-cluster {
+  display: flex;
+  gap: 1.25rem;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+}
+
+.hud-gauge-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.75rem;
+  background: rgba(7, 14, 32, 0.45);
+  border: 1px dashed rgba(255, 255, 255, 0.1);
+  border-radius: 6px;
+  padding: 1rem 0.75rem;
+  flex: 1;
+  max-width: 110px;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: inset 0 0 10px rgba(255, 255, 255, 0.02);
+}
+
+.hud-circular-gauge {
+  width: 70px;
+  height: 70px;
+  transform: rotate(-90deg);
+}
+
+.gauge-bg {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.05);
+  stroke-width: 6px;
+}
+
+.gauge-fill {
+  fill: none;
+  stroke-width: 6px;
+  stroke-linecap: round;
+  stroke-dasharray: 251.2;
+  transition: stroke-dashoffset 0.3s ease;
+}
+
+.gauge-fill.rain {
+  stroke: var(--color-cyan);
+  filter: drop-shadow(0 0 3px var(--color-cyan));
+}
+
+.gauge-fill.soil {
+  stroke: var(--color-amber);
+  filter: drop-shadow(0 0 3px var(--color-amber));
+}
+
+.gauge-fill.cn {
+  stroke: var(--color-crimson);
+  filter: drop-shadow(0 0 3px var(--color-crimson));
+}
+
+.gauge-value {
+  fill: var(--color-white);
+  font-family: monospace;
+  font-size: 14px;
+  font-weight: bold;
+  text-anchor: middle;
+  transform: rotate(90deg);
+  transform-origin: 50px 50px;
+}
+
+.gauge-label {
+  font-family: monospace;
+  font-size: 0.55rem;
+  letter-spacing: 0.15em;
+  color: var(--color-text-muted);
+}
+
+/* Hero Sky HUDs */
+.hero-hud-left {
+  position: absolute;
+  top: 6rem;
+  left: 8vw;
+  font-family: monospace;
+  font-size: 0.55rem;
+  color: rgba(255, 255, 255, 0.45);
+  z-index: 10;
+  text-align: left;
+  line-height: 1.5;
+  border-left: 2px solid var(--color-cyan);
+  padding-left: 0.6rem;
+}
+
+.hero-hud-right {
+  position: absolute;
+  top: 6rem;
+  right: 8vw;
+  font-family: monospace;
+  font-size: 0.55rem;
+  color: rgba(255, 255, 255, 0.45);
+  z-index: 10;
+  text-align: right;
+  line-height: 1.5;
+  border-right: 2px solid var(--color-cyan);
+  padding-right: 0.6rem;
+}
+
+.hud-tag {
+  color: var(--color-cyan);
+  font-weight: bold;
+  margin-bottom: 0.15rem;
+  letter-spacing: 0.1em;
+}
+
+.hud-line {
+  letter-spacing: 0.05em;
+}
+
+/* Responsive splits */
+@media (max-width: 768px) {
+  .sticky-split-container {
+    flex-direction: column;
+    gap: 3rem;
+  }
+  .side-graphic-box {
+    max-width: 100%;
+    width: 100%;
+  }
+  .hero-hud-left, .hero-hud-right {
+    display: none;
+  }
+}
+    
 .landing-page-wrapper {
   transition: opacity 1.2s cubic-bezier(0.16, 1, 0.3, 1), filter 1.2s cubic-bezier(0.16, 1, 0.3, 1);
   will-change: opacity, filter;
