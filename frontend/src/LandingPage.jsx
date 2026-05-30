@@ -17,12 +17,14 @@ export default function LandingPage({ onExplore, transitioning }) {
 
   const [nodeOpacity, setNodeOpacity] = useState(1);
   const [particles, setParticles] = useState([]);
+  const [monsoonStreaks, setMonsoonStreaks] = useState([]);
+  const [floatingNodes, setFloatingNodes] = useState([]);
   const [isDragging, setIsDragging] = useState(false);
 
   const trackRef = useRef(null);
   const landingPageRef = useRef(null);
 
-  // Initialize rain particles
+  // Initialize particles & background visual arrays
   useEffect(() => {
     const particleList = [];
     for (let i = 0; i < 40; i++) {
@@ -35,6 +37,32 @@ export default function LandingPage({ onExplore, transitioning }) {
       });
     }
     setParticles(particleList);
+
+    const rainStreaks = [];
+    for (let i = 0; i < 25; i++) {
+      rainStreaks.push({
+        id: i,
+        left: `${Math.random() * 100}%`,
+        delay: `${Math.random() * 2}s`,
+        duration: `${0.8 + Math.random() * 0.6}s`,
+        opacity: 0.12 + Math.random() * 0.18
+      });
+    }
+    setMonsoonStreaks(rainStreaks);
+
+    const fNodes = [];
+    for (let i = 0; i < 12; i++) {
+      fNodes.push({
+        id: i,
+        left: `${Math.random() * 100}%`,
+        top: `${Math.random() * 100}%`,
+        size: `${Math.random() * 4 + 4}px`,
+        delay: `${Math.random() * -20}s`,
+        duration: `${15 + Math.random() * 15}s`,
+        color: Math.random() > 0.5 ? 'var(--color-cyan)' : 'var(--color-amber)'
+      });
+    }
+    setFloatingNodes(fNodes);
   }, []);
 
   // IntersectionObserver for reveal animations
@@ -276,6 +304,31 @@ export default function LandingPage({ onExplore, transitioning }) {
       <div className="hud-line">COORD: 12.97° N, 77.59° E</div>
       <div className="hud-line">RADAR: ACTIVE</div>
     </div>
+    {/* Cosmic GNN Network Grid Background */}
+    <div className="cosmic-network-grid">
+      <svg viewBox="0 0 1000 1000" xmlns="http://www.w3.org/2000/svg">
+        <circle cx="500" cy="500" r="150" className="cosmic-ring" />
+        <circle cx="500" cy="500" r="300" className="cosmic-ring" />
+        <circle cx="500" cy="500" r="450" className="cosmic-ring" />
+        
+        <line x1="500" y1="500" x2="350" y2="350" className="cosmic-line" />
+        <line x1="500" y1="500" x2="650" y2="350" className="cosmic-line" />
+        <line x1="500" y1="500" x2="350" y2="650" className="cosmic-line" />
+        <line x1="500" y1="500" x2="650" y2="650" className="cosmic-line" />
+        <line x1="350" y1="350" x2="650" y2="350" className="cosmic-line" />
+        <line x1="350" y1="650" x2="650" y2="650" className="cosmic-line" />
+
+        <circle cx="500" cy="500" r="6" className="cosmic-node" />
+        <circle cx="350" cy="350" r="4" className="cosmic-node" />
+        <circle cx="650" cy="350" r="4" className="cosmic-node" />
+        <circle cx="350" cy="650" r="4" className="cosmic-node" />
+        <circle cx="650" cy="650" r="4" className="cosmic-node" />
+        <circle cx="500" cy="200" r="5" className="cosmic-node" />
+        <circle cx="500" cy="800" r="5" className="cosmic-node" />
+        <circle cx="200" cy="500" r="5" className="cosmic-node" />
+        <circle cx="800" cy="500" r="5" className="cosmic-node" />
+      </svg>
+    </div>
     {/* Glowing Sunrise rising behind Earth limb */}
     <div className="sun-glow"></div>
     <div className="sun-beam"></div>
@@ -458,8 +511,13 @@ export default function LandingPage({ onExplore, transitioning }) {
     </div>
   </section>
 
-  {/* ④ STICKY PANEL — "Reading Rain in Real Time" */}
   <section id="reading-rain" className="viewport-panel sticky-panel animate-section">
+    {/* Slanted Monsoon Rain overlay */}
+    <div className="monsoon-rain-overlay">
+      {monsoonStreaks.map(s => (
+        <div key={s.id} className="monsoon-streak" style={{ left: s.left, animationDelay: s.delay, animationDuration: s.duration, opacity: s.opacity }} />
+      ))}
+    </div>
     <div className="content-container sticky-split-container">
       <div className="side-graphic-box left animate-reveal delay-3">
         <div className="telemetry-gauge-cluster">
@@ -514,144 +572,168 @@ export default function LandingPage({ onExplore, transitioning }) {
     <div className="content-container">
       <h2 className="map-section-headline animate-reveal">THE MAP THAT WARNS YOU</h2>
       
-      {/* Dashboard UI Frame */}
-      <div className="map-dashboard animate-reveal delay-1">
-        {/* Sidebar Controls */}
-        <div className="map-sidebar">
-          <div>
-            <h4 className="sidebar-block-title">Active Region</h4>
-            <div className="city-select-wrapper">
-              <div className="city-select-box" id="city-dropdown-trigger" onClick={(e) => { setDropdownOpen(!dropdownOpen); e.stopPropagation(); }}>
-                <span id="current-city-name">{selectedCity}</span>
-                <span style={{ fontSize: "0.6rem", opacity: 0.7 }}>▼</span>
-              </div>
-              <div className={`city-dropdown-menu ${dropdownOpen ? "show" : ""}`} id="city-dropdown-menu" onMouseLeave={() => setDropdownOpen(false)}>
-                <div className={`city-dropdown-item ${selectedCity === "Bengaluru" ? "active" : ""}`} onClick={() => selectCity("Bengaluru")}>Bengaluru</div>
-                <div className={`city-dropdown-item ${selectedCity === "Delhi" ? "active" : ""}`} onClick={() => selectCity("Delhi")}>Delhi</div>
-                <div className={`city-dropdown-item ${selectedCity === "Mumbai" ? "active" : ""}`} onClick={() => selectCity("Mumbai")}>Mumbai</div>
-                <div className={`city-dropdown-item ${selectedCity === "Chennai" ? "active" : ""}`} onClick={() => selectCity("Chennai")}>Chennai</div>
-                <div className={`city-dropdown-item ${selectedCity === "Hyderabad" ? "active" : ""}`} onClick={() => selectCity("Hyderabad")}>Hyderabad</div>
-                <div className={`city-dropdown-item ${selectedCity === "Kolkata" ? "active" : ""}`} onClick={() => selectCity("Kolkata")}>Kolkata</div>
-              </div>
-            </div>
+      {/* Dashboard Layout Wrapper with Side HUDs to fill space */}
+      <div className="dashboard-layout-wrapper">
+        {/* Left Floating HUD Widget */}
+        <div className="hud-floating-status animate-reveal delay-2">
+          <div className="status-indicator">
+            <span className="status-pulse-bulb danger"></span>
+            <span className="status-title">ALERT LEVEL: HIGH</span>
           </div>
-          
-          <div>
-            <h4 className="sidebar-block-title">Risk Index</h4>
-            <ul className="risk-legend-list">
-              <li className="legend-item">
-                <span className="legend-color-dot low"></span>
-                <span>Low Risk</span>
-              </li>
-              <li className="legend-item">
-                <span className="legend-color-dot mod"></span>
-                <span>Moderate Risk</span>
-              </li>
-              <li className="legend-item">
-                <span className="legend-color-dot high"></span>
-                <span>High Risk</span>
-              </li>
-            </ul>
-          </div>
-          
-          <div className="sidebar-model-info">
-            <h4 className="sidebar-block-title">Model Attributes</h4>
-            <p>ST-GNN Architecture</p>
-            <p>GCN + GRU layers</p>
-            <p>9-hop prediction radius</p>
-          </div>
-          
-          <button className="save-map-btn">Save Current Map</button>
+          <div className="status-data-line">RAIN_RATE: {rainVal}mm/h</div>
+          <div className="status-data-line">SOIL_SAT: {soilVal}%</div>
+          <div className="status-data-line">RUNOFF_COEFF: 0.84</div>
+          <div className="status-data-line" style={{ color: "var(--color-amber)", marginTop: "0.25rem" }}>SYS_PING: 14ms</div>
         </div>
-        
-        {/* Map Panel */}
-        <div className="map-display-area">
-          <div className="map-grid-canvas-box">
-            {/* Monospace GNN Telemetry HUD */}
-            <div className="telemetry-hud-box">
-              <div className="telemetry-header">GNN TELEMETRY // {selectedCity.toUpperCase()}_NET</div>
-              <div className="telemetry-row">PROP_HOP_RADIUS: 9</div>
-              <div className="telemetry-row">VAL_LOSS: 0.0124</div>
-              <div className="telemetry-row">ACTIVE_NODES: {Math.round(24 * scrubberPosition * 0.008 + 4)}/24</div>
-              <div className="telemetry-row">SCENARIO: TIME_{(12 * scrubberPosition * 0.01).toFixed(1)}H</div>
-              <div className="telemetry-row">COV_VEC: [{(scrubberPosition * 0.075 + 0.15).toFixed(3)}, {(soilVal * 0.004).toFixed(3)}, {(rainVal * 0.05).toFixed(3)}]</div>
-              <div className="telemetry-row font-glow">SYSTEM_STATUS: COMPUTING</div>
-            </div>
 
-            <svg className="mock-grid-svg" viewBox="0 0 500 300" xmlns="http://www.w3.org/2000/svg">
-              {/* Grid Roads */}
-              <line x1="50" y1="0" x2="50" y2="300" className="mock-grid-line" />
-              <line x1="120" y1="0" x2="120" y2="300" className="mock-grid-line" />
-              <line x1="200" y1="0" x2="200" y2="300" className="mock-grid-line" />
-              <line x1="280" y1="0" x2="280" y2="300" className="mock-grid-line" />
-              <line x1="360" y1="0" x2="360" y2="300" className="mock-grid-line" />
-              <line x1="450" y1="0" x2="450" y2="300" className="mock-grid-line" />
-              
-              <line x1="0" y1="50" x2="500" y2="50" className="mock-grid-line" />
-              <line x1="0" y1="120" x2="500" y2="120" className="mock-grid-line" />
-              <line x1="0" y1="190" x2="500" y2="190" className="mock-grid-line" />
-              <line x1="0" y1="260" x2="500" y2="260" className="mock-grid-line" />
-              
-              {/* Animated traffic flow overlays */}
-              <line x1="200" y1="0" x2="200" y2="300" className="mock-grid-line-flow" />
-              <line x1="0" y1="190" x2="500" y2="190" className="mock-grid-line-flow" style={{ animationDelay: "-1.5s", animationDirection: "reverse" }} />
-              <line x1="0" y1="120" x2="500" y2="120" className="mock-grid-line-flow" style={{ animationDelay: "-0.5s" }} />
-              
-              {/* Diagonal links */}
-              <line x1="50" y1="50" x2="120" y2="120" className="mock-grid-line" strokeDasharray="4,4" />
-              <line x1="280" y1="190" x2="360" y2="260" className="mock-grid-line" strokeDasharray="4,4" />
-              
-              {/* Intersection Nodes */}
-              {/* Row 1 */}
-              <circle cx="50" cy="50" r="5" className={`map-node ${getNodeClass(0)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="120" cy="50" r="5" className={`map-node ${getNodeClass(1)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="200" cy="50" r="5" className={`map-node ${getNodeClass(2)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="280" cy="50" r="5" className={`map-node ${getNodeClass(3)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="360" cy="50" r="5" className={`map-node ${getNodeClass(4)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="450" cy="50" r="5" className={`map-node ${getNodeClass(5)}`} style={{ opacity: nodeOpacity }} />
-              
-              {/* Row 2 */}
-              <circle cx="50" cy="120" r="5" className={`map-node ${getNodeClass(6)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="120" cy="120" r="5" className={`map-node ${getNodeClass(7)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="200" cy="120" r="5" className={`map-node ${getNodeClass(8)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="280" cy="120" r="5" className={`map-node ${getNodeClass(9)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="360" cy="120" r="5" className={`map-node ${getNodeClass(10)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="450" cy="120" r="5" className={`map-node ${getNodeClass(11)}`} style={{ opacity: nodeOpacity }} />
-              
-              {/* Row 3 (Dynamic changing nodes) */}
-              <circle cx="50" cy="190" r="5" className={`map-node ${getNodeClass(12)}`} id="node-dyn-1" />
-              <circle cx="120" cy="190" r="5" className={`map-node ${getNodeClass(13)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="200" cy="190" r="5" className={`map-node ${getNodeClass(14)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="280" cy="190" r="5" className={`map-node ${getNodeClass(15)}`} id="node-dyn-2" />
-              <circle cx="360" cy="190" r="5" className={`map-node ${getNodeClass(16)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="450" cy="190" r="5" className={`map-node ${getNodeClass(17)}`} style={{ opacity: nodeOpacity }} />
-              
-              {/* Row 4 */}
-              <circle cx="50" cy="260" r="5" className={`map-node ${getNodeClass(18)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="120" cy="260" r="5" className={`map-node ${getNodeClass(19)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="200" cy="260" r="5" className={`map-node ${getNodeClass(20)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="280" cy="260" r="5" className={`map-node ${getNodeClass(21)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="360" cy="260" r="5" className={`map-node ${getNodeClass(22)}`} style={{ opacity: nodeOpacity }} />
-              <circle cx="450" cy="260" r="5" className={`map-node ${getNodeClass(23)}`} style={{ opacity: nodeOpacity }} />
-            </svg>
+        {/* Dashboard UI Frame */}
+        <div className="map-dashboard animate-reveal delay-1">
+          {/* Sidebar Controls */}
+          <div className="map-sidebar">
+            <div>
+              <h4 className="sidebar-block-title">Active Region</h4>
+              <div className="city-select-wrapper">
+                <div className="city-select-box" id="city-dropdown-trigger" onClick={(e) => { setDropdownOpen(!dropdownOpen); e.stopPropagation(); }}>
+                  <span id="current-city-name">{selectedCity}</span>
+                  <span style={{ fontSize: "0.6rem", opacity: 0.7 }}>▼</span>
+                </div>
+                <div className={`city-dropdown-menu ${dropdownOpen ? "show" : ""}`} id="city-dropdown-menu" onMouseLeave={() => setDropdownOpen(false)}>
+                  <div className={`city-dropdown-item ${selectedCity === "Bengaluru" ? "active" : ""}`} onClick={() => selectCity("Bengaluru")}>Bengaluru</div>
+                  <div className={`city-dropdown-item ${selectedCity === "Delhi" ? "active" : ""}`} onClick={() => selectCity("Delhi")}>Delhi</div>
+                  <div className={`city-dropdown-item ${selectedCity === "Mumbai" ? "active" : ""}`} onClick={() => selectCity("Mumbai")}>Mumbai</div>
+                  <div className={`city-dropdown-item ${selectedCity === "Chennai" ? "active" : ""}`} onClick={() => selectCity("Chennai")}>Chennai</div>
+                  <div className={`city-dropdown-item ${selectedCity === "Hyderabad" ? "active" : ""}`} onClick={() => selectCity("Hyderabad")}>Hyderabad</div>
+                  <div className={`city-dropdown-item ${selectedCity === "Kolkata" ? "active" : ""}`} onClick={() => selectCity("Kolkata")}>Kolkata</div>
+                </div>
+              </div>
+            </div>
+            
+            <div>
+              <h4 className="sidebar-block-title">Risk Index</h4>
+              <ul className="risk-legend-list">
+                <li className="legend-item">
+                  <span className="legend-color-dot low"></span>
+                  <span>Low Risk</span>
+                </li>
+                <li className="legend-item">
+                  <span className="legend-color-dot mod"></span>
+                  <span>Moderate Risk</span>
+                </li>
+                <li className="legend-item">
+                  <span className="legend-color-dot high"></span>
+                  <span>High Risk</span>
+                </li>
+              </ul>
+            </div>
+            
+            <div className="sidebar-model-info">
+              <h4 className="sidebar-block-title">Model Attributes</h4>
+              <p>ST-GNN Architecture</p>
+              <p>GCN + GRU layers</p>
+              <p>9-hop prediction radius</p>
+            </div>
+            
+            <button className="save-map-btn">Save Current Map</button>
           </div>
           
-          {/* Forecast Timeline Scrubber */}
-          <div className="timeline-scrubber-box">
-            <h4 className="sidebar-block-title" style={{ marginBottom: "0.25rem" }}>Forecast Timeline</h4>
-            <div className="timeline-scrubber-track" ref={trackRef}>
-              <div className="timeline-progress-bar" id="timeline-progress" style={{ width: `${scrubberPosition}%` }}></div>
-              <div className="timeline-scrubber-handle" id="timeline-handle" style={{ left: `${scrubberPosition}%` }} onMouseDown={handleMouseDown} onTouchStart={handleTouchStart}></div>
+          {/* Map Panel */}
+          <div className="map-display-area">
+            <div className="map-grid-canvas-box">
+              {/* Monospace GNN Telemetry HUD */}
+              <div className="telemetry-hud-box">
+                <div className="telemetry-header">GNN TELEMETRY // {selectedCity.toUpperCase()}_NET</div>
+                <div className="telemetry-row">PROP_HOP_RADIUS: 9</div>
+                <div className="telemetry-row">VAL_LOSS: 0.0124</div>
+                <div className="telemetry-row">ACTIVE_NODES: {Math.round(24 * scrubberPosition * 0.008 + 4)}/24</div>
+                <div className="telemetry-row">SCENARIO: TIME_{(12 * scrubberPosition * 0.01).toFixed(1)}H</div>
+                <div className="telemetry-row">COV_VEC: [{(scrubberPosition * 0.075 + 0.15).toFixed(3)}, {(soilVal * 0.004).toFixed(3)}, {(rainVal * 0.05).toFixed(3)}]</div>
+                <div className="telemetry-row font-glow">SYSTEM_STATUS: COMPUTING</div>
+              </div>
+
+              <svg className="mock-grid-svg" viewBox="0 0 500 300" xmlns="http://www.w3.org/2000/svg">
+                {/* Grid Roads */}
+                <line x1="50" y1="0" x2="50" y2="300" className="mock-grid-line" />
+                <line x1="120" y1="0" x2="120" y2="300" className="mock-grid-line" />
+                <line x1="200" y1="0" x2="200" y2="300" className="mock-grid-line" />
+                <line x1="280" y1="0" x2="280" y2="300" className="mock-grid-line" />
+                <line x1="360" y1="0" x2="360" y2="300" className="mock-grid-line" />
+                <line x1="450" y1="0" x2="450" y2="300" className="mock-grid-line" />
+                
+                <line x1="0" y1="50" x2="500" y2="50" className="mock-grid-line" />
+                <line x1="0" y1="120" x2="500" y2="120" className="mock-grid-line" />
+                <line x1="0" y1="190" x2="500" y2="190" className="mock-grid-line" />
+                <line x1="0" y1="260" x2="500" y2="260" className="mock-grid-line" />
+                
+                {/* Animated traffic flow overlays */}
+                <line x1="200" y1="0" x2="200" y2="300" className="mock-grid-line-flow" />
+                <line x1="0" y1="190" x2="500" y2="190" className="mock-grid-line-flow" style={{ animationDelay: "-1.5s", animationDirection: "reverse" }} />
+                <line x1="0" y1="120" x2="500" y2="120" className="mock-grid-line-flow" style={{ animationDelay: "-0.5s" }} />
+                
+                {/* Diagonal links */}
+                <line x1="50" y1="50" x2="120" y2="120" className="mock-grid-line" strokeDasharray="4,4" />
+                <line x1="280" y1="190" x2="360" y2="260" className="mock-grid-line" strokeDasharray="4,4" />
+                
+                {/* Intersection Nodes */}
+                {/* Row 1 */}
+                <circle cx="50" cy="50" r="5" className={`map-node ${getNodeClass(0)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="120" cy="50" r="5" className={`map-node ${getNodeClass(1)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="200" cy="50" r="5" className={`map-node ${getNodeClass(2)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="280" cy="50" r="5" className={`map-node ${getNodeClass(3)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="360" cy="50" r="5" className={`map-node ${getNodeClass(4)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="450" cy="50" r="5" className={`map-node ${getNodeClass(5)}`} style={{ opacity: nodeOpacity }} />
+                
+                {/* Row 2 */}
+                <circle cx="50" cy="120" r="5" className={`map-node ${getNodeClass(6)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="120" cy="120" r="5" className={`map-node ${getNodeClass(7)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="200" cy="120" r="5" className={`map-node ${getNodeClass(8)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="280" cy="120" r="5" className={`map-node ${getNodeClass(9)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="360" cy="120" r="5" className={`map-node ${getNodeClass(10)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="450" cy="120" r="5" className={`map-node ${getNodeClass(11)}`} style={{ opacity: nodeOpacity }} />
+                
+                {/* Row 3 (Dynamic changing nodes) */}
+                <circle cx="50" cy="190" r="5" className={`map-node ${getNodeClass(12)}`} id="node-dyn-1" />
+                <circle cx="120" cy="190" r="5" className={`map-node ${getNodeClass(13)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="200" cy="190" r="5" className={`map-node ${getNodeClass(14)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="280" cy="190" r="5" className={`map-node ${getNodeClass(15)}`} id="node-dyn-2" />
+                <circle cx="360" cy="190" r="5" className={`map-node ${getNodeClass(16)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="450" cy="190" r="5" className={`map-node ${getNodeClass(17)}`} style={{ opacity: nodeOpacity }} />
+                
+                {/* Row 4 */}
+                <circle cx="50" cy="260" r="5" className={`map-node ${getNodeClass(18)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="120" cy="260" r="5" className={`map-node ${getNodeClass(19)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="200" cy="260" r="5" className={`map-node ${getNodeClass(20)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="280" cy="260" r="5" className={`map-node ${getNodeClass(21)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="360" cy="260" r="5" className={`map-node ${getNodeClass(22)}`} style={{ opacity: nodeOpacity }} />
+                <circle cx="450" cy="260" r="5" className={`map-node ${getNodeClass(23)}`} style={{ opacity: nodeOpacity }} />
+              </svg>
             </div>
-            <div className="timeline-labels">
-              <span>00:00</span>
-              <span>03:00</span>
-              <span>06:00</span>
-              <span>09:00</span>
-              <span>12:00</span>
-              <span>15:00</span>
+            
+            {/* Forecast Timeline Scrubber */}
+            <div className="timeline-scrubber-box">
+              <h4 className="sidebar-block-title" style={{ marginBottom: "0.25rem" }}>Forecast Timeline</h4>
+              <div className="timeline-scrubber-track" ref={trackRef}>
+                <div className="timeline-progress-bar" id="timeline-progress" style={{ width: `${scrubberPosition}%` }}></div>
+                <div className="timeline-scrubber-handle" id="timeline-handle" style={{ left: `${scrubberPosition}%` }} onMouseDown={handleMouseDown} onTouchStart={handleTouchStart}></div>
+              </div>
+              <div className="timeline-labels">
+                <span>00:00</span>
+                <span>03:00</span>
+                <span>06:00</span>
+                <span>09:00</span>
+                <span>12:00</span>
+                <span>15:00</span>
+              </div>
             </div>
           </div>
+        </div>
+
+        {/* Right Floating HUD Widget */}
+        <div className="hud-floating-logs animate-reveal delay-3">
+          <div className="logs-header">LIVE CONSOLE STREAM</div>
+          <div className="logs-line">&gt; GNN_API_FEED: OK</div>
+          <div className="logs-line">&gt; MODEL: ST-GNN-V2</div>
+          <div className="logs-line">&gt; REGION: {selectedCity.toUpperCase()}</div>
+          <div className="logs-line blinking-cursor">&gt; COMPILING VECTORS...</div>
         </div>
       </div>
       
@@ -659,8 +741,22 @@ export default function LandingPage({ onExplore, transitioning }) {
     </div>
   </section>
 
-  {/* ⑥ STICKY PANEL — "Six Cities. One System." */}
   <section id="six-cities" className="viewport-panel sticky-panel animate-section">
+    {/* Floating background GNN nodes */}
+    <div className="floating-nodes-overlay">
+      {floatingNodes.map(n => (
+        <div key={n.id} className="bg-floating-node" style={{ 
+          left: n.left, 
+          top: n.top, 
+          width: n.size, 
+          height: n.size, 
+          backgroundColor: n.color,
+          color: n.color,
+          animationDelay: n.delay,
+          animationDuration: n.duration
+        }} />
+      ))}
+    </div>
     <div className="content-container text-block-center">
       <h2 className="display-title animate-reveal delay-1">SIX CITIES.<br />ONE SYSTEM.</h2>
       

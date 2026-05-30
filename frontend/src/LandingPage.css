@@ -531,8 +531,13 @@
     
     /* ⑤ RISK MAP SHOWCASE */
     #risk-map-section {
-      background-color: var(--color-bg-light);
-      color: var(--color-bg-space);
+      background-image: 
+        linear-gradient(to bottom, rgba(3, 6, 17, 0.95) 0%, rgba(3, 6, 17, 0.78) 50%, rgba(3, 6, 17, 0.95) 100%),
+        url('/flood-risk-backdrop.png');
+      background-size: cover;
+      background-position: center;
+      background-repeat: no-repeat;
+      color: var(--color-white);
       min-height: 100vh;
       height: auto;
       padding: 8rem 0;
@@ -542,13 +547,126 @@
     
     .map-section-headline {
       font-size: clamp(2rem, 4.5vw, 3.8rem);
-      color: var(--color-bg-space);
+      color: var(--color-white);
       text-align: center;
       margin-bottom: 4rem;
       text-transform: uppercase;
+      font-family: var(--font-title);
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      text-shadow: 0 4px 12px rgba(0, 240, 255, 0.2);
     }
     
+    .dashboard-layout-wrapper {
+      display: flex;
+      gap: 2rem;
+      align-items: stretch;
+      justify-content: center;
+      width: 100%;
+      position: relative;
+      z-index: 2;
+    }
+
+    .hud-floating-status,
+    .hud-floating-logs {
+      flex: 1;
+      background-color: rgba(13, 21, 37, 0.75);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(0, 240, 255, 0.2);
+      border-radius: 6px;
+      padding: 1.5rem;
+      font-family: monospace;
+      font-size: 0.75rem;
+      color: var(--color-cyan);
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+      box-shadow: 0 10px 30px rgba(5, 8, 16, 0.25);
+      max-width: 280px;
+      min-height: 280px;
+      animation: hudFloat 6s infinite ease-in-out;
+    }
+
+    .hud-floating-logs {
+      animation-delay: -3s;
+    }
+
+    @keyframes hudFloat {
+      0%, 100% {
+        transform: translateY(0px);
+        box-shadow: 0 10px 30px rgba(0, 240, 255, 0.05);
+      }
+      50% {
+        transform: translateY(-8px);
+        box-shadow: 0 18px 45px rgba(0, 240, 255, 0.15);
+      }
+    }
+
+    .status-indicator {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      border-bottom: 1px dashed rgba(0, 240, 255, 0.25);
+      padding-bottom: 0.5rem;
+      margin-bottom: 0.25rem;
+    }
+
+    .status-pulse-bulb {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+    }
+
+    .status-pulse-bulb.danger {
+      background-color: var(--color-crimson);
+      box-shadow: 0 0 8px var(--color-crimson);
+      animation: bulbPulse 1.2s infinite alternate;
+    }
+
+    @keyframes bulbPulse {
+      0% { opacity: 0.4; }
+      100% { opacity: 1; }
+    }
+
+    .status-title {
+      font-weight: bold;
+      letter-spacing: 0.05em;
+      color: var(--color-white);
+    }
+
+    .status-data-line {
+      line-height: 1.5;
+      color: rgba(248, 250, 252, 0.85);
+    }
+
+    .logs-header {
+      border-bottom: 1px dashed rgba(0, 240, 255, 0.25);
+      padding-bottom: 0.5rem;
+      margin-bottom: 0.25rem;
+      font-weight: bold;
+      letter-spacing: 0.05em;
+      color: var(--color-white);
+    }
+
+    .logs-line {
+      line-height: 1.5;
+      color: rgba(0, 240, 255, 0.85);
+    }
+
+    .blinking-cursor::after {
+      content: '▋';
+      color: var(--color-cyan);
+      animation: blinkCursor 0.8s infinite;
+    }
+
+    @keyframes blinkCursor {
+      0%, 100% { opacity: 0; }
+      50% { opacity: 1; }
+    }
+
     .map-dashboard {
+      flex: 3;
       background-color: rgba(13, 21, 37, 0.7);
       backdrop-filter: blur(12px);
       -webkit-backdrop-filter: blur(12px);
@@ -855,7 +973,7 @@
       font-family: var(--font-body);
       font-size: 0.9rem;
       font-weight: 300;
-      color: var(--color-text-dark-muted);
+      color: rgba(255, 255, 255, 0.65);
       margin-top: 2rem;
     }
     
@@ -1124,6 +1242,25 @@
     .is-visible .delay-4 { transition-delay: 0.6s; }
     
     /* Responsive Adaptations */
+    @media (max-width: 1200px) {
+      .dashboard-layout-wrapper {
+        flex-direction: column;
+        align-items: center;
+      }
+      
+      .hud-floating-status,
+      .hud-floating-logs {
+        max-width: 100%;
+        width: 100%;
+        min-height: auto;
+        animation: none;
+      }
+      
+      .map-dashboard {
+        width: 100%;
+      }
+    }
+
     @media (max-width: 1024px) {
       .grid-split {
         gap: 3rem;
@@ -1458,6 +1595,105 @@
   }
   .hero-hud-left, .hero-hud-right {
     display: none;
+  }
+}
+
+/* Enhanced Background visuals & animations */
+.cosmic-network-grid {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: min(130vh, 95vw);
+  height: min(130vh, 95vw);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  opacity: 0.14;
+  z-index: 1;
+  animation: cosmicRotate 140s infinite linear;
+}
+
+@keyframes cosmicRotate {
+  from { transform: translate(-50%, -50%) rotate(0deg); }
+  to { transform: translate(-50%, -50%) rotate(360deg); }
+}
+
+.cosmic-ring {
+  fill: none;
+  stroke: var(--color-cyan);
+  stroke-width: 1px;
+  stroke-dasharray: 4 15;
+}
+
+.cosmic-line {
+  stroke: rgba(0, 240, 255, 0.2);
+  stroke-width: 1px;
+  stroke-dasharray: 6 6;
+}
+
+.cosmic-node {
+  fill: var(--color-cyan);
+  filter: drop-shadow(0 0 3px var(--color-cyan));
+}
+
+
+
+.monsoon-rain-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 1;
+  overflow: hidden;
+}
+
+.monsoon-streak {
+  position: absolute;
+  top: -100px;
+  width: 1.5px;
+  height: 90px;
+  background: linear-gradient(to bottom, transparent, rgba(0, 240, 255, 0.4));
+  transform: rotate(15deg);
+  animation: monsoonFall linear infinite;
+}
+
+@keyframes monsoonFall {
+  0% { transform: translateY(-100px) rotate(15deg); opacity: 0; }
+  10%, 90% { opacity: 1; }
+  100% { transform: translateY(115vh) rotate(15deg); opacity: 0; }
+}
+
+.floating-nodes-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 1;
+  overflow: hidden;
+}
+
+.bg-floating-node {
+  position: absolute;
+  border-radius: 50%;
+  box-shadow: 0 0 12px currentColor;
+  opacity: 0.18;
+  animation: floatNodes infinite ease-in-out;
+}
+
+@keyframes floatNodes {
+  0%, 100% {
+    transform: translate(0, 0) scale(1);
+  }
+  33% {
+    transform: translate(40px, -50px) scale(1.25);
+    opacity: 0.35;
+  }
+  66% {
+    transform: translate(-30px, 30px) scale(0.75);
+    opacity: 0.1;
   }
 }
     
