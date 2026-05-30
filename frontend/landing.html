@@ -251,19 +251,6 @@
       pointer-events: none;
     }
     
-    /* Vertical red line from center of Earth down to bottom of viewport */
-    .center-red-line {
-      position: absolute;
-      bottom: 0;
-      left: 50%;
-      transform: translateX(-50%);
-      width: 1.5px;
-      height: 35vh; /* starts exactly from the Earth curve edge */
-      background-color: var(--color-crimson);
-      z-index: 3;
-      box-shadow: 0 0 6px rgba(255, 42, 75, 0.6);
-    }
-    
     /* Vertical scroll indicator on the left side */
     .scroll-indicator-left {
       position: absolute;
@@ -1180,9 +1167,6 @@
     
     <!-- Earth curve at the bottom -->
     <div class="earth-horizon-box"></div>
-    
-    <!-- Vertical red center line going down -->
-    <div class="center-red-line"></div>
     
     <!-- Vertical scroll indicator on the left -->
     <div class="scroll-indicator-left">
