@@ -203,11 +203,13 @@
       width: 200vw;
       height: 200vw;
       border-radius: 50%;
+      background-color: var(--color-bg-space);
       background-image: 
-        linear-gradient(to bottom, rgba(3, 6, 17, 0) 0%, rgba(3, 6, 17, 0.2) 15%, rgba(3, 6, 17, 0.65) 45%, rgba(3, 6, 17, 1) 95%),
-        url('https://images.unsplash.com/photo-1614728894747-a83421e2b9c9?auto=format&fit=crop&w=1920&q=80');
-      background-size: cover;
-      background-position: center 22%;
+        linear-gradient(to bottom, rgba(3, 6, 17, 0) 0%, rgba(3, 6, 17, 0.3) 15vh, rgba(3, 6, 17, 1) 35vh),
+        url('./public/earth-horizon.png');
+      background-size: 100vw auto;
+      background-position: center -4vw;
+      background-repeat: no-repeat;
       box-shadow: 
         0 -10px 45px rgba(0, 240, 255, 0.85),  /* Vibrant cyan halo */
         0 -25px 120px rgba(0, 240, 255, 0.4),  /* Extended soft cyan atmospheric dispersion */
@@ -1092,8 +1094,9 @@
         width: 320vw;
         height: 320vw;
         bottom: calc(35vh - 320vw);
-        background-size: cover;
-        background-position: center 22%;
+        background-size: 100vw auto;
+        background-position: center -4vw;
+        background-repeat: no-repeat;
       }
       
       .scroll-indicator-left {
