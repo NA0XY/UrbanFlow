@@ -38,6 +38,8 @@ from torch.optim.lr_scheduler import ReduceLROnPlateau, LambdaLR
 from torch.optim.swa_utils import AveragedModel, SWALR, update_bn
 from tqdm.auto import tqdm
 import yaml
+import joblib
+from sklearn.isotonic import IsotonicRegression
 
 try:
     import wandb
@@ -153,23 +155,24 @@ def is_cuda_oom(exc: BaseException) -> bool:
     return isinstance(exc, torch.OutOfMemoryError) or "out of memory" in str(exc).lower()
 
 
-def build_resume_config(args) -> dict:
+def build_resume_config(args, config: dict) -> dict:
+    # Merge command-line overrides with config
     return {
         "city":       args.city.lower(),
         "source":     args.source,
         "exp_name":   args.exp_name,
-        "epochs":     args.epochs,
-        "lr":         args.lr,
-        "batch_size": args.batch_size,
-        "seq_len":    args.seq_len,
-        "hidden":     args.hidden,
-        "use_gat":    bool(args.use_gat),
-        "hierarchical": bool(args.hierarchical),
-        "grad_accum_steps": args.grad_accum_steps,
-        "curriculum": bool(args.curriculum),
+        "epochs":     args.epochs or config["training"]["epochs"],
+        "lr":         args.lr or config["training"]["learning_rate"],
+        "batch_size": args.batch_size or config["training"]["batch_size"],
+        "seq_len":    args.seq_len or config["hydrology"]["time_of_concentration_hours"],
+        "hidden":     args.hidden or config["architecture"]["hidden_dim"],
+        "use_gat":    args.use_gat if args.use_gat is not None else (config["architecture"]["model_type"] == "gatv2"),
+        "hierarchical": args.hierarchical if args.hierarchical is not None else config["architecture"]["use_hierarchical"],
+        "grad_accum_steps": args.grad_accum_steps or config["training"]["grad_accum_steps"],
+        "curriculum": args.curriculum if args.curriculum is not None else config["training"]["curriculum"],
         "smoke":      bool(args.smoke),
         "dev":        bool(args.dev),
-        "seed":       args.seed,
+        "seed":       args.seed or config["training"]["seed"],
     }
 
 
@@ -258,6 +261,12 @@ def compute_data_hash(*file_paths: Path) -> str:
             for chunk in iter(lambda: f.read(1024 * 1024), b""):
                 h.update(chunk)
     return h.hexdigest()
+
+
+# ------------------ Config loading ------------------
+def load_config(config_path: str = "config.yaml") -> dict:
+    with open(config_path, "r") as f:
+        return yaml.safe_load(f)
 
 
 def resolve_static_feature_path(data_dir: Path, city: str) -> Path:
@@ -2390,6 +2399,8 @@ def eval_epoch(
         # best_threshold / best_f1 are informational - do not use for model selection.
         "best_threshold": best_thr_metrics["threshold"],
         "best_f1":        best_thr_metrics["f1"],
+        "preds":          all_preds,
+        "labels":         all_labels,
     }
 
 
@@ -2418,12 +2429,12 @@ def main():
     parser.add_argument("--source",   default="openmeteo", choices=["openmeteo", "imerg"])
     parser.add_argument("--exp_name", type=str, default="",
                         help="Optional tag for a separate experiment folder")
-    parser.add_argument("--epochs",       type=int,   default=30)
-    parser.add_argument("--lr",           type=float, default=1e-3)
-    parser.add_argument("--batch_size",   type=int,   default=16)
-    parser.add_argument("--seq_len",      type=int,   default=6)
-    parser.add_argument("--hidden",       type=int,   default=128)
-    parser.add_argument("--use_gat",      action="store_true")
+    parser.add_argument("--epochs",       type=int,   default=None)
+    parser.add_argument("--lr",           type=float, default=None)
+    parser.add_argument("--batch_size",   type=int,   default=None)
+    parser.add_argument("--seq_len",      type=int,   default=None)
+    parser.add_argument("--hidden",       type=int,   default=None)
+    parser.add_argument("--use_gat",      action="store_true", default=None)
     parser.add_argument("--num_workers",  type=int,   default=get_available_cpu_count(),
                         help="DataLoader worker count; defaults to available CPU cores, set 0 for debugging")
     parser.add_argument("--persistent_workers", action="store_true",
@@ -2437,17 +2448,17 @@ def main():
                         help="Progress rendering: auto disables tqdm outside TTY")
     parser.add_argument("--min_batch_size", type=int, default=1,
                         help="Smallest batch size to fall back to after CUDA OOM")
-    parser.add_argument("--early_stop_patience", type=int, default=15,
+    parser.add_argument("--early_stop_patience", type=int, default=None,
                         help="Stop a fold after this many epochs without validation F1 improvement")
-    parser.add_argument("--early_stop_min_delta", type=float, default=1e-3,
+    parser.add_argument("--early_stop_min_delta", type=float, default=None,
                         help="Minimum validation F1 improvement to reset early stopping")
-    parser.add_argument("--grad_accum_steps", type=int, default=1)
-    parser.add_argument("--curriculum", action="store_true")
+    parser.add_argument("--grad_accum_steps", type=int, default=None)
+    parser.add_argument("--curriculum", action="store_true", default=None)
     parser.add_argument("--swa_start_epoch", type=int, default=None)
     parser.add_argument("--use_wandb", action="store_true")
     parser.add_argument("--dev", action="store_true")
-    parser.add_argument("--hierarchical", action="store_true")
-    parser.add_argument("--lambda_physics", type=float, default=0.01)
+    parser.add_argument("--hierarchical", action="store_true", default=None)
+    parser.add_argument("--lambda_physics", type=float, default=None)
     parser.add_argument("--push_s3", action="store_true")
     parser.add_argument("--pretrained_from", type=str, default=None)
     parser.add_argument("--freeze_spatial_layers", type=int, default=0)
@@ -2455,27 +2466,70 @@ def main():
                         help="Start fresh instead of resuming the latest checkpoint")
     parser.add_argument("--smoke",      action="store_true",
                         help="Quick test with minimal data (200 timesteps)")
-    parser.add_argument("--seed",       type=int, default=42)
+    parser.add_argument("--seed",       type=int, default=None)
+    parser.add_argument("--config",     type=str, default="config.yaml",
+                        help="Path to YAML configuration file")
     args = parser.parse_args()
     configure_streams()
 
+    # Load config
+    config = load_config(args.config)
+    city = args.city.lower()
+    source = args.source
+    data_dir = get_data_dir()
+
+    # Merge command-line overrides with config
+    cfg = config.copy()
+    for key in ["epochs", "lr", "batch_size", "seq_len", "hidden",
+                "early_stop_patience", "early_stop_min_delta",
+                "grad_accum_steps", "swa_start_epoch", "lambda_physics"]:
+        val = getattr(args, key, None)
+        if val is not None:
+            if key in cfg.get("training", {}):
+                cfg["training"][key] = val
+            elif key in cfg.get("hydrology", {}):
+                cfg["hydrology"][key] = val
+            elif key in cfg.get("loss", {}):
+                cfg["loss"][key] = val
+    if args.use_gat is not None:
+        cfg["architecture"]["model_type"] = "gatv2" if args.use_gat else "gcn"
+    if args.hierarchical is not None:
+        cfg["architecture"]["use_hierarchical"] = args.hierarchical
+    if args.curriculum is not None:
+        cfg["training"]["curriculum"] = args.curriculum
+    if args.seed is not None:
+        cfg["training"]["seed"] = args.seed
+
+    # Extract parameters from merged config
+    seq_len             = cfg["hydrology"]["time_of_concentration_hours"]
+    hidden              = cfg["architecture"]["hidden_dim"]
+    hierarchical        = cfg["architecture"]["use_hierarchical"]
+    epochs              = cfg["training"]["epochs"]
+    lr                  = cfg["training"]["learning_rate"]
+    batch_size          = cfg["training"]["batch_size"]
+    seed                = cfg["training"]["seed"]
+    early_stop_patience = cfg["training"]["early_stop_patience"]
+    early_stop_min_delta = cfg["training"]["early_stop_min_delta"]
+    grad_accum_steps    = cfg["training"]["grad_accum_steps"]
+    curriculum          = cfg["training"]["curriculum"]
+    swa_start_epoch_cfg = cfg["training"].get("swa_start_epoch", int(0.8 * epochs))
+    lambda_physics      = cfg["loss"]["lambda_physics"]
+
     if args.dev:
-        args.epochs = min(args.epochs, 3)
+        epochs = min(epochs, 3)
         print("\n" + "=" * 56, flush=True)
         print("WARNING DEV MODE: 100 nodes, 2 years, 3 epochs", flush=True)
         print("=" * 56 + "\n", flush=True)
 
-    seed_everything(args.seed)
-    device     = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    seed_everything(seed)
+    device      = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp_enabled = (device.type == "cuda") and (not args.no_amp)
-    print(f"?? Device: {device}  |  AMP: {amp_enabled}", flush=True)
+    print(f"Device: {device}  |  AMP: {amp_enabled}", flush=True)
 
-    city     = args.city.lower()
-    use_tqdm = should_use_tqdm(args.progress_mode)
-    data_dir = get_data_dir()
-    exp_root = data_dir / "experiments" / "model_outputs" / args.source
+    use_tqdm    = should_use_tqdm(args.progress_mode)
+    exp_root    = data_dir / "experiments" / "model_outputs" / source
 
-    resume_name = f"{city}_{args.source}"
+    resume_name = f"{city}_{source}"
     if args.exp_name:
         resume_name += f"_{args.exp_name}"
     if args.smoke:
@@ -2483,158 +2537,30 @@ def main():
     if args.dev:
         resume_name += "_dev"
 
-    resume_dir        = exp_root / f"_resume_{resume_name}"
-    checkpoints_dir   = resume_dir / "checkpoints"
-    resume_state_path = resume_dir / "resume_state.json"
-    runtime_log_path  = resume_dir / "training_runtime_log.jsonl"
-    resume_config     = build_resume_config(args)
-    saved_state       = None if args.no_resume else load_resume_state(resume_state_path)
-
-    if (
-        saved_state
-        and saved_state.get("status") != "completed"
-        and saved_state.get("config") == resume_config
-    ):
-        run_id          = saved_state["run_id"]
-        exp_dir         = Path(saved_state["exp_dir"])
-        all_metrics     = list(saved_state.get("all_metrics", []))
-        resume_fold_idx = int(saved_state.get("current_fold_idx", 0))
-        resume_epoch    = int(saved_state.get("next_epoch", 1))
-        print(
-            f"??  Resuming run {run_id} from fold {resume_fold_idx + 1}, "
-            f"epoch {resume_epoch}",
-            flush=True,
-        )
+    # Determine which model types to train (A/B dual-model support)
+    if not args.use_gat and cfg["architecture"].get("run_both", False):
+        model_types = ["gcn", "gatv2"]
     else:
-        run_id          = f"{resume_name}_{uuid.uuid4().hex[:8]}"
-        exp_dir         = exp_root / run_id
-        all_metrics     = []
-        resume_fold_idx = 0
-        resume_epoch    = 1
-        saved_state     = None
-        resume_dir.mkdir(parents=True, exist_ok=True)
-        save_resume_state(resume_state_path, {
-            "run_id":            run_id,
-            "exp_dir":           str(exp_dir),
-            "status":            "running",
-            "config":            resume_config,
-            "created_at":        utc_now_iso(),
-            "updated_at":        utc_now_iso(),
-            "current_fold_idx":  0,
-            "next_epoch":        1,
-            "all_metrics":       [],
-            "batch_size":        args.batch_size,
-            "best_f1":           0.0,
-            "stale_epochs":      0,
-        })
+        model_types = [cfg["architecture"]["model_type"]]
 
-    exp_dir.mkdir(parents=True, exist_ok=True)
-    checkpoints_dir.mkdir(parents=True, exist_ok=True)
-    append_jsonl(runtime_log_path, {
-        "event":     "run_started",
-        "run_id":    run_id,
-        "timestamp": utc_now_iso(),
-        "resume":    bool(saved_state),
-        "config":    resume_config,
-        "exp_dir":   str(exp_dir),
-    })
-    wandb_run = None
-    if args.use_wandb:
-        if WANDB_AVAILABLE:
-            wandb_run = wandb.init(
-                project="urbanflow",
-                name=args.exp_name or f"{city}-{run_id[:8]}",
-                config=vars(args),
-            )
-        else:
-            print("WARN Weights & Biases requested but wandb is not installed.", flush=True)
-    print(f"?? Training data root: {data_dir}", flush=True)
-    print(f"?? Final artifact dir: {exp_dir}", flush=True)
-    print(f"??  Resume state dir:  {resume_dir}", flush=True)
-    print(f"?? Checkpoints dir:   {checkpoints_dir}", flush=True)
-    print(f"?? Progress mode:      {'tqdm' if use_tqdm else 'plain'}", flush=True)
-
-    # -- Mutable runtime state (updated in signal handler) --
-    runtime_state = {
-        "fold_idx":   None,
-        "epoch":      None,
-        "batch_size": args.batch_size,
-        "best_f1":    0.0,
-        "stale_epochs": 0,
-    }
-
-    def persist_interrupted_state(signame: str) -> None:
-        append_jsonl(runtime_log_path, {
-            "event":        "run_interrupted",
-            "run_id":       run_id,
-            "timestamp":    utc_now_iso(),
-            "signal":       signame,
-            "fold":         None if runtime_state["fold_idx"] is None
-                            else runtime_state["fold_idx"] + 1,
-            "epoch":        runtime_state["epoch"],
-            "batch_size":   runtime_state["batch_size"],
-            "best_f1":      runtime_state["best_f1"],
-            "stale_epochs": runtime_state["stale_epochs"],
-        })
-        base        = load_resume_state(resume_state_path) or {}
-        created_at  = base.get("created_at", utc_now_iso())
-        save_resume_state(resume_state_path, {
-            "run_id":            run_id,
-            "exp_dir":           str(exp_dir),
-            "status":            "interrupted",
-            "config":            resume_config,
-            "created_at":        created_at,
-            "updated_at":        utc_now_iso(),
-            "current_fold_idx":  runtime_state["fold_idx"] or 0,
-            "next_epoch":        runtime_state["epoch"] or 1,
-            "all_metrics":       base.get("all_metrics", all_metrics),
-            "batch_size":        runtime_state["batch_size"],
-            "best_f1":           runtime_state["best_f1"],
-            "stale_epochs":      runtime_state["stale_epochs"],
-            "last_signal":       signame,
-        })
-
-    def _signal_handler(signum, _frame):
-        signame = signal.Signals(signum).name
-        print(f"\n??  Received {signame}; saving resume state before exit.", flush=True)
-        persist_interrupted_state(signame)
-        raise SystemExit(128 + signum)
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, _signal_handler)
-
-    def record_progress(payload):
-        append_jsonl(runtime_log_path, {
-            "event":     "batch_progress",
-            "run_id":    run_id,
-            "timestamp": utc_now_iso(),
-            **payload,
-        })
-
-    # -- Static data (kept on CPU until validation passes) --
-    static_payload = load_or_build_static_graph_cache(data_dir, city)
-    X_static_cpu = static_payload["x_static"]
-    hex_ids = list(static_payload["hex_ids"])
-    feat_cols = list(static_payload["feature_cols"])
-    edge_index_cpu = static_payload["edge_index"]
-    edge_attr_cpu = static_payload["edge_attr"]
+    # Load static data once (shared across model types)
+    static_payload    = load_or_build_static_graph_cache(data_dir, city)
+    X_static_cpu      = static_payload["x_static"]
+    hex_ids           = list(static_payload["hex_ids"])
+    feat_cols         = list(static_payload["feature_cols"])
+    edge_index_cpu    = static_payload["edge_index"]
+    edge_attr_cpu     = static_payload["edge_attr"]
     if args.dev:
-        max_nodes = min(100, len(hex_ids))
-        keep_mask = (edge_index_cpu[0] < max_nodes) & (edge_index_cpu[1] < max_nodes)
-        X_static_cpu = X_static_cpu[:max_nodes]
-        hex_ids = hex_ids[:max_nodes]
+        max_nodes      = min(100, len(hex_ids))
+        keep_mask      = (edge_index_cpu[0] < max_nodes) & (edge_index_cpu[1] < max_nodes)
+        X_static_cpu   = X_static_cpu[:max_nodes]
+        hex_ids        = hex_ids[:max_nodes]
         edge_index_cpu = edge_index_cpu[:, keep_mask]
-        edge_attr_cpu = edge_attr_cpu[keep_mask] if edge_attr_cpu is not None else None
-    elevation_idx = find_feature_index(feat_cols, ["elevation_m", "elevation"])
-    elevation_tensor_cpu = (
-        X_static_cpu[:, elevation_idx] if elevation_idx is not None else None
-    )
-    X_static = None
-    edge_index = None
-    edge_attr = None
-    elevation_tensor = None
+        edge_attr_cpu  = edge_attr_cpu[keep_mask] if edge_attr_cpu is not None else None
+    elevation_idx        = find_feature_index(feat_cols, ["elevation_m", "elevation"])
+    elevation_tensor_cpu = X_static_cpu[:, elevation_idx] if elevation_idx is not None else None
 
-    # -- Resolve available years --
+    # Resolve available years
     weather_path = (
         data_dir / "processed" / city / "weather_high_res"
         / f"{city}_hourly_weather_nodes.parquet"
@@ -2646,13 +2572,13 @@ def main():
     del ts_table
     gc.collect()
 
-    # -- Build CV splits --
+    # Build CV splits
     if args.dev:
         dev_years = ts_years[: min(len(ts_years), 4)]
         splits = []
         for start_idx in range(max(min(len(dev_years) - 2, 2), 0)):
             train_years = dev_years[start_idx : start_idx + 2]
-            val_years = dev_years[start_idx + 2 : start_idx + 3]
+            val_years   = dev_years[start_idx + 2 : start_idx + 3]
             if len(train_years) == 2 and len(val_years) == 1:
                 splits.append((train_years, val_years))
         if not splits and len(ts_years) >= 3:
@@ -2661,653 +2587,780 @@ def main():
     else:
         splits = list(expanding_window_splits(ts_years))
 
-    dyn_cols = get_dynamic_feature_columns(data_dir, city)
+    dyn_cols  = get_dynamic_feature_columns(data_dir, city)
+    cache_dir = get_shared_training_cache_dir(city, source)
     gc.collect()
 
+    # --- Outer loop: one full training run per model type ---
+    for model_type in model_types:
+        use_gat  = (model_type == "gatv2")
+        exp_tag  = f"{resume_name}_{model_type}"
+        exp_dir  = exp_root / exp_tag
+        checkpoints_dir   = exp_dir / "checkpoints"
+        resume_dir        = exp_root / f"_resume_{exp_tag}"
+        resume_state_path = resume_dir / "resume_state.json"
+        runtime_log_path  = resume_dir / "training_runtime_log.jsonl"
+        resume_config     = build_resume_config(args, cfg)
 
-    # Track the single best (fold, epoch) pair across all CV folds.
-    best_fold_checkpoint_path: Optional[Path] = None
-    best_fold_f1: float = float("-inf")
-    best_fold_meta: dict[str, int] = {"fold": 0, "epoch": 0}
-    swa_export_path: Optional[Path] = None
-    cache_dir = get_shared_training_cache_dir(city, args.source)
+        saved_state = None if args.no_resume else load_resume_state(resume_state_path)
 
-    print(f"?? Expanding-window splits: {len(splits)} folds", flush=True)
+        if (
+            saved_state
+            and saved_state.get("status") != "completed"
+            and saved_state.get("config") == resume_config
+        ):
+            run_id          = saved_state["run_id"]
+            exp_dir         = Path(saved_state["exp_dir"])
+            all_metrics     = list(saved_state.get("all_metrics", []))
+            resume_fold_idx = int(saved_state.get("current_fold_idx", 0))
+            resume_epoch    = int(saved_state.get("next_epoch", 1))
+            print(
+                f"Resuming run {run_id} from fold {resume_fold_idx + 1}, "
+                f"epoch {resume_epoch}",
+                flush=True,
+            )
+        else:
+            run_id          = f"{exp_tag}_{uuid.uuid4().hex[:8]}"
+            exp_dir         = exp_root / run_id
+            all_metrics     = []
+            resume_fold_idx = 0
+            resume_epoch    = 1
+            saved_state     = None
+            resume_dir.mkdir(parents=True, exist_ok=True)
+            save_resume_state(resume_state_path, {
+                "run_id":            run_id,
+                "exp_dir":           str(exp_dir),
+                "status":            "running",
+                "config":            resume_config,
+                "created_at":        utc_now_iso(),
+                "updated_at":        utc_now_iso(),
+                "current_fold_idx":  0,
+                "next_epoch":        1,
+                "all_metrics":       [],
+                "batch_size":        batch_size,
+                "best_f1":           0.0,
+                "stale_epochs":      0,
+            })
 
-    pbar_split = tqdm(
-        splits, desc="Overall CV Progress", unit="fold", disable=not use_tqdm
-    )
-    for fold_idx, (train_years, val_years) in enumerate(pbar_split):
-        if fold_idx < resume_fold_idx:
-            print(f"? Skipping completed fold {fold_idx + 1} from resumed state",
-                  flush=True)
-            continue
-
-        print(f"\n{'=' * 50}")
-        print(f"  FOLD {fold_idx + 1}: Train {train_years[0]}-{train_years[-1]}"
-              f" ? Val {val_years[0]}-{val_years[-1]}")
-        print(f"{'=' * 50}")
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        checkpoints_dir.mkdir(parents=True, exist_ok=True)
         append_jsonl(runtime_log_path, {
-            "event":       "fold_started",
-            "run_id":      run_id,
-            "timestamp":   utc_now_iso(),
-            "fold":        fold_idx + 1,
-            "train_years": train_years,
-            "val_years":   val_years,
+            "event":     "run_started",
+            "run_id":    run_id,
+            "timestamp": utc_now_iso(),
+            "resume":    bool(saved_state),
+            "config":    resume_config,
+            "exp_dir":   str(exp_dir),
         })
 
-        # -- Load fold data --
-        fold_years = list(train_years) + list(val_years)
-        print(f"?? Loading data for years: {fold_years}", flush=True)
-        dynamic_tensor, label_tensor, timestamps, dyn_cols = load_fold_tensors(
-            data_dir=data_dir,
-            city=city,
-            source=args.source,
-            fold_years=fold_years,
-            train_years=list(train_years),
-            hex_ids=hex_ids,
-            cache_root=cache_dir.parent.parent,
-        )
-
-        print("?? Fold tensors ready.", flush=True)
-        if args.smoke:
-            timestamps = timestamps[:200]
-            print(f"   ?? Smoke mode: {len(timestamps)} timesteps", flush=True)
-            dynamic_tensor = dynamic_tensor[:len(timestamps)]
-            label_tensor = label_tensor[:len(timestamps)]
-        if args.dev:
-            train_year_limit = sorted(set(train_years))[:2]
-            val_year_limit = sorted(set(val_years))[:1]
-            ts_arr_dev = pd.DatetimeIndex(timestamps)
-            year_keep_np = np.asarray(ts_arr_dev.year.isin(train_year_limit + val_year_limit), dtype=bool)
-            timestamps = [ts for ts, keep in zip(timestamps, year_keep_np) if keep]
-            year_keep = torch.as_tensor(year_keep_np, dtype=torch.bool)
-            dynamic_tensor = dynamic_tensor[year_keep]
-            label_tensor = label_tensor[year_keep]
-        gc.collect()
-
-        fold_validation_stats = collect_temporal_cache_validation_stats(
-            data_dir=data_dir,
-            city=city,
-            source=args.source,
-            years=fold_years,
-            dynamic_feature_names=dyn_cols,
-            train_years=list(train_years),
-            cache_root=cache_dir.parent.parent,
-        )
-
-        validate_urban_graph_data(
-            {
-                "x_static": X_static_cpu,
-                "x_dynamic": dynamic_tensor,
-                "edge_index": edge_index_cpu,
-                "edge_attr": edge_attr_cpu,
-                "static_feature_names": feat_cols,
-                "dynamic_feature_names": dyn_cols,
-                "dynamic_is_scaled": True,
-                "elevation_idx": elevation_idx,
-                "rainfall_idx": fold_validation_stats.get("rainfall_idx"),
-                "raw_rainfall_min": fold_validation_stats.get("raw_rainfall_min"),
-            },
-            city_name=city.title(),
-        )
-
-        if X_static is None:
-            X_static = X_static_cpu.to(device)
-            edge_index = edge_index_cpu.to(device)
-            edge_attr = edge_attr_cpu.to(device) if edge_attr_cpu is not None else None
-            elevation_tensor = (
-                elevation_tensor_cpu.to(device) if elevation_tensor_cpu is not None else None
-            )
-
-        # -- Split into train / val subsets --
-        ts_arr     = pd.DatetimeIndex(timestamps)
-        train_mask = torch.as_tensor(np.asarray(ts_arr.year.isin(train_years), dtype=bool), dtype=torch.bool)
-        val_mask   = torch.as_tensor(np.asarray(ts_arr.year.isin(val_years), dtype=bool), dtype=torch.bool)
-
-        train_ds = FloodWindowDataset(
-            dynamic_tensor[train_mask], label_tensor[train_mask],
-            seq_len=args.seq_len,
-            dyn_cols=dyn_cols,
-            keep_dry_ratio=0.30,
-            augment=True,
-        )
-        # Validation keeps all eligible windows so metrics are unbiased.
-        val_ds = FloodWindowDataset(
-            dynamic_tensor[val_mask], label_tensor[val_mask],
-            seq_len=args.seq_len,
-            dyn_cols=dyn_cols,
-            keep_dry_ratio=1.0,
-            augment=False,
-        )
-
-        if len(train_ds) == 0 or len(val_ds) == 0:
-            print("  ??  Insufficient data for this fold, skipping.", flush=True)
-            continue
-
-        # -- Dynamic BCE loss weighting --
-        total_samples = label_tensor[train_mask].numel()
-        total_floods  = label_tensor[train_mask].sum().item()
-        if total_floods > 0:
-            raw_weight      = (total_samples - total_floods) / total_floods
-            dynamic_pos_weight = min(max(raw_weight, 1.0), 150.0)
-        else:
-            dynamic_pos_weight = 20.0
-        print(f"    ??  pos_weight for BCE: {dynamic_pos_weight:.2f}", flush=True)
-
-        criterion = UrbanFlowLoss(
-            pos_weight=dynamic_pos_weight,
-            # Hazard and risk labels are not yet available; disable those heads
-            # to prevent the loss from training them against fake zero targets.
-            w_mse=0.0,
-            w_risk=0.0,
-            w_graph=0.05,
-            lambda_physics=args.lambda_physics,
-        ).to(device)
-
-        current_batch_size = (
-            int(saved_state.get("batch_size", args.batch_size))
-            if saved_state else args.batch_size
-        )
-        current_batch_size = max(args.min_batch_size, current_batch_size)
-
-        curriculum_sampler = CurriculumSampler(train_ds) if args.curriculum else None
-
-        def make_loaders(batch_size: int):
-            pin     = device.type == "cuda"
-            persist = args.persistent_workers and args.num_workers > 0
-            tl = torch.utils.data.DataLoader(
-                train_ds,
-                batch_size=batch_size,
-                shuffle=curriculum_sampler is None,
-                sampler=curriculum_sampler,
-                drop_last=True,
-                num_workers=args.num_workers, pin_memory=pin,
-                persistent_workers=persist,
-            )
-            vl = torch.utils.data.DataLoader(
-                val_ds, batch_size=batch_size, shuffle=False,
-                num_workers=args.num_workers, pin_memory=pin,
-                persistent_workers=persist,
-            )
-            return tl, vl
-
-        train_loader, val_loader = make_loaders(current_batch_size)
-
-        dyn_gb = (
-            dynamic_tensor.numel() * dynamic_tensor.element_size()
-            + label_tensor.numel() * label_tensor.element_size()
-        ) / (1024 ** 3)
-        print(
-            f"   Train windows: {len(train_ds):,} | Val windows: {len(val_ds):,} | "
-            f"Train batches: {len(train_loader):,} | Val batches: {len(val_loader):,} | "
-            f"Fold tensors: {dyn_gb:.2f} GB | Batch size: {current_batch_size}",
-            flush=True,
-        )
-
-        # -- Re-create model from scratch for this fold --
-        model = UrbanFlowSTGNN(
-            static_dim=X_static_cpu.shape[1],
-            dynamic_dim=len(dyn_cols),
-            hidden_dim=args.hidden,
-            seq_len=args.seq_len,
-            use_gat=args.use_gat,
-            hierarchical=args.hierarchical,
-        ).to(device)
-
-        if args.pretrained_from:
-            pretrain_root = REPO_ROOT / "model_training" / "weights" / args.pretrained_from
-            pretrain_ptr = pretrain_root / "latest_model.txt"
-            pretrain_path = pretrain_root / "best_model.pt"
-            if pretrain_ptr.exists():
-                candidate = pretrain_root / pretrain_ptr.read_text(encoding="utf-8").strip()
-                if candidate.exists():
-                    pretrain_path = candidate
-            if pretrain_path.exists():
-                pretrained_state = torch.load(pretrain_path, map_location=device)
-                if isinstance(pretrained_state, dict) and "model_state" in pretrained_state:
-                    pretrained_state = pretrained_state["model_state"]
-                model.load_state_dict(pretrained_state, strict=False)
-                print(f"OK Loaded pre-trained weights from: {args.pretrained_from}", flush=True)
+        wandb_run = None
+        if args.use_wandb:
+            if WANDB_AVAILABLE:
+                wandb_run = wandb.init(
+                    project="urbanflow",
+                    name=args.exp_name or f"{city}-{run_id[:8]}",
+                    config=vars(args),
+                )
             else:
-                print(f"WARN Pre-trained weights not found at {pretrain_path}, training from scratch.", flush=True)
+                print("WARN Weights & Biases requested but wandb is not installed.", flush=True)
 
-        if args.freeze_spatial_layers > 0:
-            for i, block in enumerate(model.spatial_blocks):
-                if i < args.freeze_spatial_layers:
-                    for param in block.parameters():
-                        param.requires_grad = False
-            print(f"Froze first {args.freeze_spatial_layers} spatial blocks for fine-tuning.", flush=True)
+        print(f"\n=== Training {model_type.upper()} model ===", flush=True)
+        print(f"Training data root: {data_dir}", flush=True)
+        print(f"Final artifact dir: {exp_dir}", flush=True)
+        print(f"Resume state dir:   {resume_dir}", flush=True)
+        print(f"Checkpoints dir:    {checkpoints_dir}", flush=True)
+        print(f"Progress mode:      {'tqdm' if use_tqdm else 'plain'}", flush=True)
 
-        # Exclude biases and LayerNorm parameters from weight decay
-        decay_params = []
-        no_decay_params = []
-        for name, param in model.named_parameters():
-            if not param.requires_grad:
+        # Mutable runtime state (updated in signal handler)
+        runtime_state = {
+            "fold_idx":    None,
+            "epoch":       None,
+            "batch_size":  batch_size,
+            "best_f1":     0.0,
+            "stale_epochs": 0,
+        }
+
+        def persist_interrupted_state(signame: str) -> None:
+            append_jsonl(runtime_log_path, {
+                "event":        "run_interrupted",
+                "run_id":       run_id,
+                "timestamp":    utc_now_iso(),
+                "signal":       signame,
+                "fold":         None if runtime_state["fold_idx"] is None
+                                else runtime_state["fold_idx"] + 1,
+                "epoch":        runtime_state["epoch"],
+                "batch_size":   runtime_state["batch_size"],
+                "best_f1":      runtime_state["best_f1"],
+                "stale_epochs": runtime_state["stale_epochs"],
+            })
+            base       = load_resume_state(resume_state_path) or {}
+            created_at = base.get("created_at", utc_now_iso())
+            save_resume_state(resume_state_path, {
+                "run_id":            run_id,
+                "exp_dir":           str(exp_dir),
+                "status":            "interrupted",
+                "config":            resume_config,
+                "created_at":        created_at,
+                "updated_at":        utc_now_iso(),
+                "current_fold_idx":  runtime_state["fold_idx"] or 0,
+                "next_epoch":        runtime_state["epoch"] or 1,
+                "all_metrics":       base.get("all_metrics", all_metrics),
+                "batch_size":        runtime_state["batch_size"],
+                "best_f1":           runtime_state["best_f1"],
+                "stale_epochs":      runtime_state["stale_epochs"],
+                "last_signal":       signame,
+            })
+
+        def _signal_handler(signum, _frame):
+            signame = signal.Signals(signum).name
+            print(f"\nReceived {signame}; saving resume state before exit.", flush=True)
+            persist_interrupted_state(signame)
+            raise SystemExit(128 + signum)
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, _signal_handler)
+
+        def record_progress(payload):
+            append_jsonl(runtime_log_path, {
+                "event":     "batch_progress",
+                "run_id":    run_id,
+                "timestamp": utc_now_iso(),
+                **payload,
+            })
+
+        # Move static graph tensors to device
+        X_static       = X_static_cpu.to(device)
+        edge_index     = edge_index_cpu.to(device)
+        edge_attr      = edge_attr_cpu.to(device) if edge_attr_cpu is not None else None
+        elevation_tensor = elevation_tensor_cpu.to(device) if elevation_tensor_cpu is not None else None
+
+        # Track the single best (fold, epoch) pair across all CV folds.
+        best_fold_checkpoint_path: Optional[Path] = None
+        best_fold_f1: float = float("-inf")
+        best_fold_meta: dict[str, int] = {"fold": 0, "epoch": 0}
+        swa_export_path: Optional[Path] = None
+
+        print(f"Expanding-window splits: {len(splits)} folds", flush=True)
+
+        pbar_split = tqdm(
+            splits, desc="Overall CV Progress", unit="fold", disable=not use_tqdm
+        )
+        for fold_idx, (train_years, val_years) in enumerate(pbar_split):
+            if fold_idx < resume_fold_idx:
+                print(f"Skipping completed fold {fold_idx + 1} from resumed state",
+                      flush=True)
                 continue
-            if "bias" in name or "norm" in name:
-                no_decay_params.append(param)
+
+            print(f"\n{'=' * 50}")
+            print(f"  FOLD {fold_idx + 1}: Train {train_years[0]}-{train_years[-1]}"
+                  f" -> Val {val_years[0]}-{val_years[-1]}")
+            print(f"{'=' * 50}")
+            append_jsonl(runtime_log_path, {
+                "event":       "fold_started",
+                "run_id":      run_id,
+                "timestamp":   utc_now_iso(),
+                "fold":        fold_idx + 1,
+                "train_years": train_years,
+                "val_years":   val_years,
+            })
+
+            # Load fold data
+            fold_years = list(train_years) + list(val_years)
+            print(f"Loading data for years: {fold_years}", flush=True)
+            dynamic_tensor, label_tensor, timestamps, dyn_cols = load_fold_tensors(
+                data_dir=data_dir,
+                city=city,
+                source=source,
+                fold_years=fold_years,
+                train_years=list(train_years),
+                hex_ids=hex_ids,
+                cache_root=cache_dir.parent.parent,
+            )
+
+            print("Fold tensors ready.", flush=True)
+            if args.smoke:
+                timestamps     = timestamps[:200]
+                print(f"   Smoke mode: {len(timestamps)} timesteps", flush=True)
+                dynamic_tensor = dynamic_tensor[:len(timestamps)]
+                label_tensor   = label_tensor[:len(timestamps)]
+            if args.dev:
+                train_year_limit = sorted(set(train_years))[:2]
+                val_year_limit   = sorted(set(val_years))[:1]
+                ts_arr_dev       = pd.DatetimeIndex(timestamps)
+                year_keep_np     = np.asarray(ts_arr_dev.year.isin(train_year_limit + val_year_limit), dtype=bool)
+                timestamps       = [ts for ts, keep in zip(timestamps, year_keep_np) if keep]
+                year_keep        = torch.as_tensor(year_keep_np, dtype=torch.bool)
+                dynamic_tensor   = dynamic_tensor[year_keep]
+                label_tensor     = label_tensor[year_keep]
+            gc.collect()
+
+            fold_validation_stats = collect_temporal_cache_validation_stats(
+                data_dir=data_dir,
+                city=city,
+                source=source,
+                years=fold_years,
+                dynamic_feature_names=dyn_cols,
+                train_years=list(train_years),
+                cache_root=cache_dir.parent.parent,
+            )
+
+            validate_urban_graph_data(
+                {
+                    "x_static":             X_static_cpu,
+                    "x_dynamic":            dynamic_tensor,
+                    "edge_index":           edge_index_cpu,
+                    "edge_attr":            edge_attr_cpu,
+                    "static_feature_names": feat_cols,
+                    "dynamic_feature_names": dyn_cols,
+                    "dynamic_is_scaled":    True,
+                    "elevation_idx":        elevation_idx,
+                    "rainfall_idx":         fold_validation_stats.get("rainfall_idx"),
+                    "raw_rainfall_min":     fold_validation_stats.get("raw_rainfall_min"),
+                },
+                city_name=city.title(),
+            )
+
+            # Split into train / val subsets
+            ts_arr     = pd.DatetimeIndex(timestamps)
+            train_mask = torch.as_tensor(np.asarray(ts_arr.year.isin(train_years), dtype=bool), dtype=torch.bool)
+            val_mask   = torch.as_tensor(np.asarray(ts_arr.year.isin(val_years), dtype=bool), dtype=torch.bool)
+
+            train_ds = FloodWindowDataset(
+                dynamic_tensor[train_mask], label_tensor[train_mask],
+                seq_len=seq_len,
+                dyn_cols=dyn_cols,
+                keep_dry_ratio=0.30,
+                augment=True,
+            )
+            val_ds = FloodWindowDataset(
+                dynamic_tensor[val_mask], label_tensor[val_mask],
+                seq_len=seq_len,
+                dyn_cols=dyn_cols,
+                keep_dry_ratio=1.0,
+                augment=False,
+            )
+
+            if len(train_ds) == 0 or len(val_ds) == 0:
+                print("  Insufficient data for this fold, skipping.", flush=True)
+                continue
+
+            # Dynamic BCE loss weighting
+            total_samples = label_tensor[train_mask].numel()
+            total_floods  = label_tensor[train_mask].sum().item()
+            if total_floods > 0:
+                raw_weight         = (total_samples - total_floods) / total_floods
+                dynamic_pos_weight = min(max(raw_weight, 1.0), 150.0)
             else:
-                decay_params.append(param)
-        no_decay_params.extend([param for param in criterion.parameters() if param.requires_grad])
-        optimizer = AdamW([
-            {"params": decay_params, "weight_decay": 1e-4},
-            {"params": no_decay_params, "weight_decay": 0.0},
-        ], lr=args.lr)
+                dynamic_pos_weight = 20.0
+            print(f"    pos_weight for BCE: {dynamic_pos_weight:.2f}", flush=True)
 
-        # ReduceLROnPlateau: compatible with early stopping (not epoch-count)
-        scheduler = ReduceLROnPlateau(
-            optimizer, mode="max", factor=0.5, patience=3,
-        )
-        # Linear warmup over the first 5 epochs
-        warmup_epochs = 5
-        warmup_scheduler = LambdaLR(
-            optimizer,
-            lr_lambda=lambda ep: min(1.0, (ep + 1) / warmup_epochs),
-        )
-        amp_scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
-        early_stopper = EarlyStopping(
-            patience=args.early_stop_patience,
-            min_delta=args.early_stop_min_delta,
-        )
-        swa_start_epoch = args.swa_start_epoch or max(1, int(np.ceil(args.epochs * 0.8)))
-        is_final_fold = fold_idx == (len(splits) - 1)
-        swa_model = AveragedModel(model).to(device) if is_final_fold else None
-        swa_scheduler = SWALR(optimizer, swa_lr=0.001) if is_final_fold else None
+            criterion = UrbanFlowLoss(
+                pos_weight=dynamic_pos_weight,
+                w_mse=0.0,
+                w_risk=0.0,
+                w_graph=0.05,
+                lambda_physics=lambda_physics,
+            ).to(device)
 
-        best_f1      = 0.0
-        stale_epochs = 0
-        cp_path      = None
-        start_epoch  = 1
+            current_batch_size = (
+                int(saved_state.get("batch_size", batch_size))
+                if saved_state else batch_size
+            )
+            current_batch_size = max(args.min_batch_size, current_batch_size)
 
-        # -- Resume checkpoint (if applicable) --
-        if fold_idx == resume_fold_idx and saved_state:
-            cp_path = checkpoints_dir / f"fold_{fold_idx + 1:02d}_epoch_{resume_epoch:03d}.pt"
-            if not cp_path.exists():
-                cp_path = find_latest_fold_checkpoint(
-                    checkpoints_dir, fold_idx, max_epoch=resume_epoch
+            curriculum_sampler = CurriculumSampler(train_ds) if curriculum else None
+
+            def make_loaders(bs: int):
+                pin     = device.type == "cuda"
+                persist = args.persistent_workers and args.num_workers > 0
+                tl = torch.utils.data.DataLoader(
+                    train_ds,
+                    batch_size=bs,
+                    shuffle=curriculum_sampler is None,
+                    sampler=curriculum_sampler,
+                    drop_last=True,
+                    num_workers=args.num_workers, pin_memory=pin,
+                    persistent_workers=persist,
                 )
-            if cp_path and cp_path.exists():
-                ckpt = torch.load(cp_path, map_location=device, weights_only=False)
-                model.load_state_dict(ckpt["model_state"])
-                optimizer.load_state_dict(ckpt["optimizer_state"])
-                scheduler.load_state_dict(ckpt["scheduler_state"])
-                if "warmup_scheduler_state" in ckpt:
-                    warmup_scheduler.load_state_dict(ckpt["warmup_scheduler_state"])
-                if "scaler_state" in ckpt and amp_enabled:
-                    amp_scaler.load_state_dict(ckpt["scaler_state"])
-                best_f1      = float(ckpt.get("best_f1", 0.0))
-                stale_epochs = int(ckpt.get("stale_epochs", 0))
-                early_stopper.best_f1 = best_f1
-                early_stopper.counter = stale_epochs
-                start_epoch  = min(int(ckpt.get("epoch", 0)) + 1, args.epochs)
-                print(
-                    f"   ? Loaded {cp_path.name}; resuming at epoch {start_epoch}",
-                    flush=True,
+                vl = torch.utils.data.DataLoader(
+                    val_ds, batch_size=bs, shuffle=False,
+                    num_workers=args.num_workers, pin_memory=pin,
+                    persistent_workers=persist,
                 )
-            else:
-                start_epoch = 1
-                print(
-                    f"   ? Resume state found for fold {fold_idx + 1} but no "
-                    f"checkpoint exists; restarting from epoch 1",
-                    flush=True,
-                )
+                return tl, vl
 
-        pbar_epoch = tqdm(
-            range(start_epoch, args.epochs + 1),
-            desc=f"Fold {fold_idx + 1}",
-            unit="epoch",
-            leave=False,
-            disable=not use_tqdm,
-        )
+            train_loader, val_loader = make_loaders(current_batch_size)
 
-        for epoch in pbar_epoch:
-            runtime_state["fold_idx"]   = fold_idx
-            runtime_state["epoch"]      = epoch
-            runtime_state["batch_size"] = current_batch_size
-            runtime_state["best_f1"]    = best_f1
-            runtime_state["stale_epochs"] = stale_epochs
-            if curriculum_sampler is not None:
-                curriculum_sampler.set_epoch(epoch)
-            if args.freeze_spatial_layers > 0 and epoch == 6:
-                for block in model.spatial_blocks:
-                    for param in block.parameters():
-                        param.requires_grad = True
-                print("Unfroze all spatial layers after epoch 5.", flush=True)
+            dyn_gb = (
+                dynamic_tensor.numel() * dynamic_tensor.element_size()
+                + label_tensor.numel() * label_tensor.element_size()
+            ) / (1024 ** 3)
+            print(
+                f"   Train windows: {len(train_ds):,} | Val windows: {len(val_ds):,} | "
+                f"Train batches: {len(train_loader):,} | Val batches: {len(val_loader):,} | "
+                f"Fold tensors: {dyn_gb:.2f} GB | Batch size: {current_batch_size}",
+                flush=True,
+            )
 
-            while True:  # retry loop for CUDA OOM
-                t0 = time.time()
-                print(
-                    f"   [Fold {fold_idx + 1}] Starting epoch {epoch}/{args.epochs} "
-                    f"with batch_size={current_batch_size}",
-                    flush=True,
-                )
-                try:
-                    train_loss = train_epoch(
-                        model, train_loader, criterion, optimizer,
-                        X_static, edge_index, edge_attr, device,
-                        elevation=elevation_tensor,
-                        scaler=amp_scaler, amp_enabled=amp_enabled,
-                        fold_idx=fold_idx + 1, epoch_idx=epoch,
-                        total_epochs=args.epochs,
-                        log_every_batches=args.log_every_batches,
-                        progress_callback=record_progress,
-                        grad_accum_steps=args.grad_accum_steps,
+            # Re-create model from scratch for this fold
+            model = UrbanFlowSTGNN(
+                static_dim=X_static_cpu.shape[1],
+                dynamic_dim=len(dyn_cols),
+                hidden_dim=hidden,
+                seq_len=seq_len,
+                use_gat=use_gat,
+                hierarchical=hierarchical,
+            ).to(device)
+
+            if args.pretrained_from:
+                pretrain_root = REPO_ROOT / "model_training" / "weights" / args.pretrained_from
+                pretrain_ptr  = pretrain_root / "latest_model.txt"
+                pretrain_path = pretrain_root / "best_model.pt"
+                if pretrain_ptr.exists():
+                    candidate = pretrain_root / pretrain_ptr.read_text(encoding="utf-8").strip()
+                    if candidate.exists():
+                        pretrain_path = candidate
+                if pretrain_path.exists():
+                    pretrained_state = torch.load(pretrain_path, map_location=device)
+                    if isinstance(pretrained_state, dict) and "model_state" in pretrained_state:
+                        pretrained_state = pretrained_state["model_state"]
+                    model.load_state_dict(pretrained_state, strict=False)
+                    print(f"OK Loaded pre-trained weights from: {args.pretrained_from}", flush=True)
+                else:
+                    print(f"WARN Pre-trained weights not found at {pretrain_path}, training from scratch.", flush=True)
+
+            if args.freeze_spatial_layers > 0:
+                for i, block in enumerate(model.spatial_blocks):
+                    if i < args.freeze_spatial_layers:
+                        for param in block.parameters():
+                            param.requires_grad = False
+                print(f"Froze first {args.freeze_spatial_layers} spatial blocks for fine-tuning.", flush=True)
+
+            # Exclude biases and LayerNorm parameters from weight decay
+            decay_params    = []
+            no_decay_params = []
+            for name, param in model.named_parameters():
+                if not param.requires_grad:
+                    continue
+                if "bias" in name or "norm" in name:
+                    no_decay_params.append(param)
+                else:
+                    decay_params.append(param)
+            no_decay_params.extend([param for param in criterion.parameters() if param.requires_grad])
+            optimizer = AdamW([
+                {"params": decay_params,    "weight_decay": 1e-4},
+                {"params": no_decay_params, "weight_decay": 0.0},
+            ], lr=lr)
+
+            scheduler = ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=3)
+            warmup_epochs    = cfg["training"].get("warmup_epochs", 5)
+            warmup_scheduler = LambdaLR(
+                optimizer,
+                lr_lambda=lambda ep: min(1.0, (ep + 1) / warmup_epochs),
+            )
+            amp_scaler    = torch.amp.GradScaler("cuda", enabled=amp_enabled)
+            early_stopper = EarlyStopping(
+                patience=early_stop_patience,
+                min_delta=early_stop_min_delta,
+            )
+            swa_start_epoch = args.swa_start_epoch or swa_start_epoch_cfg
+            is_final_fold   = fold_idx == (len(splits) - 1)
+            swa_model       = AveragedModel(model).to(device) if is_final_fold else None
+            swa_scheduler   = SWALR(optimizer, swa_lr=0.001) if is_final_fold else None
+
+            best_f1      = 0.0
+            stale_epochs = 0
+            cp_path      = None
+            start_epoch  = 1
+
+            # Resume checkpoint (if applicable)
+            if fold_idx == resume_fold_idx and saved_state:
+                cp_path = checkpoints_dir / f"fold_{fold_idx + 1:02d}_epoch_{resume_epoch:03d}.pt"
+                if not cp_path.exists():
+                    cp_path = find_latest_fold_checkpoint(
+                        checkpoints_dir, fold_idx, max_epoch=resume_epoch
                     )
-                    # Step warmup scheduler during warmup phase, then plateau scheduler
-                    if epoch <= warmup_epochs:
-                        warmup_scheduler.step()
-
-                    val_metrics = eval_epoch(
-                        model, val_loader, criterion,
-                        X_static, edge_index, edge_attr, device,
-                        elevation=elevation_tensor,
-                        amp_enabled=amp_enabled,
-                        fold_idx=fold_idx + 1, epoch_idx=epoch,
-                        total_epochs=args.epochs,
-                        log_every_batches=args.log_every_batches,
-                        progress_callback=record_progress,
-                        exp_dir=str(exp_dir),
-                        hex_ids=hex_ids,
-                    )
-                    elapsed = time.time() - t0
-                    break
-
-                except Exception as exc:
-                    if not is_cuda_oom(exc):
-                        raise
-                    if current_batch_size <= args.min_batch_size:
-                        raise
-                    new_bs = max(args.min_batch_size, current_batch_size // 2)
-                    if new_bs == current_batch_size:
-                        raise
+                if cp_path and cp_path.exists():
+                    ckpt = torch.load(cp_path, map_location=device, weights_only=False)
+                    model.load_state_dict(ckpt["model_state"])
+                    optimizer.load_state_dict(ckpt["optimizer_state"])
+                    scheduler.load_state_dict(ckpt["scheduler_state"])
+                    if "warmup_scheduler_state" in ckpt:
+                        warmup_scheduler.load_state_dict(ckpt["warmup_scheduler_state"])
+                    if "scaler_state" in ckpt and amp_enabled:
+                        amp_scaler.load_state_dict(ckpt["scaler_state"])
+                    best_f1      = float(ckpt.get("best_f1", 0.0))
+                    stale_epochs = int(ckpt.get("stale_epochs", 0))
+                    early_stopper.best_f1 = best_f1
+                    early_stopper.counter = stale_epochs
+                    start_epoch  = min(int(ckpt.get("epoch", 0)) + 1, epochs)
                     print(
-                        f"   [Fold {fold_idx + 1}] CUDA OOM at epoch {epoch}; "
-                        f"reducing batch {current_batch_size} ? {new_bs} and retrying",
+                        f"   Loaded {cp_path.name}; resuming at epoch {start_epoch}",
+                        flush=True,
+                    )
+                else:
+                    start_epoch = 1
+                    print(
+                        f"   Resume state found for fold {fold_idx + 1} but no "
+                        f"checkpoint exists; restarting from epoch 1",
+                        flush=True,
+                    )
+
+            pbar_epoch = tqdm(
+                range(start_epoch, epochs + 1),
+                desc=f"Fold {fold_idx + 1}",
+                unit="epoch",
+                leave=False,
+                disable=not use_tqdm,
+            )
+
+            for epoch in pbar_epoch:
+                runtime_state["fold_idx"]    = fold_idx
+                runtime_state["epoch"]       = epoch
+                runtime_state["batch_size"]  = current_batch_size
+                runtime_state["best_f1"]     = best_f1
+                runtime_state["stale_epochs"] = stale_epochs
+                if curriculum_sampler is not None:
+                    curriculum_sampler.set_epoch(epoch)
+                if args.freeze_spatial_layers > 0 and epoch == 6:
+                    for block in model.spatial_blocks:
+                        for param in block.parameters():
+                            param.requires_grad = True
+                    print("Unfroze all spatial layers after epoch 5.", flush=True)
+
+                while True:  # retry loop for CUDA OOM
+                    t0 = time.time()
+                    print(
+                        f"   [Fold {fold_idx + 1}] Starting epoch {epoch}/{epochs} "
+                        f"with batch_size={current_batch_size}",
+                        flush=True,
+                    )
+                    try:
+                        train_loss = train_epoch(
+                            model, train_loader, criterion, optimizer,
+                            X_static, edge_index, edge_attr, device,
+                            elevation=elevation_tensor,
+                            scaler=amp_scaler, amp_enabled=amp_enabled,
+                            fold_idx=fold_idx + 1, epoch_idx=epoch,
+                            total_epochs=epochs,
+                            log_every_batches=args.log_every_batches,
+                            progress_callback=record_progress,
+                            grad_accum_steps=grad_accum_steps,
+                        )
+                        if epoch <= warmup_epochs:
+                            warmup_scheduler.step()
+
+                        val_metrics = eval_epoch(
+                            model, val_loader, criterion,
+                            X_static, edge_index, edge_attr, device,
+                            elevation=elevation_tensor,
+                            amp_enabled=amp_enabled,
+                            fold_idx=fold_idx + 1, epoch_idx=epoch,
+                            total_epochs=epochs,
+                            log_every_batches=args.log_every_batches,
+                            progress_callback=record_progress,
+                            exp_dir=str(exp_dir),
+                            hex_ids=hex_ids,
+                        )
+                        elapsed = time.time() - t0
+                        break
+
+                    except Exception as exc:
+                        if not is_cuda_oom(exc):
+                            raise
+                        if current_batch_size <= args.min_batch_size:
+                            raise
+                        new_bs = max(args.min_batch_size, current_batch_size // 2)
+                        if new_bs == current_batch_size:
+                            raise
+                        print(
+                            f"   [Fold {fold_idx + 1}] CUDA OOM at epoch {epoch}; "
+                            f"reducing batch {current_batch_size} -> {new_bs} and retrying",
+                            flush=True,
+                        )
+                        append_jsonl(runtime_log_path, {
+                            "event":          "cuda_oom_retry",
+                            "run_id":         run_id,
+                            "timestamp":      utc_now_iso(),
+                            "fold":           fold_idx + 1,
+                            "epoch":          epoch,
+                            "old_batch_size": current_batch_size,
+                            "new_batch_size": new_bs,
+                            "error":          str(exc),
+                        })
+                        current_batch_size          = new_bs
+                        runtime_state["batch_size"] = current_batch_size
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        gc.collect()
+                        train_loader, val_loader = make_loaders(current_batch_size)
+                        save_resume_state(resume_state_path, {
+                            "run_id":            run_id,
+                            "exp_dir":           str(exp_dir),
+                            "status":            "running",
+                            "config":            resume_config,
+                            "created_at":        saved_state.get("created_at") if saved_state else utc_now_iso(),
+                            "updated_at":        utc_now_iso(),
+                            "current_fold_idx":  fold_idx,
+                            "next_epoch":        epoch,
+                            "all_metrics":       all_metrics,
+                            "batch_size":        current_batch_size,
+                            "best_f1":           best_f1,
+                            "stale_epochs":      stale_epochs,
+                        })
+
+                print(
+                    f"   [Fold {fold_idx + 1}] Epoch {epoch}/{epochs} done "
+                    f"in {elapsed:.0f}s | train_loss={train_loss:.4f} | "
+                    f"val_loss={val_metrics['loss']:.4f} | "
+                    f"f1@0.5={val_metrics['f1_at_0_5']:.4f} | "
+                    f"precision={val_metrics['precision']:.4f} | "
+                    f"recall={val_metrics['recall']:.4f} | "
+                    f"best_thr_f1={val_metrics['best_f1']:.4f} "
+                    f"@ thr={val_metrics['best_threshold']:.2f}",
+                    flush=True,
+                )
+                pbar_epoch.set_postfix({
+                    "loss":   f"{train_loss:.4f}",
+                    "f1@0.5": f"{val_metrics['f1_at_0_5']:.4f}",
+                })
+                if args.use_wandb and WANDB_AVAILABLE and wandb_run is not None:
+                    wandb.log({
+                        "epoch":       epoch,
+                        "train_loss":  train_loss,
+                        "val_loss":    val_metrics["loss"],
+                        "val_f1":      val_metrics["best_f1"],
+                        "val_auc_pr":  val_metrics["auc_pr"],
+                        "lr":          optimizer.param_groups[0]["lr"],
+                    })
+
+                if is_final_fold and swa_model is not None and swa_scheduler is not None and epoch >= swa_start_epoch:
+                    swa_model.update_parameters(model)
+                    swa_scheduler.step()
+                elif epoch > warmup_epochs:
+                    scheduler.step(val_metrics["best_f1"])
+
+                improved = val_metrics["best_f1"] > (best_f1 + early_stop_min_delta)
+                if improved:
+                    best_f1      = val_metrics["best_f1"]
+                    stale_epochs = 0
+                else:
+                    stale_epochs += 1
+                runtime_state["best_f1"]      = best_f1
+                runtime_state["stale_epochs"] = stale_epochs
+
+                # Checkpoint on improvement to save disk I/O
+                if improved:
+                    cp_path = checkpoints_dir / f"fold_{fold_idx + 1:02d}_epoch_{epoch:03d}.pt"
+                    torch.save({
+                        "run_id":          run_id,
+                        "fold_idx":        fold_idx,
+                        "epoch":           epoch,
+                        "best_f1":         best_f1,
+                        "stale_epochs":    stale_epochs,
+                        "model_state":     model.state_dict(),
+                        "optimizer_state": optimizer.state_dict(),
+                        "scheduler_state": scheduler.state_dict(),
+                        "warmup_scheduler_state": warmup_scheduler.state_dict(),
+                        "scaler_state":    amp_scaler.state_dict(),
+                        "val_metrics":     {k: v for k, v in val_metrics.items()
+                                            if k not in ("preds", "labels")},
+                        "train_loss":      train_loss,
+                    }, cp_path)
+
+                    # Track globally best (fold, epoch) for final model export.
+                    if val_metrics["best_f1"] > best_fold_f1:
+                        best_fold_f1              = val_metrics["best_f1"]
+                        best_fold_checkpoint_path = cp_path
+                        best_fold_meta = {"fold": fold_idx + 1, "epoch": epoch}
+
+                    # Fit and save calibrator on validation predictions (leak-free:
+                    # calibrator only sees the val split, never the test split).
+                    val_preds_np  = val_metrics["preds"].numpy()
+                    val_labels_np = val_metrics["labels"].numpy()
+                    if np.unique(val_labels_np).size > 1:
+                        calibrator = IsotonicRegression(out_of_bounds="clip")
+                        calibrator.fit(val_preds_np, val_labels_np)
+                        calibrator_path = exp_dir / "calibrator.pkl"
+                        joblib.dump(calibrator, calibrator_path)
+                        print(f"  Calibrator updated and saved to {calibrator_path}", flush=True)
+
+                state = {
+                    "run_id":            run_id,
+                    "exp_dir":           str(exp_dir),
+                    "status":            "running",
+                    "config":            resume_config,
+                    "created_at":        saved_state.get("created_at") if saved_state else utc_now_iso(),
+                    "updated_at":        utc_now_iso(),
+                    "current_fold_idx":  fold_idx,
+                    "next_epoch":        min(epoch + 1, epochs),
+                    "all_metrics":       all_metrics,
+                    "batch_size":        current_batch_size,
+                    "best_f1":           best_f1,
+                    "stale_epochs":      stale_epochs,
+                }
+                save_resume_state(resume_state_path, state)
+                append_jsonl(runtime_log_path, {
+                    "event":           "epoch_checkpoint_saved",
+                    "run_id":          run_id,
+                    "timestamp":       utc_now_iso(),
+                    "fold":            fold_idx + 1,
+                    "epoch":           epoch,
+                    "train_loss":      train_loss,
+                    "val_loss":        val_metrics["loss"],
+                    "f1_at_0_5":       val_metrics["f1_at_0_5"],
+                    "precision":       val_metrics["precision"],
+                    "recall":          val_metrics["recall"],
+                    "best_thr_f1":     val_metrics["best_f1"],
+                    "best_threshold":  val_metrics["best_threshold"],
+                    "elapsed_seconds": elapsed,
+                    "checkpoint_path": str(cp_path) if cp_path else None,
+                })
+
+                if early_stopper.step(val_metrics["best_f1"]):
+                    print(
+                        f"   [Fold {fold_idx + 1}] Early stopping after "
+                        f"{stale_epochs} stale epochs; best val_f1={best_f1:.4f}",
                         flush=True,
                     )
                     append_jsonl(runtime_log_path, {
-                        "event":            "cuda_oom_retry",
-                        "run_id":           run_id,
-                        "timestamp":        utc_now_iso(),
-                        "fold":             fold_idx + 1,
-                        "epoch":            epoch,
-                        "old_batch_size":   current_batch_size,
-                        "new_batch_size":   new_bs,
-                        "error":            str(exc),
+                        "event":        "early_stop_triggered",
+                        "run_id":       run_id,
+                        "timestamp":    utc_now_iso(),
+                        "fold":         fold_idx + 1,
+                        "epoch":        epoch,
+                        "best_f1":      best_f1,
+                        "stale_epochs": stale_epochs,
+                        "patience":     early_stop_patience,
+                        "message":      f"Early stopping triggered at epoch {epoch}",
                     })
-                    current_batch_size = new_bs
-                    runtime_state["batch_size"] = current_batch_size
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                    gc.collect()
-                    train_loader, val_loader = make_loaders(current_batch_size)
-                    save_resume_state(resume_state_path, {
-                        "run_id":            run_id,
-                        "exp_dir":           str(exp_dir),
-                        "status":            "running",
-                        "config":            resume_config,
-                        "created_at":        saved_state.get("created_at") if saved_state else utc_now_iso(),
-                        "updated_at":        utc_now_iso(),
-                        "current_fold_idx":  fold_idx,
-                        "next_epoch":        epoch,
-                        "all_metrics":       all_metrics,
-                        "batch_size":        current_batch_size,
-                        "best_f1":           best_f1,
-                        "stale_epochs":      stale_epochs,
-                    })
+                    break
 
-            print(
-                f"   [Fold {fold_idx + 1}] Epoch {epoch}/{args.epochs} done "
-                f"in {elapsed:.0f}s | train_loss={train_loss:.4f} | "
-                f"val_loss={val_metrics['loss']:.4f} | "
-                f"f1@0.5={val_metrics['f1_at_0_5']:.4f} | "
-                f"precision={val_metrics['precision']:.4f} | "
-                f"recall={val_metrics['recall']:.4f} | "
-                f"best_thr_f1={val_metrics['best_f1']:.4f} "
-                f"@ thr={val_metrics['best_threshold']:.2f}",
-                flush=True,
-            )
-            pbar_epoch.set_postfix({
-                "loss":    f"{train_loss:.4f}",
-                "f1@0.5":  f"{val_metrics['f1_at_0_5']:.4f}",
-            })
-            if args.use_wandb and WANDB_AVAILABLE and wandb_run is not None:
-                wandb.log({
-                    "epoch": epoch,
-                    "train_loss": train_loss,
-                    "val_loss": val_metrics["loss"],
-                    "val_f1": val_metrics["best_f1"],
-                    "val_auc_pr": val_metrics["auc_pr"],
-                    "lr": optimizer.param_groups[0]["lr"],
-                })
-
-            if is_final_fold and swa_model is not None and swa_scheduler is not None and epoch >= swa_start_epoch:
-                swa_model.update_parameters(model)
-                swa_scheduler.step()
-            elif epoch > warmup_epochs:
-                scheduler.step(val_metrics["best_f1"])
-
-            improved = val_metrics["best_f1"] > (best_f1 + args.early_stop_min_delta)
-            if improved:
-                best_f1      = val_metrics["best_f1"]
-                stale_epochs = 0
-            else:
-                stale_epochs += 1
-            runtime_state["best_f1"]      = best_f1
-            runtime_state["stale_epochs"] = stale_epochs
-
-            # -- Checkpoint (only on improvement to save disk I/O) --
-            if improved:
-                cp_path = checkpoints_dir / f"fold_{fold_idx + 1:02d}_epoch_{epoch:03d}.pt"
-                torch.save({
-                    "run_id":         run_id,
-                    "fold_idx":       fold_idx,
-                    "epoch":          epoch,
-                    "best_f1":        best_f1,
-                    "stale_epochs":   stale_epochs,
-                    "model_state":    model.state_dict(),
-                    "optimizer_state": optimizer.state_dict(),
-                    "scheduler_state": scheduler.state_dict(),
-                    "warmup_scheduler_state": warmup_scheduler.state_dict(),
-                    "scaler_state":   amp_scaler.state_dict(),
-                    "val_metrics":    val_metrics,
-                    "train_loss":     train_loss,
-                }, cp_path)
-
-                # Track the globally best (fold, epoch) for final model export.
-                if val_metrics["best_f1"] > best_fold_f1:
-                    best_fold_f1               = val_metrics["best_f1"]
-                    best_fold_checkpoint_path  = cp_path
-                    best_fold_meta = {"fold": fold_idx + 1, "epoch": epoch}
-
-            state = {
+            val_metrics["fold"]        = fold_idx + 1
+            val_metrics["train_years"] = f"{train_years[0]}-{train_years[-1]}"
+            val_metrics["val_years"]   = f"{val_years[0]}-{val_years[-1]}"
+            val_metrics["best_f1"]     = best_f1
+            # Drop raw tensor arrays before persisting to JSON
+            all_metrics.append({k: v for k, v in val_metrics.items() if k not in ("preds", "labels")})
+            save_resume_state(resume_state_path, {
                 "run_id":            run_id,
                 "exp_dir":           str(exp_dir),
                 "status":            "running",
                 "config":            resume_config,
                 "created_at":        saved_state.get("created_at") if saved_state else utc_now_iso(),
                 "updated_at":        utc_now_iso(),
-                "current_fold_idx":  fold_idx,
-                "next_epoch":        min(epoch + 1, args.epochs),
+                "current_fold_idx":  fold_idx + 1,
+                "next_epoch":        1,
                 "all_metrics":       all_metrics,
                 "batch_size":        current_batch_size,
                 "best_f1":           best_f1,
-                "stale_epochs":      stale_epochs,
-            }
-            save_resume_state(resume_state_path, state)
-            append_jsonl(runtime_log_path, {
-                "event":            "epoch_checkpoint_saved",
-                "run_id":           run_id,
-                "timestamp":        utc_now_iso(),
-                "fold":             fold_idx + 1,
-                "epoch":            epoch,
-                "train_loss":       train_loss,
-                "val_loss":         val_metrics["loss"],
-                "f1_at_0_5":        val_metrics["f1_at_0_5"],
-                "precision":        val_metrics["precision"],
-                "recall":           val_metrics["recall"],
-                "best_thr_f1":      val_metrics["best_f1"],
-                "best_threshold":   val_metrics["best_threshold"],
-                "elapsed_seconds":  elapsed,
-                "checkpoint_path":  str(cp_path) if cp_path else None,
+                "stale_epochs":      0,
             })
+            append_jsonl(runtime_log_path, {
+                "event":       "fold_completed",
+                "run_id":      run_id,
+                "timestamp":   utc_now_iso(),
+                "fold":        fold_idx + 1,
+                "best_f1":     best_f1,
+                "train_years": train_years,
+                "val_years":   val_years,
+            })
+            if is_final_fold and swa_model is not None and epoch >= swa_start_epoch:
+                try:
+                    update_bn(train_loader, swa_model, device=device)
+                except TypeError:
+                    update_bn(train_loader, swa_model)
+                swa_export_path = exp_dir / "swa_model.pt"
+                torch.save(swa_model.state_dict(), swa_export_path)
+            saved_state  = load_resume_state(resume_state_path)
+            resume_epoch = 1
 
-            if early_stopper.step(val_metrics["best_f1"]):
-                print(
-                    f"   [Fold {fold_idx + 1}] Early stopping after "
-                    f"{stale_epochs} stale epochs; best val_f1={best_f1:.4f}",
-                    flush=True,
-                )
-                append_jsonl(runtime_log_path, {
-                    "event":        "early_stop_triggered",
-                    "run_id":       run_id,
-                    "timestamp":    utc_now_iso(),
-                    "fold":         fold_idx + 1,
-                    "epoch":        epoch,
-                    "best_f1":      best_f1,
-                    "stale_epochs": stale_epochs,
-                    "patience":     args.early_stop_patience,
-                    "message":      f"Early stopping triggered at epoch {epoch}",
-                })
-                break
+            # Cleanup fold memory
+            shutdown_dataloader(train_loader)
+            shutdown_dataloader(val_loader)
+            del (
+                train_ds, val_ds, train_loader, val_loader,
+                dynamic_tensor, label_tensor, criterion, optimizer,
+                scheduler, amp_scaler, val_metrics, train_loss
+            )
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            gc.collect()
 
-        val_metrics["fold"]        = fold_idx + 1
-        val_metrics["train_years"] = f"{train_years[0]}-{train_years[-1]}"
-        val_metrics["val_years"]   = f"{val_years[0]}-{val_years[-1]}"
-        val_metrics["best_f1"]     = best_f1
-        all_metrics.append(val_metrics)
+        # -------------- Export Artifacts (Step 61) ------------------
+        print("\nExporting artifacts...", flush=True)
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        weights_dir = REPO_ROOT / "model_training" / "weights" / city
+        weights_dir.mkdir(parents=True, exist_ok=True)
+
+        if best_fold_checkpoint_path and best_fold_checkpoint_path.exists():
+            best_ckpt = torch.load(best_fold_checkpoint_path, map_location="cpu", weights_only=False)
+            version = f"model_v{best_fold_meta['fold']}_{best_fold_meta['epoch']:03d}.pt"
+            versioned_path = exp_dir / version
+            torch.save(best_ckpt["model_state"], versioned_path)
+            torch.save(best_ckpt["model_state"], exp_dir / "model.pt")
+            torch.save(best_ckpt["model_state"], exp_dir / "best_model.pt")
+            shutil.copy2(best_fold_checkpoint_path, exp_dir / "best_fold_checkpoint.pt")
+            shutil.copy2(versioned_path, weights_dir / version)
+            shutil.copy2(versioned_path, weights_dir / "best_model.pt")
+            (exp_dir / "latest_model.txt").write_text(version, encoding="utf-8")
+            (weights_dir / "latest_model.txt").write_text(version, encoding="utf-8")
+            print(
+                f"   Best checkpoint: {best_fold_checkpoint_path.name} "
+                f"(f1@0.5={best_fold_f1:.4f})",
+                flush=True,
+            )
+            if args.push_s3:
+                push_to_s3(exp_dir / "best_model.pt", city, run_id)
+        else:
+            fallback_version = f"model_v0_{epochs:03d}.pt"
+            torch.save(model.state_dict(), exp_dir / "model.pt")
+            torch.save(model.state_dict(), exp_dir / "best_model.pt")
+            torch.save(model.state_dict(), exp_dir / fallback_version)
+            torch.save(model.state_dict(), weights_dir / "best_model.pt")
+            torch.save(model.state_dict(), weights_dir / fallback_version)
+            (exp_dir / "latest_model.txt").write_text(fallback_version, encoding="utf-8")
+            (weights_dir / "latest_model.txt").write_text(fallback_version, encoding="utf-8")
+
+        if swa_export_path and swa_export_path.exists():
+            shutil.copy2(swa_export_path, weights_dir / "swa_model.pt")
+
+        with open(exp_dir / "metrics.json", "w") as f:
+            json.dump(all_metrics, f, indent=2, default=str)
+
+        # Save config snapshot (YAML from merged cfg, not raw args)
+        with open(exp_dir / "config_snapshot.yaml", "w") as f:
+            yaml.dump(cfg, f)
+        shutil.copy2(exp_dir / "config_snapshot.yaml", weights_dir / "config_snapshot.yaml")
+
         save_resume_state(resume_state_path, {
             "run_id":            run_id,
             "exp_dir":           str(exp_dir),
-            "status":            "running",
+            "status":            "completed",
             "config":            resume_config,
-            "created_at":        saved_state.get("created_at") if saved_state else utc_now_iso(),
+            "created_at":        (saved_state or {}).get("created_at", utc_now_iso()),
             "updated_at":        utc_now_iso(),
-            "current_fold_idx":  fold_idx + 1,
+            "current_fold_idx":  len(splits),
             "next_epoch":        1,
             "all_metrics":       all_metrics,
-            "batch_size":        current_batch_size,
-            "best_f1":           best_f1,
+            "batch_size":        current_batch_size if "current_batch_size" in locals() else batch_size,
+            "best_f1":           best_fold_f1 if best_fold_f1 != float("-inf") else 0.0,
             "stale_epochs":      0,
         })
         append_jsonl(runtime_log_path, {
-            "event":       "fold_completed",
-            "run_id":      run_id,
-            "timestamp":   utc_now_iso(),
-            "fold":        fold_idx + 1,
-            "best_f1":     best_f1,
-            "train_years": train_years,
-            "val_years":   val_years,
+            "event":     "run_completed",
+            "run_id":    run_id,
+            "timestamp": utc_now_iso(),
+            "exp_dir":   str(exp_dir),
+            "num_folds": len(all_metrics),
         })
-        if is_final_fold and swa_model is not None and epoch >= swa_start_epoch:
-            try:
-                update_bn(train_loader, swa_model, device=device)
-            except TypeError:
-                update_bn(train_loader, swa_model)
-            swa_export_path = exp_dir / "swa_model.pt"
-            torch.save(swa_model.state_dict(), swa_export_path)
-        saved_state  = load_resume_state(resume_state_path)
-        resume_epoch = 1
+        if wandb_run is not None:
+            wandb.finish()
 
-        # -- Cleanup fold memory --
-        shutdown_dataloader(train_loader)
-        shutdown_dataloader(val_loader)
-        del (
-            train_ds, val_ds, train_loader, val_loader,
-            dynamic_tensor, label_tensor, criterion, optimizer,
-            scheduler, amp_scaler, val_metrics, train_loss
-        )
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        gc.collect()
+        print(f"✅ Training for {model_type} complete. Artifacts in {exp_dir}", flush=True)
 
-    # -------------- Export Artifacts (Step 61) ------------------
-    print("\n?? Exporting artifacts...", flush=True)
-    exp_dir.mkdir(parents=True, exist_ok=True)
-    weights_dir = REPO_ROOT / "model_training" / "weights" / city
-    weights_dir.mkdir(parents=True, exist_ok=True)
-
-    # Export the best epoch from the best CV fold as the serving model.
-    # This avoids saving the last fold's weights (which may not be the best).
-    if best_fold_checkpoint_path and best_fold_checkpoint_path.exists():
-        best_ckpt = torch.load(best_fold_checkpoint_path, map_location="cpu", weights_only=False)
-        version = f"model_v{best_fold_meta['fold']}_{best_fold_meta['epoch']:03d}.pt"
-        versioned_path = exp_dir / version
-        torch.save(best_ckpt["model_state"], versioned_path)
-        torch.save(best_ckpt["model_state"], exp_dir / "model.pt")
-        torch.save(best_ckpt["model_state"], exp_dir / "best_model.pt")
-        shutil.copy2(best_fold_checkpoint_path, exp_dir / "best_fold_checkpoint.pt")
-        shutil.copy2(versioned_path, weights_dir / version)
-        shutil.copy2(versioned_path, weights_dir / "best_model.pt")
-        (exp_dir / "latest_model.txt").write_text(version, encoding="utf-8")
-        (weights_dir / "latest_model.txt").write_text(version, encoding="utf-8")
-        print(
-            f"   Best checkpoint: {best_fold_checkpoint_path.name} "
-            f"(f1@0.5={best_fold_f1:.4f})",
-            flush=True,
-        )
-        if args.push_s3:
-            push_to_s3(exp_dir / "best_model.pt", city, run_id)
-    else:
-        # Fallback: no improved epoch was recorded (e.g. smoke run).
-        fallback_version = f"model_v0_{args.epochs:03d}.pt"
-        torch.save(model.state_dict(), exp_dir / "model.pt")
-        torch.save(model.state_dict(), exp_dir / "best_model.pt")
-        torch.save(model.state_dict(), exp_dir / fallback_version)
-        torch.save(model.state_dict(), weights_dir / "best_model.pt")
-        torch.save(model.state_dict(), weights_dir / fallback_version)
-        (exp_dir / "latest_model.txt").write_text(fallback_version, encoding="utf-8")
-        (weights_dir / "latest_model.txt").write_text(fallback_version, encoding="utf-8")
-
-    if swa_export_path and swa_export_path.exists():
-        shutil.copy2(swa_export_path, weights_dir / "swa_model.pt")
-
-    with open(exp_dir / "metrics.json", "w") as f:
-        json.dump(all_metrics, f, indent=2, default=str)
-
-    cfg_snap = vars(args).copy()
-    cfg_snap["run_id"]       = run_id
-    cfg_snap["feature_cols"] = feat_cols
-    cfg_snap["static_dim"]   = X_static_cpu.shape[1]
-    cfg_snap["dynamic_dim"]  = len(dyn_cols)
-    cfg_snap["dynamic_feature_cols"] = dyn_cols
-    cfg_snap["num_hexes"]    = len(hex_ids)
-    cfg_snap["device"]       = str(device)
-    with open(exp_dir / "config_snapshot.yaml", "w") as f:
-        yaml.dump(cfg_snap, f)
-    shutil.copy2(exp_dir / "config_snapshot.yaml", weights_dir / "config_snapshot.yaml")
-
-    save_resume_state(resume_state_path, {
-        "run_id":            run_id,
-        "exp_dir":           str(exp_dir),
-        "status":            "completed",
-        "config":            resume_config,
-        "created_at":        (saved_state or {}).get("created_at", utc_now_iso()),
-        "updated_at":        utc_now_iso(),
-        "current_fold_idx":  len(splits),
-        "next_epoch":        1,
-        "all_metrics":       all_metrics,
-        "batch_size":        current_batch_size if "current_batch_size" in locals() else args.batch_size,
-        "best_f1":           best_fold_f1 if best_fold_f1 != float("-inf") else 0.0,
-        "stale_epochs":      0,
-    })
-    append_jsonl(runtime_log_path, {
-        "event":      "run_completed",
-        "run_id":     run_id,
-        "timestamp":  utc_now_iso(),
-        "exp_dir":    str(exp_dir),
-        "num_folds":  len(all_metrics),
-    })
-    if wandb_run is not None:
-        wandb.finish()
-
-    print(f"? Artifacts saved to: {exp_dir}", flush=True)
-    print("? Training complete.", flush=True)
+    print("\n🎉 All models trained.", flush=True)
 
 
 if __name__ == "__main__":
     main()
-
-
-
