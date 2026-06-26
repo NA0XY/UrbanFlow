@@ -1,0 +1,22 @@
+{
+  "name": "urbanflow-cloudflare-worker",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test:bundle": "esbuild src/index.ts --bundle --platform=node --format=esm --outfile=.tmp-test-build/worker.mjs",
+    "test": "npm run typecheck && npm run test:bundle && node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "hono": "^4.8.3",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260405.0",
+    "typescript": "^5.8.3",
+    "wrangler": "^4.9.0"
+  }
+}

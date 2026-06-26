@@ -53,7 +53,8 @@ DATA_PROCESSED_DIR = DATA_DIR / "processed"
 
 def load_config():
     with open(CONFIG_PATH, "r") as f:
-        return yaml.safe_load(f)["cities"]
+        cfg = yaml.safe_load(f)
+        return cfg.get("cities", cfg)
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -327,6 +328,11 @@ def build_empirical_validation(city_key):
     cities_config = load_config()
     if city_key not in cities_config:
         sys.exit(colored(f"Error: '{city_key}' not in configs.", "red"))
+
+    output_path = DATA_RAW_DIR / city_key / f"{city_key}_empirical_ground_truth.geojson"
+    if output_path.exists():
+        print(colored(f"   ↪ {output_path.name} already exists (CACHED). Skipping.", "green"))
+        return
 
     bbox = cities_config[city_key]["bbox"]
     bbox["name"] = cities_config[city_key]["name"]

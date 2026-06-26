@@ -4,7 +4,7 @@
   Script:  data_pipeline/map_advanced_features.py
   Purpose: Enrich the H3 hex grid with four pillars of static knowledge
            before GNN training:
-             1. Hydrologic Soil Groups & USDA Curve Numbers  (SoilGrids API)
+             1. Hydrologic Soil Groups & USDA Curve Numbers  (SoilGrids rasters)
              2. Sentinel-2 Satellite Indices (NDVI / NDBI)   (STAC + rasterio)
              3. Population Density                            (WorldPop raster)
              4. Critical Infrastructure Amenities             (OSMnx)
@@ -14,16 +14,16 @@
 import argparse
 import sys
 import os
-import time
 import warnings
 import yaml
 import requests
-import threading
 import numpy as np
 import pandas as pd
 import geopandas as gpd
 import rasterio
 from rasterio.transform import rowcol
+from rasterio.windows import Window, from_bounds
+from rasterio.warp import transform as rasterio_transform, transform_bounds
 from pathlib import Path
 from termcolor import colored
 from tqdm import tqdm
@@ -51,6 +51,10 @@ except ImportError:
 # Import the environment-aware path manager
 from config_utils import get_config_path, get_data_dir
 
+# Add utils to path for retry_utils
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+from retry_utils import retry_with_backoff
+
 # ────────────────────────── global paths ──────────────────────────
 CONFIG_PATH = get_config_path()
 DATA_DIR    = get_data_dir()
@@ -62,23 +66,214 @@ DATA_PROCESSED_DIR = DATA_DIR / "processed"
 
 def load_config():
     with open(CONFIG_PATH, "r") as f:
-        return yaml.safe_load(f)["cities"]
+        cfg = yaml.safe_load(f)
+        return cfg.get("cities", cfg)
 
 
 def extract_centroids(hex_gdf):
     """Return arrays of (lat, lon) for every hexagon centroid."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        centroids = hex_gdf.geometry.centroid
-    lats = np.array([pt.y for pt in centroids], dtype=np.float64)
-    lons = np.array([pt.x for pt in centroids], dtype=np.float64)
+    # Project to a planar CRS (Web Mercator) to calculate accurate centroids
+    # and avoid UserWarning about geographic CRS.
+    gdf_planar = hex_gdf.to_crs("EPSG:3857")
+    centroids_planar = gdf_planar.geometry.centroid
+    centroids_4326 = centroids_planar.to_crs("EPSG:4326")
+
+    lats = np.array([pt.y for pt in centroids_4326], dtype=np.float64)
+    lons = np.array([pt.x for pt in centroids_4326], dtype=np.float64)
     return lats, lons
+
+
+def compute_api(rainfall_series: pd.Series, k: float = 0.85) -> pd.Series:
+    """
+    Antecedent Precipitation Index with exponential decay.
+    API_t = k * API_{t-1} + P_t
+    """
+    rainfall_series = pd.Series(rainfall_series, copy=True).fillna(0.0).astype(float)
+    if rainfall_series.empty:
+        return rainfall_series.rename("api")
+
+    api = pd.Series(index=rainfall_series.index, dtype=float)
+    api.iloc[0] = rainfall_series.iloc[0]
+    for i in range(1, len(rainfall_series)):
+        api.iloc[i] = k * api.iloc[i - 1] + rainfall_series.iloc[i]
+    return api.rename("api")
+
+
+LULC_CN_LOOKUP = {
+    "urban/impervious": {"A": 77, "B": 85, "C": 90, "D": 92},
+    "forest": {"A": 30, "B": 55, "C": 70, "D": 77},
+    "grassland": {"A": 49, "B": 69, "C": 79, "D": 84},
+    "cropland": {"A": 67, "B": 78, "C": 85, "D": 89},
+    "water body": {"A": 100, "B": 100, "C": 100, "D": 100},
+}
+
+
+def _normalise_hsg(value) -> str:
+    if pd.isna(value):
+        return "C"
+    if isinstance(value, str):
+        token = value.strip().upper()
+        if token in {"A", "B", "C", "D"}:
+            return token
+    mapping = {1: "A", 2: "B", 3: "C", 4: "D"}
+    try:
+        return mapping.get(int(value), "C")
+    except (TypeError, ValueError):
+        return "C"
+
+
+def _infer_lulc_class(row: pd.Series) -> str:
+    for key in ("lulc_class", "lulc", "land_cover", "land_use", "class_name"):
+        if key in row and pd.notna(row[key]):
+            value = str(row[key]).strip().lower()
+            if any(token in value for token in ("water", "wetland", "river", "lake")):
+                return "water body"
+            if any(token in value for token in ("impervious", "urban", "built", "road")):
+                return "urban/impervious"
+            if "forest" in value or "tree" in value:
+                return "forest"
+            if "crop" in value or "agri" in value:
+                return "cropland"
+            if "grass" in value or "shrub" in value or "pasture" in value:
+                return "grassland"
+
+    impervious = float(row.get("impervious_score", 0.0) or 0.0)
+    ndvi = float(row.get("ndvi_mean", 0.0) or 0.0)
+    ndbi = float(row.get("ndbi_mean", 0.0) or 0.0)
+
+    if float(row.get("water_fraction", 0.0) or 0.0) > 0.5:
+        return "water body"
+    if impervious >= 0.6 or ndbi >= 0.12:
+        return "urban/impervious"
+    if ndvi >= 0.55:
+        return "forest"
+    if ndvi >= 0.30:
+        return "grassland"
+    return "cropland"
+
+
+def _resolve_hydrology_inputs(hex_df: pd.DataFrame, api_series) -> tuple[pd.Series, pd.Series]:
+    if isinstance(api_series, pd.DataFrame):
+        api_col = next(
+            (col for col in api_series.columns if "api" in str(col).lower()),
+            None,
+        )
+        rain_col = next(
+            (
+                col for col in api_series.columns
+                if any(token in str(col).lower() for token in ("rain", "precip"))
+            ),
+            None,
+        )
+        if api_col is None or rain_col is None:
+            raise ValueError("api_series DataFrame must include both API and rainfall columns.")
+        return (
+            pd.Series(api_series[api_col], copy=False).astype(float),
+            pd.Series(api_series[rain_col], copy=False).astype(float),
+        )
+
+    rainfall_col = next(
+        (
+            col for col in hex_df.columns
+            if any(token in str(col).lower() for token in ("rain", "precip"))
+        ),
+        None,
+    )
+    if rainfall_col is None:
+        raise ValueError(
+            "Rainfall series is required. Pass a DataFrame with API and rainfall columns, "
+            "or include rainfall on hex_df."
+        )
+    return (
+        pd.Series(api_series, copy=False).astype(float),
+        pd.Series(hex_df[rainfall_col], copy=False).astype(float),
+    )
+
+
+def compute_dynamic_scs_cn(hex_df: pd.DataFrame, api_series) -> pd.DataFrame:
+    """
+    Add dynamic CN and runoff depth columns from API-driven AMC classes.
+
+    When a full time series is provided, the dataframe columns store the mean value
+    across timesteps and the per-timestep matrices are attached to dataframe attrs:
+      - hydrology_cn_dynamic
+      - hydrology_runoff_depth_mm
+    """
+    api, rainfall = _resolve_hydrology_inputs(hex_df, api_series)
+    api = api.fillna(0.0).astype(float)
+    rainfall = rainfall.fillna(0.0).astype(float)
+
+    if len(api) != len(rainfall):
+        raise ValueError("API series and rainfall series must be aligned to the same timestep count.")
+
+    base_cn = []
+    for _, row in hex_df.iterrows():
+        hsg = _normalise_hsg(row.get("soil_group", row.get("hydrologic_soil_group")))
+        lulc = _infer_lulc_class(row)
+        base_cn.append(float(LULC_CN_LOOKUP.get(lulc, LULC_CN_LOOKUP["grassland"])[hsg]))
+    base_cn = np.asarray(base_cn, dtype=np.float64)
+
+    api_values = api.to_numpy(dtype=np.float64)
+    rain_values = rainfall.to_numpy(dtype=np.float64)
+    cn_dynamic = np.repeat(base_cn[:, None], len(api_values), axis=1)
+
+    amc_i = api_values < 35.0
+    amc_iii = api_values > 53.0
+    if amc_i.any():
+        cn_dynamic[:, amc_i] = base_cn[:, None] / (2.281 - 0.01281 * base_cn[:, None])
+    if amc_iii.any():
+        cn_dynamic[:, amc_iii] = base_cn[:, None] / (0.427 + 0.00573 * base_cn[:, None])
+
+    s_val = (25400.0 / np.clip(cn_dynamic, 1.0, 100.0)) - 254.0
+    ia = 0.2 * s_val
+    rainfall_mat = np.repeat(rain_values[None, :], len(base_cn), axis=0)
+    runoff = np.where(
+        rainfall_mat > ia,
+        np.square(rainfall_mat - ia) / np.clip(rainfall_mat - ia + s_val, 1e-6, None),
+        0.0,
+    )
+
+    enriched = hex_df.copy()
+    enriched["cn_dynamic"] = cn_dynamic.mean(axis=1)
+    enriched["runoff_depth_mm"] = runoff.mean(axis=1)
+    enriched.attrs["hydrology_cn_dynamic"] = cn_dynamic
+    enriched.attrs["hydrology_runoff_depth_mm"] = runoff
+    return enriched
+
+
+def compute_twi(hex_df: pd.DataFrame) -> pd.Series:
+    """
+    Topographic Wetness Index.
+    """
+    slope_source = None
+    for candidate in ("slope_degrees", "slope", "local_slope_deg"):
+        if candidate in hex_df.columns:
+            slope_source = hex_df[candidate]
+            break
+    if slope_source is None:
+        slope_source = pd.Series(0.1, index=hex_df.index, dtype=float)
+
+    slope_rad = np.deg2rad(pd.Series(slope_source, index=hex_df.index).clip(lower=0.1))
+    if "upslope_area_m2" in hex_df.columns:
+        area = pd.Series(hex_df["upslope_area_m2"], index=hex_df.index).fillna(100.0)
+    elif "hex_area_m2" in hex_df.columns:
+        area = pd.Series(hex_df["hex_area_m2"], index=hex_df.index).fillna(100.0)
+    else:
+        area = pd.Series(100.0, index=hex_df.index, dtype=float)
+
+    twi = np.log(np.clip(area.to_numpy(dtype=float), 1e-6, None) / np.tan(slope_rad.to_numpy(dtype=float)))
+    return pd.Series(twi, index=hex_df.index, name="twi").clip(0, 20)
 
 
 # ════════════════════════════════════════════════════════════════════
 #  PILLAR 1 — Hydrologic Soil Groups  (SoilGrids REST API)
 # ════════════════════════════════════════════════════════════════════
 
+SOILGRIDS_BASE_URL = "https://files.isric.org/soilgrids/latest/data"
+SOILGRIDS_DEPTH = "0-5cm"
+SOILGRIDS_TEXTURE_PROPERTIES = ("sand", "clay", "silt")
+SOILGRIDS_UNIT_DIVISOR = 10.0
+SOILGRIDS_BOUNDS_PAD_DEGREES = 0.05
 SOILGRIDS_URL = "https://rest.isric.org/soilgrids/v2.0/properties/query"
 
 # USDA Curve Number lookup — rows = soil group (A‑D), cols = land cover
@@ -118,6 +313,7 @@ def lookup_curve_number(soil_group, impervious_score):
     return CN_TABLE.get(soil_group, CN_TABLE[2])[idx]
 
 
+@retry_with_backoff(retries=5, backoff_in_seconds=2)
 def fetch_soil_for_point(lat, lon, session):
     """Query SoilGrids REST API for sand/clay/silt at a single point."""
     params = {
@@ -276,6 +472,221 @@ def enrich_soil(hex_gdf, city_key):
 #  PILLAR 2 — Sentinel-2 Satellite Indices  (STAC)
 # ════════════════════════════════════════════════════════════════════
 
+# Override the legacy per-point SoilGrids API path with cached local raster sampling.
+def _soilgrids_raster_url(property_name: str) -> str:
+    return f"{SOILGRIDS_BASE_URL}/{property_name}/{property_name}_{SOILGRIDS_DEPTH}_mean.vrt"
+
+
+def _soilgrids_clip_path(city_key: str, property_name: str) -> Path:
+    return DATA_RAW_DIR / city_key / "soil_cache" / f"{city_key}_{property_name}_{SOILGRIDS_DEPTH}_mean.tif"
+
+
+def _soil_cache_bounds_wgs84(hex_gdf) -> tuple[float, float, float, float]:
+    if hex_gdf.crs is None:
+        raise ValueError("Hex grid CRS is missing; cannot project SoilGrids bounds.")
+
+    hex_wgs84 = hex_gdf if str(hex_gdf.crs).upper() == "EPSG:4326" else hex_gdf.to_crs("EPSG:4326")
+    west, south, east, north = map(float, hex_wgs84.total_bounds)
+    pad = SOILGRIDS_BOUNDS_PAD_DEGREES
+    return (
+        max(-180.0, west - pad),
+        max(-90.0, south - pad),
+        min(180.0, east + pad),
+        min(90.0, north + pad),
+    )
+
+
+def _soilgrids_clip_covers_bounds(raster_path: Path, bounds_4326) -> bool:
+    try:
+        with rasterio.open(raster_path) as src:
+            clip_west, clip_south, clip_east, clip_north = transform_bounds(
+                src.crs, "EPSG:4326", *src.bounds, densify_pts=21
+            )
+        west, south, east, north = bounds_4326
+        tolerance = 1e-4
+        return (
+            clip_west <= west + tolerance
+            and clip_south <= south + tolerance
+            and clip_east >= east - tolerance
+            and clip_north >= north - tolerance
+        )
+    except Exception:
+        return False
+
+
+@retry_with_backoff(retries=3, backoff_in_seconds=5)
+def materialize_soilgrids_clip(property_name: str, city_key: str, bounds_4326) -> Path:
+    """Create a local SoilGrids GeoTIFF clip for a city the first time it is needed."""
+    raster_path = _soilgrids_clip_path(city_key, property_name)
+    raster_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if raster_path.exists() and _soilgrids_clip_covers_bounds(raster_path, bounds_4326):
+        print(colored(f"   Using cached SoilGrids clip: {raster_path.name}", "green"))
+        return raster_path
+
+    if raster_path.exists():
+        print(colored(f"   Rebuilding stale SoilGrids clip: {raster_path.name}", "yellow"))
+        raster_path.unlink()
+
+    source_url = _soilgrids_raster_url(property_name)
+    print(colored(f"   Downloading {property_name.upper()} SoilGrids clip once...", "cyan"))
+    sys.stdout.flush()
+
+    with rasterio.open(source_url) as src:
+        projected_bounds = transform_bounds("EPSG:4326", src.crs, *bounds_4326, densify_pts=21)
+        window = from_bounds(*projected_bounds, transform=src.transform)
+        window = window.round_offsets().round_lengths()
+        window = window.intersection(Window(0, 0, src.width, src.height))
+
+        data = src.read(1, window=window)
+        profile = {
+            "driver": "GTiff",
+            "height": data.shape[0],
+            "width": data.shape[1],
+            "count": 1,
+            "dtype": src.dtypes[0],
+            "crs": src.crs,
+            "transform": src.window_transform(window),
+            "nodata": src.nodata,
+            "compress": "deflate",
+            "tiled": True,
+            "predictor": 2,
+            "BIGTIFF": "IF_SAFER",
+        }
+
+        with rasterio.open(raster_path, "w", **profile) as dst:
+            dst.write(data, 1)
+            dst.update_tags(**src.tags())
+            dst.update_tags(1, **src.tags(1))
+
+    clip_size_mb = raster_path.stat().st_size / (1024 * 1024)
+    print(colored(f"   Saved SoilGrids clip: {raster_path.name} ({clip_size_mb:.2f} MB)", "green"))
+    return raster_path
+
+
+def sample_soilgrids_raster(raster_path: Path, lats, lons) -> np.ndarray:
+    """Sample one SoilGrids raster at all centroid coordinates in a single pass."""
+    with rasterio.open(raster_path) as src:
+        sample_xs, sample_ys = rasterio_transform("EPSG:4326", src.crs, lons.tolist(), lats.tolist())
+        sample_xs = np.asarray(sample_xs, dtype=np.float64)
+        sample_ys = np.asarray(sample_ys, dtype=np.float64)
+
+        values = np.full(len(lats), np.nan, dtype=np.float32)
+        valid_mask = ~(np.isnan(sample_xs) | np.isnan(sample_ys))
+        if not valid_mask.any():
+            return values
+
+        coords = list(zip(sample_xs[valid_mask], sample_ys[valid_mask]))
+        sampled = np.fromiter(
+            (
+                np.nan if np.ma.is_masked(sample[0]) else float(sample[0])
+                for sample in src.sample(coords, masked=True)
+            ),
+            dtype=np.float32,
+            count=len(coords),
+        )
+        sampled[sampled < 0] = np.nan
+        sampled = np.clip(sampled / np.float32(SOILGRIDS_UNIT_DIVISOR), 0.0, 100.0)
+        values[np.where(valid_mask)[0]] = sampled
+
+    return values
+
+
+def load_soil_cache(checkpoint_path: Path, n: int):
+    """Load a complete cached SoilGrids sample table if it matches the current grid."""
+    if not checkpoint_path.exists():
+        return None
+
+    try:
+        cache_df = pd.read_parquet(checkpoint_path)
+    except Exception as exc:
+        print(colored(f"   Could not read SoilGrids cache ({exc}). Rebuilding...", "yellow"))
+        return None
+
+    expected = {"sand_pct", "clay_pct", "silt_pct", "soil_group"}
+    if len(cache_df) != n or not expected.issubset(cache_df.columns):
+        print(colored("   Existing SoilGrids cache is incomplete or outdated. Rebuilding...", "yellow"))
+        return None
+
+    print(colored(f"   Loaded SoilGrids cache: {checkpoint_path.name}", "green", attrs=["bold"]))
+    return (
+        cache_df["sand_pct"].to_numpy(dtype=np.float32, copy=True),
+        cache_df["clay_pct"].to_numpy(dtype=np.float32, copy=True),
+        cache_df["silt_pct"].to_numpy(dtype=np.float32, copy=True),
+        cache_df["soil_group"].to_numpy(dtype=np.int8, copy=True),
+    )
+
+
+def enrich_soil(hex_gdf, city_key):
+    """Pillar 1: Sample SoilGrids texture rasters once locally and compute HSG + CN."""
+    print(colored("\n" + "=" * 72, "cyan"))
+    print(colored("  PILLAR 1 - Hydrologic Soil Groups (SoilGrids rasters)", "cyan", attrs=["bold"]))
+    print(colored("=" * 72 + "\n", "cyan"))
+
+    lats, lons = extract_centroids(hex_gdf)
+    n = len(lats)
+    cache_dir = DATA_RAW_DIR / city_key / "soil_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = cache_dir / f"{city_key}_soilgrids_checkpoint.parquet"
+
+    cached = load_soil_cache(checkpoint_path, n)
+    if cached is not None:
+        sand_arr, clay_arr, silt_arr, group_arr = cached
+    else:
+        bounds_4326 = _soil_cache_bounds_wgs84(hex_gdf)
+        raster_paths = {
+            property_name: materialize_soilgrids_clip(property_name, city_key, bounds_4326)
+            for property_name in SOILGRIDS_TEXTURE_PROPERTIES
+        }
+
+        print("   Sampling SoilGrids texture rasters at all hex centroids...")
+        sys.stdout.flush()
+        sand_arr = sample_soilgrids_raster(raster_paths["sand"], lats, lons)
+        clay_arr = sample_soilgrids_raster(raster_paths["clay"], lats, lons)
+        silt_arr = sample_soilgrids_raster(raster_paths["silt"], lats, lons)
+
+        group_arr = np.full(n, 2, dtype=np.int8)
+        valid_texture_mask = ~(np.isnan(sand_arr) | np.isnan(clay_arr) | np.isnan(silt_arr))
+        valid_idx = np.where(valid_texture_mask)[0]
+        if valid_idx.size:
+            group_arr[valid_idx] = np.asarray(
+                [
+                    classify_hsg(float(sand_arr[i]), float(clay_arr[i]), float(silt_arr[i]))
+                    for i in valid_idx
+                ],
+                dtype=np.int8,
+            )
+
+        pd.DataFrame(
+            {
+                "sand_pct": sand_arr,
+                "clay_pct": clay_arr,
+                "silt_pct": silt_arr,
+                "soil_group": group_arr,
+            }
+        ).to_parquet(checkpoint_path, engine="pyarrow", compression="snappy")
+        print(colored(f"   Saved SoilGrids sample cache: {checkpoint_path.name}", "green"))
+
+    hex_gdf["sand_pct"] = sand_arr
+    hex_gdf["clay_pct"] = clay_arr
+    hex_gdf["silt_pct"] = silt_arr
+    hex_gdf["soil_group"] = group_arr
+
+    imp = (
+        hex_gdf["impervious_score"].values
+        if "impervious_score" in hex_gdf.columns
+        else np.full(n, 0.5, dtype=np.float32)
+    )
+    hex_gdf["curve_number"] = np.array(
+        [lookup_curve_number(int(g), float(s)) for g, s in zip(group_arr, imp)],
+        dtype=np.int16,
+    )
+
+    valid = np.count_nonzero(~(np.isnan(sand_arr) | np.isnan(clay_arr) | np.isnan(silt_arr)))
+    print(colored(f"\n   SoilGrids enrichment complete. Valid raster samples: {valid}/{n}", "green"))
+    return hex_gdf
+
+
 def enrich_satellite(hex_gdf, bbox):
     """Pillar 2: Compute NDVI & NDBI from Sentinel-2 L2A via Planetary Computer."""
     print(colored("\n═══════════════════════════════════════════════════════", "cyan"))
@@ -299,15 +710,19 @@ def enrich_satellite(hex_gdf, bbox):
     print("   🛰️  Querying Planetary Computer for Sentinel-2 L2A scenes...")
     sys.stdout.flush()
 
-    search = catalog.search(
-        collections=["sentinel-2-l2a"],
-        bbox=search_bbox,
-        datetime="2024-01-01/2025-12-31",
-        query={"eo:cloud_cover": {"lt": 15}},
-        sortby=[{"field": "datetime", "direction": "desc"}],
-        max_items=5,
-    )
-    items = list(search.items())
+    @retry_with_backoff(retries=3, backoff_in_seconds=2)
+    def _search_stac():
+        search = catalog.search(
+            collections=["sentinel-2-l2a"],
+            bbox=search_bbox,
+            datetime="2024-01-01/2025-12-31",
+            query={"eo:cloud_cover": {"lt": 15}},
+            sortby=[{"field": "datetime", "direction": "desc"}],
+            max_items=5,
+        )
+        return list(search.items())
+
+    items = _search_stac()
 
     if not items:
         print(colored("   [!] No cloud-free Sentinel-2 scenes found. Skipping.", "yellow"))
@@ -355,13 +770,21 @@ def enrich_satellite(hex_gdf, bbox):
             print(f"   📥 Reading {name.upper()} band ({key})...")
             sys.stdout.flush()
 
-            try:
-                with rasterio.open(href) as src:
+            @retry_with_backoff(retries=3, backoff_in_seconds=2)
+            def _read_band(url):
+                with rasterio.open(url) as src:
                     # Read the first band as float32 to allow NaN and division
-                    band_data[name] = src.read(1).astype(np.float32)
-                    band_transform[name] = src.transform
-                    if target_crs is None:
-                        target_crs = src.crs
+                    data = src.read(1).astype(np.float32)
+                    transform = src.transform
+                    crs = src.crs
+                return data, transform, crs
+
+            try:
+                b_data, b_transform, b_crs = _read_band(href)
+                band_data[name] = b_data
+                band_transform[name] = b_transform
+                if target_crs is None:
+                    target_crs = b_crs
             except Exception as e:
                 print(colored(f"   [!] Failed to read raster: {e}", "yellow"))
                 valid_assets = False
@@ -442,6 +865,7 @@ WORLDPOP_URL = (
 )
 
 
+@retry_with_backoff(retries=3, backoff_in_seconds=5)
 def download_worldpop(dest_path):
     """Stream-download the WorldPop India raster (~1.7 GB)."""
     print(colored(f"   📥 Downloading WorldPop India 2020 raster (~1.7 GB)...", "yellow"))
@@ -454,17 +878,14 @@ def download_worldpop(dest_path):
     resp.raise_for_status()
 
     total = int(resp.headers.get("content-length", 0))
-    downloaded = 0
     chunk_size = 1024 * 1024  # 1 MB
 
-    with open(dest_path, "wb") as f:
+    with open(dest_path, "wb") as f, tqdm(
+        total=total, unit="B", unit_scale=True, desc="      📥 WorldPop", leave=False
+    ) as pbar:
         for chunk in resp.iter_content(chunk_size=chunk_size):
             f.write(chunk)
-            downloaded += len(chunk)
-            if total > 0 and downloaded % (50 * chunk_size) == 0:
-                pct = downloaded / total * 100
-                print(colored(f"      ... {pct:.1f}% ({downloaded / 1e6:.0f} MB)", "cyan"))
-                sys.stdout.flush()
+            pbar.update(len(chunk))
 
     print(colored(f"   ✔ Download complete: {dest_path.name}", "green"))
 
@@ -477,11 +898,24 @@ def enrich_population(hex_gdf, city_key):
 
     raster_path = DATA_RAW_DIR / city_key / "worldpop_ind_2020.tif"
 
-    if raster_path.exists() and raster_path.stat().st_size < 100_000_000:
-        print(colored(f"   [!] Found invalid WorldPop file ({raster_path.stat().st_size:,} bytes). "
-                       "File is likely corrupted or partial (expected ~1.7GB). Deleting...", "yellow"))
-        raster_path.unlink()
+    # Step 1: Aggressive Validation
+    is_valid = False
+    if raster_path.exists():
+        size = raster_path.stat().st_size
+        if size < 500_000_000:
+             print(colored(f"   [!] Found partial WorldPop file ({size:,} bytes). Expected ~1.7GB. Deleting...", "yellow"))
+             raster_path.unlink()
+        else:
+            try:
+                # Try to "lazy open" to check if it's a valid GeoTIFF
+                with rasterio.open(raster_path) as test_ds:
+                    _ = test_ds.crs
+                is_valid = True
+            except Exception as e:
+                print(colored(f"   [!] Rasterio cannot read existing file: {e}. Deleting corrupted file...", "yellow"))
+                raster_path.unlink()
 
+    # Step 2: Download if missing or deleted above
     if not raster_path.exists():
         try:
             download_worldpop(raster_path)
@@ -663,6 +1097,7 @@ def map_advanced_features(city_key):
     hex_gdf = enrich_satellite(hex_gdf, bbox)
     hex_gdf = enrich_population(hex_gdf, city_key)
     hex_gdf = enrich_critical_infra(hex_gdf, bbox)
+    hex_gdf["twi"] = compute_twi(hex_gdf)
 
     # ── Save Enriched GeoJSON ──
     output_path = DATA_RAW_DIR / city_key / f"{city_key}_hex_grid_enriched.geojson"

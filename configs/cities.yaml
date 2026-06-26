@@ -9,9 +9,14 @@ cities:
       east: 77.8000
       west: 77.4000
   mumbai:
-    name: "Mumbai, Maharashtra, India"
+    name: "Brihanmumbai, Maharashtra, India"
     h3_resolution: 9
     epsg: 32643
+    bbox:
+      north: 19.2149990
+      south: 18.8949990
+      east: 73.0292035
+      west: 72.7092035
   chennai:
     name: "Chennai, Tamil Nadu, India"
     h3_resolution: 9

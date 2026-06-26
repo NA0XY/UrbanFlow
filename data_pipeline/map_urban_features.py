@@ -11,6 +11,7 @@ from shapely.geometry import Point
 from termcolor import colored
 import time
 import threading
+from tqdm.auto import tqdm
 
 # Import the environment-aware path manager
 from config_utils import get_config_path, get_data_dir
@@ -50,14 +51,10 @@ def fetch_features_with_progress(bbox_tuple, tags, label):
     total_boxes = len(sub_bboxes)
     print(colored(f"     {label} - Initiating {total_boxes} spatial chunks...", "cyan"))
     sys.stdout.flush()
-    
-    # We drop tqdm because Colab's subprocess.Popen readline() blocks on carriage returns (\r)
-    # causing the output to appear frozen for 10 minutes. Explicit prints stream correctly.
+
+    pbar = tqdm(total=total_boxes, desc=f"     {label}", unit="chunk", leave=False)
+
     for i, sub_box in enumerate(sub_bboxes):
-        if (i + 1) % 10 == 0 or i == 0:
-            print(colored(f"     -> Progress: {i+1}/{total_boxes} chunks completed.", "cyan"))
-            sys.stdout.flush()
-            
         # Background heartbeat for Colab Activity Tracking
         stop_heartbeat = False
         def heartbeat():
@@ -66,12 +63,13 @@ def fetch_features_with_progress(bbox_tuple, tags, label):
                 time.sleep(1)
                 elapsed += 1
                 if elapsed > 0 and elapsed % 30 == 0 and not stop_heartbeat:
-                    print(colored(f"        ... still extracting chunk {i+1} ({elapsed}s elapsed) ...", "cyan"))
+                    # We keep heartbeat prints for safety, but make them shorter
+                    print(colored(f"        (chunk {i+1} at {elapsed}s)", "cyan"))
                     sys.stdout.flush()
-                    
+
         t = threading.Thread(target=heartbeat)
         t.start()
-            
+
         try:
             gdf = ox.features_from_bbox(bbox=sub_box, tags=tags)
             if not gdf.empty:
@@ -81,7 +79,9 @@ def fetch_features_with_progress(bbox_tuple, tags, label):
         finally:
             stop_heartbeat = True
             t.join()
-            
+            pbar.update(1)
+
+    pbar.close()
     if not gdfs:
         return gpd.GeoDataFrame()
         
@@ -93,7 +93,8 @@ def fetch_features_with_progress(bbox_tuple, tags, label):
 def load_config():
     """Load cities configuration."""
     with open(CONFIG_PATH, "r") as f:
-        return yaml.safe_load(f)["cities"]
+        cfg = yaml.safe_load(f)
+        return cfg.get("cities", cfg)
 
 def get_h3_for_point(point, hex_gdf):
     """
@@ -249,7 +250,12 @@ def map_urban_features(city_key):
     bbox = cities_config[city_key]["bbox"]
     hex_path = DATA_RAW_DIR / city_key / f"{city_key}_hex_grid.geojson"
     infra_edges_path = DATA_PROCESSED_DIR / city_key / f"{city_key}_infra_edges.parquet"
-    
+
+    # 1.5 Cache Check
+    if infra_edges_path.exists():
+        print(colored(f"   ↪ {infra_edges_path.name} already exists (CACHED). Skipping.", "green"))
+        return
+
     if not hex_path.exists():
         print(colored(f"Error: Hex grid not found. Run generate_hex_grid.py first.", "red"))
         sys.exit(1)

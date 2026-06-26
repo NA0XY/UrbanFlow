@@ -22,16 +22,29 @@ DATA_PROCESSED_DIR = get_data_dir() / "processed"
 def load_config():
     """Load cities configuration."""
     with open(CONFIG_PATH, "r") as f:
-        return yaml.safe_load(f)["cities"]
+        cfg = yaml.safe_load(f)
+        return cfg.get("cities", cfg)
 
 def perform_spatial_link(city_key):
     print(colored(f"\n🌍 Init Spatial Hex-Link Weather Connector: {city_key.upper()}", "cyan", attrs=['bold']))
-    
+
     # 1. Config & Validation
     cities_config = load_config()
     if city_key not in cities_config:
          sys.exit(colored(f"Error: '{city_key}' not in configs.", "red"))
-         
+
+    weather_dir = DATA_PROCESSED_DIR / city_key / "weather_high_res"
+    if not weather_dir.exists():
+        weather_dir = DATA_PROCESSED_DIR / city_key
+
+    output_path_nodes = weather_dir / f"{city_key}_hourly_weather_nodes.parquet"
+    output_path_map = weather_dir / f"{city_key}_hex_weather_mapping.parquet"
+
+    # 1.5 Cache Check
+    if output_path_nodes.exists() and output_path_map.exists():
+        print(colored(f"   ↪ Output parquets already exist (CACHED). Skipping mapping.", "green"))
+        return
+
     hex_path = DATA_RAW_DIR / city_key / f"{city_key}_hex_grid.geojson"
     if not hex_path.exists():
          sys.exit(colored(f"Error: {city_key}_hex_grid.geojson not found! Run generate_hex_grid.py first.", "red"))
@@ -40,11 +53,11 @@ def perform_spatial_link(city_key):
     weather_dir = DATA_PROCESSED_DIR / city_key / "weather_high_res"
     if not weather_dir.exists():
         weather_dir = DATA_PROCESSED_DIR / city_key
-        
+
     master_weather_path = weather_dir / f"{city_key}_hourly_weather_nodes_raw.parquet"
     if not master_weather_path.exists():
         sys.exit(colored(f"Error: Raw weather nodes '{master_weather_path.name}' not found. Run weather extraction first.", "red"))
-        
+
     # 3. Build KDTree from spatial columns only (avoids loading full parquet into RAM)
     print(colored("\n📥 Loading spatial index columns from raw weather nodes...", "cyan"))
     coords_df = pd.read_parquet(master_weather_path, columns=['weather_node_id', 'grid_lat', 'grid_lon'])
@@ -63,12 +76,12 @@ def perform_spatial_link(city_key):
     sys.stdout.flush()
     gdf_hex = gpd.read_file(hex_path)
 
-    # Extract hex centroids
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        centroids = gdf_hex.geometry.centroid
-
-    hex_coords = np.array([(pt.y, pt.x) for pt in centroids])  # (lat, lon)
+    # Extract hex centroids accurately by projecting to planar CRS
+    print(colored("📐 Calculating accurate hex centroids...", "yellow"))
+    gdf_planar = gdf_hex.to_crs("EPSG:3857")
+    centroids_planar = gdf_planar.geometry.centroid
+    centroids_4326 = centroids_planar.to_crs("EPSG:4326")
+    hex_coords = np.array([(pt.y, pt.x) for pt in centroids_4326])  # (lat, lon)
 
     # Query the KDTree: For each hex centroid, find the index of the nearest weather grid node
     print(colored(f"Executing cKDTree search across {len(hex_coords)} hexagons...", "yellow"))
@@ -127,7 +140,7 @@ def perform_spatial_link(city_key):
     print(colored(f"\n💾 Saving Hex Mapping parquet...", "green"))
     sys.stdout.flush()
     hex_mapping_df.to_parquet(output_path_map, engine='pyarrow', compression='brotli')
-    
+
     w_size = os.path.getsize(output_path_nodes) / (1024 * 1024)
     h_size = os.path.getsize(output_path_map) / (1024 * 1024)
     print(colored(f"✅ Success! Generated Split Engine Registry.", "green", attrs=['bold']))
@@ -143,7 +156,7 @@ def perform_spatial_link(city_key):
 def main():
     parser = argparse.ArgumentParser(description="Spatial Weather Hex-Link Mapping Engine")
     parser.add_argument("--city", required=True, help="City key (e.g., bengaluru)")
-    
+
     args = parser.parse_args()
     perform_spatial_link(args.city.lower())
 
