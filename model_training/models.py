@@ -11,7 +11,7 @@ from typing import Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch_geometric.nn import GATv2Conv, GCNConv, GraphNorm
+from torch_geometric.nn import GATv2Conv, GCNConv, GlobalAttention
 
 
 # ────────────────────────────────────────────────
@@ -57,38 +57,6 @@ def _reshape_node_tensor(node_values: torch.Tensor, num_nodes: int) -> torch.Ten
     )
 
 
-def mass_conservation_penalty(
-    flood_prob: torch.Tensor,
-    edge_index: torch.Tensor,
-    elevation: torch.Tensor,
-) -> torch.Tensor:
-    """
-    Physics‑informed penalty: downstream flood prob should not exceed
-    upstream without support. Now consistent with routed ground truth.
-    """
-    if edge_index is None or elevation is None:
-        device = flood_prob.device if torch.is_tensor(flood_prob) else "cpu"
-        return torch.tensor(0.0, device=device)
-
-    elevation = elevation.reshape(-1).float()
-    num_nodes = elevation.numel()
-    probs = _reshape_node_tensor(flood_prob, num_nodes)
-    src, dst = edge_index
-    downhill_mask = elevation[src] > elevation[dst]
-    if int(downhill_mask.sum().item()) == 0:
-        return torch.tensor(0.0, device=probs.device)
-
-    src_down = src[downhill_mask]
-    dst_down = dst[downhill_mask]
-    margin = 0.1
-    penalties = []
-    for batch_probs in probs:
-        penalties.append(
-            F.relu(batch_probs[dst_down] - batch_probs[src_down] - margin).mean()
-        )
-    return torch.stack(penalties).mean()
-
-
 # =============================================================================
 # Spatial Blocks (GCN / GATv2)
 # =============================================================================
@@ -130,8 +98,8 @@ class SpatialBlock(nn.Module):
                 edge_dim=hidden_dim,
                 dropout=dropout,
             )
-            self.norm1 = GraphNorm(hidden_dim)
-            self.norm2 = GraphNorm(hidden_dim)
+            self.norm1 = nn.LayerNorm(hidden_dim)
+            self.norm2 = nn.LayerNorm(hidden_dim)
             self.edge_mlp = nn.Sequential(
                 nn.Linear(edge_dim, hidden_dim),
                 nn.ReLU(),
@@ -181,10 +149,6 @@ class SpatialBlock(nn.Module):
         x: torch.Tensor,
         batch: Optional[torch.Tensor],
     ) -> torch.Tensor:
-        if isinstance(norm, GraphNorm):
-            if batch is None:
-                batch = torch.zeros(x.size(0), dtype=torch.long, device=x.device)
-            return norm(x, batch)
         return norm(x)
 
     def forward(
@@ -194,13 +158,7 @@ class SpatialBlock(nn.Module):
         edge_attr: Optional[torch.Tensor] = None,
         batch: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # Normalise edge_attr to prevent numerical overflow (safety net)
-        if edge_attr is not None:
-            edge_attr = edge_attr.float()
-            edge_attr = (edge_attr - edge_attr.mean(dim=0, keepdim=True)) / (
-                edge_attr.std(dim=0, keepdim=True) + 1e-6
-            )
-            edge_attr = torch.clamp(edge_attr, -5.0, 5.0)
+        # Double-standardization block deleted. Handled purely by _prepare_edge_attr now.
 
         identity = self.skip(x)
         prepared_edge_attr = self._prepare_edge_attr(edge_attr, edge_index)
@@ -389,6 +347,7 @@ class UrbanFlowSTGNN(nn.Module):
         self.seq_len = seq_len
         self.hidden_dim = hidden_dim
         self.hierarchical = hierarchical
+        self._cached_graphs = {}
 
         # [Fix 2] Stabilize input projection with BatchNorm + ELU
         self.static_proj = nn.Sequential(
@@ -445,12 +404,23 @@ class UrbanFlowSTGNN(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(64, 1),
         )
-        self.head_graph = nn.Sequential(
+
+        # --- NEW: Global Attention Pooling ---
+        # 1. The attention gate learns the "importance score" of each node
+        self.attn_net = nn.Sequential(
+            nn.Linear(hidden_dim, max(hidden_dim // 2, 1)),
+            nn.ELU(),
+            nn.Linear(max(hidden_dim // 2, 1), 1)
+        )
+        self.global_pool = GlobalAttention(gate_nn=self.attn_net)
+
+        # 2. Predicts the total city-wide severity using the attention-weighted graph embedding
+        self.head_graph_total = nn.Sequential(
             nn.Linear(hidden_dim, 32),
             nn.ELU(),
-            nn.Linear(32, 1),
+            nn.Dropout(dropout),
+            nn.Linear(32, 1)
         )
-
     def _build_block_diag_graph(
         self,
         edge_index: torch.Tensor,
@@ -480,7 +450,7 @@ class UrbanFlowSTGNN(nn.Module):
         else:
             edge_attr_batch = None
 
-        # Batch tensor for GraphNorm
+        # Batch tensor retained for batched graph ops.
         batch_tensor = torch.arange(batch_size, device=device).repeat_interleave(num_nodes)
 
         return edge_index_batch, edge_attr_batch, batch_tensor
@@ -502,7 +472,7 @@ class UrbanFlowSTGNN(nn.Module):
             x_dynamic_seq: dynamic features, either (B, N, T, F_dyn) or (N, T, F_dyn)
             edge_index: directed graph edges (2, E)
             edge_attr: edge attributes (E, edge_dim)
-            batch: optional batch tensor for GraphNorm (if not provided, we infer)
+            batch: optional batch tensor for batched graph ops (retained for API compatibility)
             macro_graph, micro_graph, cross_edges: hierarchical components (if used)
         Returns:
             dict with flood_prob, hazard_mm, risk_score, graph_total
@@ -533,9 +503,45 @@ class UrbanFlowSTGNN(nn.Module):
 
         # ---------- Step 4: Build block‑diagonal graph for batched GNN ----------
         if batched:
-            edge_index_batch, edge_attr_batch, batch_tensor = self._build_block_diag_graph(
-                edge_index, edge_attr, B, num_nodes, x_static.device
-            )
+            cache_key = (B, num_nodes, x_static.device.type)
+            if cache_key not in self._cached_graphs:
+                # Build the batched graph once and store it in memory
+                edge_index_b, edge_attr_b, batch_t = self._build_block_diag_graph(
+                    edge_index, edge_attr, B, num_nodes, x_static.device
+                )
+
+                macro_b, micro_b, cross_b = None, None, None
+                if self.hierarchical and macro_graph is not None and micro_graph is not None and cross_edges is not None:
+                    macro_edge_idx, macro_edge_attr = macro_graph
+                    micro_edge_idx, micro_edge_attr = micro_graph
+                    cross_edge_idx, cross_edge_attr = cross_edges
+
+                    num_macro = int(macro_edge_idx.max().item()) + 1 if macro_edge_idx.numel() > 0 else 0
+                    if num_macro > 0:
+                        macro_b = (
+                            torch.cat([macro_edge_idx + (b * num_macro) for b in range(B)], dim=1),
+                            macro_edge_attr.repeat(B, 1) if macro_edge_attr is not None else None,
+                        )
+                        micro_b = (
+                            torch.cat([micro_edge_idx + (b * num_nodes) for b in range(B)], dim=1),
+                            micro_edge_attr.repeat(B, 1) if micro_edge_attr is not None else None,
+                        )
+                        cross_b = (
+                            torch.cat([
+                                torch.stack([
+                                    cross_edge_idx[0] + (b * num_macro),
+                                    cross_edge_idx[1] + (b * num_nodes),
+                                ], dim=0)
+                                for b in range(B)
+                            ], dim=1),
+                            cross_edge_attr.repeat(B, 1) if cross_edge_attr is not None else None,
+                        )
+
+                self._cached_graphs[cache_key] = (edge_index_b, edge_attr_b, batch_t, macro_b, micro_b, cross_b)
+
+            # Retrieve perfectly pre-calculated tensors from cache (Zero VRAM fragmentation)
+            (edge_index_batch, edge_attr_batch, batch_tensor,
+             macro_graph_batch, micro_graph_batch, cross_edges_batch) = self._cached_graphs[cache_key]
             fused_flat = fused.reshape(B * N, -1)
         else:
             edge_index_batch = edge_index
@@ -543,6 +549,9 @@ class UrbanFlowSTGNN(nn.Module):
             batch_tensor = None
             fused_flat = fused
             B = 1
+            macro_graph_batch = macro_graph
+            micro_graph_batch = micro_graph
+            cross_edges_batch = cross_edges
 
         # ---------- Step 5: Spatial GNN blocks ----------
         node_hidden = fused_flat
@@ -553,9 +562,9 @@ class UrbanFlowSTGNN(nn.Module):
                     edge_index_batch,
                     edge_attr=edge_attr_batch,
                     batch=batch_tensor,
-                    macro_graph=macro_graph,
-                    micro_graph=micro_graph,
-                    cross_edges=cross_edges,
+                    macro_graph=macro_graph_batch,
+                    micro_graph=micro_graph_batch,
+                    cross_edges=cross_edges_batch,
                 )
             else:
                 node_hidden = block(
@@ -573,11 +582,19 @@ class UrbanFlowSTGNN(nn.Module):
         hazard_mm = self.head_hazard(node_hidden).squeeze(-1)     # (B*N)
         risk_score = self.head_risk(node_hidden).squeeze(-1)      # (B*N)
 
-        # graph_total: sum of flood probabilities per sample
+        # --- NEW: Global Attention Pooling ---
+        # Extract the global embedding by weighting the critical nodes
         if batched:
-            graph_total = flood_prob.reshape(B, -1).sum(dim=1)    # (B)
+            # batch_tensor ensures we pool Nodes 0-N into City 1, Nodes N-2N into City 2, etc.
+            graph_embed = self.global_pool(node_hidden, batch_tensor)  # (B, hidden_dim)
         else:
-            graph_total = flood_prob.sum().unsqueeze(0)           # (1)
+            # If batch_size=1, assign all nodes to graph 0
+            batch_zeros = torch.zeros(num_nodes, dtype=torch.long, device=x_static.device)
+            graph_embed = self.global_pool(node_hidden, batch_zeros)  # (1, hidden_dim)
+
+        # Pass the global embedding through the regression head to guess the total number of flooded hexes
+        # ReLU prevents predicting negative floods
+        graph_total = F.relu(self.head_graph_total(graph_embed).squeeze(-1))
 
         return {
             "flood_logits": flood_logits.float(),
@@ -588,14 +605,10 @@ class UrbanFlowSTGNN(nn.Module):
         }
 
 
-# =============================================================================
-# Loss Function
-# =============================================================================
-
 class UrbanFlowLoss(nn.Module):
     """
-    Combined loss: classification (BCEWithLogits) + optional regression + graph loss + physics penalty.
-    Uncertainty weighting has been removed to prevent negative-loss loophole.
+    Cleaned loss: Classification (BCEWithLogits) + optional regression.
+    Invalid binary physics penalties and dead graph-level losses removed to fix False Alarm Rate.
     """
 
     def __init__(
@@ -603,66 +616,51 @@ class UrbanFlowLoss(nn.Module):
         pos_weight: float = 20.0,
         w_mse: float = 0.0,
         w_risk: float = 0.0,
-        w_graph: float = 0.0,
-        alpha: float = 0.75,          # kept for compatibility, not used
-        gamma: float = 2.0,           # kept for compatibility, not used
-        lambda_physics: float = 0.01,
+        w_graph: float = 0.05,
+        alpha: float = 0.75,
+        gamma: float = 2.0,
+        **kwargs,
     ):
         super().__init__()
         self.pos_weight = pos_weight
         self.w_mse = w_mse
         self.w_risk = w_risk
         self.w_graph = w_graph
-        self.lambda_physics = lambda_physics
-        self.mae = nn.L1Loss()
         self.mse = nn.MSELoss()
+        self.mae = nn.L1Loss()
 
     def forward(
         self,
         preds: dict[str, torch.Tensor],
         targets: dict[str, torch.Tensor],
-        edge_index: Optional[torch.Tensor] = None,
-        elevation: Optional[torch.Tensor] = None,
+        **kwargs,
     ) -> torch.Tensor:
-        # [Fix 5] Use BCEWithLogitsLoss + pos_weight for stable imbalance-aware training
         flood_logits = preds["flood_logits"].float()
         flood_target = targets["flood_label"].float().reshape_as(flood_logits)
 
         pw_tensor = torch.tensor([self.pos_weight], device=flood_logits.device)
-        loss_cls = F.binary_cross_entropy_with_logits(
+        total_loss = F.binary_cross_entropy_with_logits(
             flood_logits,
             flood_target,
             pos_weight=pw_tensor,
         )
 
-        total = loss_cls
-
         # Optional hazard regression loss
         if self.w_mse > 0.0 and "hazard_mm" in preds and "hazard_mm" in targets:
             hazard_pred = preds["hazard_mm"].float()
             hazard_target = targets["hazard_mm"].float().reshape_as(hazard_pred)
-            loss_reg = huber_loss(hazard_pred, hazard_target)
-            total += self.w_mse * loss_reg
+            total_loss += self.w_mse * huber_loss(hazard_pred, hazard_target)
 
         # Optional risk loss
         if self.w_risk > 0.0 and "risk_score" in preds and "risk_score" in targets:
             risk_pred = preds["risk_score"].float()
             risk_target = targets["risk_score"].float().reshape_as(risk_pred)
-            total += self.w_risk * self.mse(risk_pred, risk_target)
+            total_loss += self.w_risk * self.mse(risk_pred, risk_target)
 
-        # Optional graph‑level loss
+        # Global Attention Graph-level loss (MAE)
         if self.w_graph > 0.0 and "graph_total" in preds and "graph_total" in targets:
-            total += self.w_graph * self.mae(
-                preds["graph_total"].float(),
-                targets["graph_total"].float().reshape_as(preds["graph_total"]),
-            )
+            graph_pred = preds["graph_total"].float()
+            graph_target = targets["graph_total"].float().reshape_as(graph_pred)
+            total_loss += self.w_graph * self.mae(graph_pred, graph_target)
 
-        # Physics penalty (now consistent with routed ground truth)
-        if self.lambda_physics > 0.0 and edge_index is not None and elevation is not None:
-            total += self.lambda_physics * mass_conservation_penalty(
-                preds["flood_prob"],
-                edge_index=edge_index,
-                elevation=elevation,
-            )
-
-        return total.mean() if total.dim() > 0 else total
+        return total_loss.mean() if total_loss.dim() > 0 else total_loss
