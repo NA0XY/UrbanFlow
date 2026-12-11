@@ -1,0 +1,53 @@
+# config.yaml – Centralized configuration for UrbanFlow
+
+city: "bengaluru"
+source: "openmeteo"             # "openmeteo" or "imerg"
+
+hydrology:
+  # Physical flood thresholds (mm of standing water)
+  nuisance_flood_mm: 100.0     # water over curb
+  severe_flood_mm: 150.0       # cars stall, property damage
+  extreme_flood_mm: 300.0      # building inundation
+  # Which threshold to use for training
+  target_label: "severe_flood_mm"
+  decay_lambda: 0.75
+  routing_fraction: 0.85
+  municipal_drain_rate_mm: 15.0   # <-- candidate rate
+  time_of_concentration_hours: 12
+
+architecture:
+  model_type: "gatv2"               # "gcn" or "gatv2"
+  hidden_dim: 128
+  use_hierarchical: false           # disabled until watershed polygons exist
+  num_spatial_layers: 1
+  dropout: 0.2
+  gat_heads: 4
+  gru_layers: 2
+
+training:
+  batch_size: 16
+  learning_rate: 0.001
+  epochs: 30
+  early_stop_patience: 15
+  early_stop_min_delta: 0.001
+  grad_accum_steps: 1
+  curriculum: false                 # keep false initially
+  warmup_epochs: 5
+  swa_start_epoch: 24               # 80% of epochs
+  keep_dry_ratio: 0.30              # training downsampling
+  seed: 42
+  amp: true                         # automatic mixed precision
+  num_workers: 4
+
+loss:
+  focal_alpha: 0.75
+  focal_gamma: 2.0
+  pos_weight_auto: true             # compute from training data
+  w_mse: 0.0                        # hazard regression not used
+  w_risk: 0.0
+  w_graph: 0.05
+  lambda_physics: 0.01
+
+paths:
+  data_dir: "data"                  # relative to project root
+  experiment_dir: "experiments"
