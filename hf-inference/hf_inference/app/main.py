@@ -69,6 +69,19 @@ async def health() -> HealthResponse:
     )
 
 
+@app.get("/")
+async def root() -> dict[str, object]:
+    loaded_years = sorted(runtime_state.loaded_years_by_city.get(runtime_state.default_city, set()))
+    return {
+        "service": "urbanflow-inference",
+        "status": runtime_state.status,
+        "city": runtime_state.default_city,
+        "loaded_years": loaded_years,
+        "health": "/health",
+        "predict": "/predict",
+    }
+
+
 @app.post("/predict")
 async def predict(request: PredictRequest, _token: str = Depends(verify_bearer_token)):
     if runtime_state.status != "ready":

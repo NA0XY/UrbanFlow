@@ -5,6 +5,9 @@ Loads a trained checkpoint and evaluates it on a set of held-out years,
 producing a comprehensive metrics report with per-threshold analysis,
 confusion matrix, and optional per-hex spatial breakdown.
 
+Now uses a pre‑fitted calibrator (saved during training) to calibrate
+probabilities without data leakage.
+
 Usage
 ─────
   # Evaluate on 2023-2024 using the exported model.pt
@@ -42,6 +45,7 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
+import joblib
 
 # ── Project imports ──
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -60,24 +64,8 @@ from model_training.train_gnn import (
 )
 
 
-def calibrate_predictions(
-    raw_probs: np.ndarray,
-    labels: np.ndarray,
-    cal_probs: np.ndarray,
-) -> np.ndarray:
-    """
-    Fit isotonic regression on a held-out calibration split,
-    then apply it to another set of probabilities.
-    """
-    from sklearn.isotonic import IsotonicRegression
-
-    ir = IsotonicRegression(out_of_bounds="clip")
-    ir.fit(raw_probs, labels)
-    return ir.transform(cal_probs)
-
-
 # ═══════════════════════════════════════════════════════════════════════
-#  Metrics helpers
+#  Metrics helpers (unchanged)
 # ═══════════════════════════════════════════════════════════════════════
 
 def compute_threshold_metrics(
@@ -199,7 +187,7 @@ def compute_per_hex_metrics(
 
 
 # ═══════════════════════════════════════════════════════════════════════
-#  Model loading
+#  Model loading (unchanged)
 # ═══════════════════════════════════════════════════════════════════════
 
 def load_model_weights(
@@ -237,7 +225,7 @@ def load_model_weights(
 
 
 # ═══════════════════════════════════════════════════════════════════════
-#  Evaluation loop
+#  Evaluation loop (returns raw predictions for calibration)
 # ═══════════════════════════════════════════════════════════════════════
 
 @torch.no_grad()
@@ -310,7 +298,7 @@ def run_evaluation(
 
 
 # ═══════════════════════════════════════════════════════════════════════
-#  CLI entry point
+#  CLI entry point (modified to load calibrator)
 # ═══════════════════════════════════════════════════════════════════════
 
 def main():
@@ -496,26 +484,41 @@ def main():
         num_hexes=len(hex_ids),
     )
 
-    # ── Print summary ──
+    # ── Load pre‑fitted calibrator (if available) and apply without refit ──
+    calibrator_path = Path(args.model_path).parent / "calibrator.pkl"
     flat_preds_np = preds_2d.reshape(-1).numpy()
     flat_labels_np = labels_2d.reshape(-1).numpy()
-    calibrator_path = Path(args.model_path).resolve().parent / "calibrator.pkl"
-    if flat_preds_np.size > 1 and np.unique(flat_labels_np).size > 1:
-        split_idx = max(1, int(len(flat_preds_np) * 0.2))
-        split_idx = min(split_idx, len(flat_preds_np) - 1)
+
+    if calibrator_path.exists():
         try:
-            from sklearn.isotonic import IsotonicRegression
-            import joblib
-
-            calibrator = IsotonicRegression(out_of_bounds="clip")
-            calibrator.fit(flat_preds_np[:split_idx], flat_labels_np[:split_idx])
+            calibrator = joblib.load(calibrator_path)
             calibrated_preds = calibrator.transform(flat_preds_np)
-            joblib.dump(calibrator, calibrator_path)
-            metrics["calibrator_path"] = str(calibrator_path)
             metrics["calibrated_brier"] = float(np.mean((calibrated_preds - flat_labels_np) ** 2))
-        except Exception as exc:
-            metrics["calibration_warning"] = str(exc)
+            # Also compute calibrated metrics if needed
+            calibrated_metrics = compute_full_metrics(
+                torch.from_numpy(calibrated_preds).float(),
+                torch.from_numpy(flat_labels_np).float(),
+            )
+            # Store calibrated threshold metrics separately
+            metrics["calibrated"] = {
+                "fixed_threshold": calibrated_metrics["fixed_threshold"],
+                "best_threshold":  calibrated_metrics["best_threshold"],
+                "auc_pr":          calibrated_metrics["auc_pr"],
+                "auc_roc":         calibrated_metrics["auc_roc"],
+                "brier_score":     metrics["calibrated_brier"],
+            }
+            print(f"   ✔ Calibrator loaded and applied from {calibrator_path}")
+            # Optionally, use calibrated probabilities for subsequent metrics
+            # but we keep raw for consistency.
+        except Exception as e:
+            print(f"   ⚠  Failed to load calibrator: {e}. Using raw probabilities.")
+            metrics["calibration_warning"] = str(e)
+    else:
+        print("   ℹ  No calibrator found – using raw probabilities.")
+        # We can still compute Brier score on raw
+        metrics["brier_score_raw"] = float(np.mean((flat_preds_np - flat_labels_np) ** 2))
 
+    # ── Print summary ──
     ft = metrics["fixed_threshold"]
     bt = metrics["best_threshold"]
     print("\n" + "=" * 60)
@@ -540,6 +543,10 @@ def main():
     print()
     print(f"  AUC-PR:      {metrics['auc_pr']}")
     print(f"  AUC-ROC:     {metrics['auc_roc']}")
+    if "calibrated" in metrics:
+        print(f"  Calibrated Brier: {metrics['calibrated']['brier_score']:.6f}")
+    else:
+        print(f"  Raw Brier:   {metrics.get('brier_score_raw', 'N/A')}")
     print(f"  Eval time:   {metrics['eval_time_seconds']}s")
     print("=" * 60)
 
@@ -568,9 +575,11 @@ def main():
     # ── Optional: per-hex spatial analysis ──
     if args.per_hex:
         print("▶ Computing per-hex spatial metrics…", flush=True)
+        # Use the best threshold from the raw metrics, or 0.5
+        thr = bt["threshold"] if bt else 0.5
         hex_df = compute_per_hex_metrics(
             preds_2d, labels_2d, hex_ids,
-            threshold=bt["threshold"],
+            threshold=thr,
         )
         hex_path = output_dir / "eval_per_hex.parquet"
         hex_df.to_parquet(hex_path)

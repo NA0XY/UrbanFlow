@@ -2,10 +2,16 @@
 UrbanFlow ST-GNN model and loss definitions.
 Fixed forward pass: dynamic → temporal → fuse → spatial GNN (allows rainfall to flow).
 Full hierarchical support retained (macro/micro) – requires watershed-based macro nodes.
+
+Loss: focal classification loss (+ optional graph-total MAE) with OPTIONAL soft physics
+regularizers (gravity / mass / sink) built into UrbanFlowLoss itself, so the existing
+train/eval loops need no wrapper. The physics terms are heuristic regularizers on
+flood *probabilities*, not a discretisation of the shallow-water equations.
 """
 
 from __future__ import annotations
 
+import warnings
 from typing import Optional
 
 import torch
@@ -18,6 +24,10 @@ from torch_geometric.nn import GATv2Conv, GCNConv, GlobalAttention
 #  Utilities (used for physics penalty)
 # ────────────────────────────────────────────────
 
+# ────────────────────────────────────────────────
+#  Utilities (used for physics penalty)
+# ────────────────────────────────────────────────
+
 def focal_loss(
     pred: torch.Tensor,
     target: torch.Tensor,
@@ -25,7 +35,7 @@ def focal_loss(
     gamma: float = 2.0,
 ) -> torch.Tensor:
     """
-    Focal loss – kept for reference but not used in the main loss.
+    Focal loss - the primary classification loss used by UrbanFlowLoss.forward().
     """
     pred = pred.float().clamp(1e-6, 1.0 - 1e-6)
     target = target.float()
@@ -323,6 +333,10 @@ class TemporalBlock(nn.Module):
 # Main ST-GNN Model
 # =============================================================================
 
+# =============================================================================
+# Main ST-GNN Model
+# =============================================================================
+
 class UrbanFlowSTGNN(nn.Module):
     """
     UrbanFlow Spatio‑Temporal GNN with correct forward pass:
@@ -355,7 +369,6 @@ class UrbanFlowSTGNN(nn.Module):
             nn.BatchNorm1d(hidden_dim),
             nn.ELU(),
         )
-        self.dynamic_proj = nn.Linear(dynamic_dim, hidden_dim)
 
         block_cls = HierarchicalSpatialBlock if hierarchical else SpatialBlock
         self.spatial_blocks = nn.ModuleList(
@@ -605,35 +618,213 @@ class UrbanFlowSTGNN(nn.Module):
         }
 
 
+# =============================================================================
+# Physics helpers (used by UrbanFlowLoss)
+# =============================================================================
+
+def compute_sink_mask(elevation: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
+    """
+    (N,) bool: True for nodes with NO strictly-lower downstream neighbour
+    (topographic sinks / bathtubs). elevation: (N,), edge_index: (2, E).
+    """
+    src, dst = edge_index
+    lower_neighbor = (elevation[src] > elevation[dst]).float()
+    has_lower_out = torch.zeros_like(elevation, dtype=torch.float32)
+    has_lower_out = has_lower_out.scatter_reduce(
+        0, src, lower_neighbor, reduce="amax", include_self=False
+    )
+    return has_lower_out == 0.0
+
+
+def max_upstream_pred(preds_2d: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
+    """
+    preds_2d: (B, N). For every node, the max prediction among nodes that have an
+    edge INTO it (src -> node). Floor of 0 (probabilities are non-negative).
+    """
+    src, dst = edge_index
+    B = preds_2d.size(0)
+    src_vals = preds_2d[:, src]                           # (B, E)
+    dst_expanded = dst.unsqueeze(0).expand(B, -1)         # (B, E)
+    init_val = torch.zeros_like(preds_2d)
+    return init_val.scatter_reduce(1, dst_expanded, src_vals, reduce="amax", include_self=True)
+
+
+def _count_normalized(penalty: torch.Tensor, min_count: float = 1.0) -> torch.Tensor:
+    """
+    Sum of a ReLU-gated penalty divided by the number of entries that actually
+    violated (penalty > 0), instead of .mean() over every node/edge.
+
+    Why: on any batch ~98% of nodes are dry and non-violating, so a plain .mean()
+    shrinks the penalty just because violations are RARE, not because they are
+    small. The focal loss already deals with "most examples are easy" through its
+    own down-weighting; dividing by the violation count keeps the physics term
+    measuring how bad the violations that DO occur are.
+    """
+    count = (penalty > 0).sum().clamp_min(min_count)
+    return penalty.sum() / count
+
+
 class UrbanFlowLoss(nn.Module):
     """
-    Cleaned loss: Focal Loss for extreme class imbalance + optional regression.
-    Invalid binary physics penalties and dead graph-level losses removed to fix False Alarm Rate.
+    Focal loss for extreme class imbalance + optional regression heads +
+    OPTIONAL soft physics regularizers.
+
+    Physics terms (all heuristic regularizers on flood PROBABILITIES; none of them
+    is a literal mass-balance / shallow-water constraint):
+      * gravity (w_grav): on edges that run downhill (elev[src] > elev[dst]),
+        penalise a higher flood probability upstream than downstream, weighted by
+        the elevation drop.
+      * mass (w_mass): penalise flood probability above `dry_prob_cap` on nodes
+        whose rainfall over the WHOLE input window is <= `rain_dry_threshold`
+        (no water source in the window -> no flooding).
+      * sink (w_sink): on topographic sinks that saw rain in the window, penalise
+        a probability LOWER than the highest upstream neighbour (water pools).
+
+    `rain` passed to forward() is the per-node MAX rainfall over the input window,
+    shape (B, N), in the SAME units as `rain_dry_threshold`. NOTE: the dynamic
+    tensors in this project are z-score scaled, so a raw "0 mm" is NOT 0 in model
+    space -- train_gnn.py converts the dry threshold (mm) into scaled units before
+    building this loss. Passing mass/sink weights without `rain` raises, rather
+    than silently skipping the term.
+
+    auto_scale (default True): each raw physics term is rescaled so that
+    `weight` means "about weight x (focal loss)" -- using the FOCAL term as the
+    reference (not the total loss, which also contains the graph-total MAE and can
+    be much larger). The rescale factor is capped at `max_scale_factor` so a term
+    that is almost zero (few, tiny violations) cannot be amplified into a huge
+    gradient; it simply fades out when there is little left to correct.
+    `max_phys_ratio` additionally caps the combined physics loss at that multiple
+    of the focal loss. This is a simple relative-scale normalisation, not a learned
+    adaptive balancer (GradNorm etc.).
+
+    Deprecated args `pos_weight` / `lambda_physics` are accepted ONLY to warn: both
+    were previously swallowed without effect.
     """
 
     def __init__(
         self,
-        pos_weight: float = 20.0, # Kept for signature compatibility, but unused
         w_mse: float = 0.0,
         w_risk: float = 0.0,
         w_graph: float = 0.05,
         alpha: float = 0.98,      # 0.98 targets the 1.4% flood frequency
         gamma: float = 2.0,       # 2.0 aggressively suppresses false alarms
+        w_grav: float = 0.0,
+        w_mass: float = 0.0,
+        w_sink: float = 0.0,
+        auto_scale: bool = True,
+        max_scale_factor: float = 50.0,
+        max_phys_ratio: float = 1.0,
+        rain_dry_threshold: float = 0.0,
+        dry_prob_cap: float = 0.1,
+        eps: float = 1e-8,
+        pos_weight: Optional[float] = None,
+        lambda_physics: Optional[float] = None,
         **kwargs,
     ):
         super().__init__()
+        if pos_weight is not None:
+            warnings.warn("UrbanFlowLoss: `pos_weight` is not used (class imbalance is handled "
+                          "by focal alpha/gamma); ignoring.", stacklevel=2)
+        if lambda_physics:
+            warnings.warn("UrbanFlowLoss: `lambda_physics` was replaced by w_grav/w_mass/w_sink; "
+                          "ignoring.", stacklevel=2)
+        if kwargs:
+            raise TypeError(f"UrbanFlowLoss got unexpected keyword arguments: {sorted(kwargs)}")
         self.w_mse = w_mse
         self.w_risk = w_risk
         self.w_graph = w_graph
         self.alpha = alpha
         self.gamma = gamma
+        self.w_grav = float(w_grav)
+        self.w_mass = float(w_mass)
+        self.w_sink = float(w_sink)
+        self.auto_scale = auto_scale
+        self.max_scale_factor = float(max_scale_factor)
+        self.max_phys_ratio = float(max_phys_ratio)
+        self.rain_dry_threshold = float(rain_dry_threshold)
+        self.dry_prob_cap = float(dry_prob_cap)
+        self.eps = eps
         self.mse = nn.MSELoss()
         self.mae = nn.L1Loss()
+        self.last_components: dict = {}
+
+    @property
+    def physics_active(self) -> bool:
+        return (self.w_grav > 0.0) or (self.w_mass > 0.0) or (self.w_sink > 0.0)
+
+    def describe_last(self) -> dict:
+        """Floats for logging (forces a device sync, so call sparingly)."""
+        return {k: (v.item() if torch.is_tensor(v) else v) for k, v in self.last_components.items()}
+
+    def _physics_loss(self, flood_prob, focal, edge_index, elevation, rain):
+        if edge_index is None or elevation is None:
+            raise ValueError("Physics terms enabled but edge_index/elevation were not supplied.")
+        if (self.w_mass > 0.0 or self.w_sink > 0.0) and rain is None:
+            raise ValueError("w_mass/w_sink > 0 requires `rain` (per-node max rainfall over the "
+                             "input window, shape (B, N)).")
+        N = elevation.numel()
+        if flood_prob.numel() % N != 0:
+            raise ValueError(f"flood_prob has {flood_prob.numel()} entries, not a multiple of "
+                             f"num_nodes={N}.")
+        p = flood_prob.reshape(-1, N)
+        src, dst = edge_index
+        elev = elevation.float()
+        zero = p.new_zeros(())
+
+        raw = {"l_grav": zero, "l_mass": zero, "l_sink": zero}
+        if self.w_grav > 0.0:
+            delta_e = (elev[src] - elev[dst]).clamp_min(0.0).unsqueeze(0)       # (1, E)
+            delta_p = torch.relu(p[:, src] - p[:, dst])                          # (B, E)
+            raw["l_grav"] = _count_normalized(delta_p * delta_e)
+        if rain is not None and (self.w_mass > 0.0 or self.w_sink > 0.0):
+            rain2d = rain.reshape(-1, N).float()
+            dry = (rain2d <= self.rain_dry_threshold).float()
+            if self.w_mass > 0.0:
+                raw["l_mass"] = _count_normalized(torch.relu(p - self.dry_prob_cap) * dry)
+            if self.w_sink > 0.0:
+                sink = compute_sink_mask(elev, edge_index).unsqueeze(0).float()
+                max_n = max_upstream_pred(p, edge_index)
+                raw["l_sink"] = _count_normalized(torch.relu(max_n - p) * sink * (1.0 - dry))
+
+        weights = {"l_grav": self.w_grav, "l_mass": self.w_mass, "l_sink": self.w_sink}
+        ref = focal.detach().clamp_min(self.eps)
+        total = zero
+        factors = {}
+        for name, term in raw.items():
+            if self.auto_scale:
+                tv = term.detach()
+                factor = torch.where(
+                    tv > self.eps,
+                    (ref / tv.clamp_min(self.eps)).clamp(max=self.max_scale_factor),
+                    torch.ones_like(tv),
+                )
+            else:
+                factor = torch.ones_like(term.detach())
+            factors[name] = factor
+            total = total + weights[name] * factor * term
+
+        # Combined cap relative to the focal loss (branch-free, no device sync).
+        cap = self.max_phys_ratio * ref
+        ratio = (cap / total.detach().clamp_min(self.eps)).clamp(max=1.0)
+        total = total * ratio
+
+        self.last_components = {
+            "focal": focal.detach(),
+            "l_grav_raw": raw["l_grav"].detach(), "l_mass_raw": raw["l_mass"].detach(),
+            "l_sink_raw": raw["l_sink"].detach(),
+            "scale_grav": factors["l_grav"], "scale_mass": factors["l_mass"],
+            "scale_sink": factors["l_sink"],
+            "phys_weighted": total.detach(), "cap_ratio": ratio,
+        }
+        return total
 
     def forward(
         self,
         preds: dict[str, torch.Tensor],
         targets: dict[str, torch.Tensor],
+        edge_index: Optional[torch.Tensor] = None,
+        elevation: Optional[torch.Tensor] = None,
+        rain: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
         
@@ -642,30 +833,28 @@ class UrbanFlowLoss(nn.Module):
         flood_prob = preds["flood_prob"].float()
         flood_target = targets["flood_label"].float().reshape_as(flood_prob)
 
-        total_loss = focal_loss(
-            flood_prob, 
-            flood_target, 
-            alpha=self.alpha, 
-            gamma=self.gamma
-        )
-        # --------------------------------
+        focal = focal_loss(flood_prob, flood_target, alpha=self.alpha, gamma=self.gamma)
+        total_loss = focal
 
         # Optional hazard regression loss
         if self.w_mse > 0.0 and "hazard_mm" in preds and "hazard_mm" in targets:
             hazard_pred = preds["hazard_mm"].float()
             hazard_target = targets["hazard_mm"].float().reshape_as(hazard_pred)
-            total_loss += self.w_mse * huber_loss(hazard_pred, hazard_target)
+            total_loss = total_loss + self.w_mse * huber_loss(hazard_pred, hazard_target)
 
         # Optional risk loss
         if self.w_risk > 0.0 and "risk_score" in preds and "risk_score" in targets:
             risk_pred = preds["risk_score"].float()
             risk_target = targets["risk_score"].float().reshape_as(risk_pred)
-            total_loss += self.w_risk * self.mse(risk_pred, risk_target)
+            total_loss = total_loss + self.w_risk * self.mse(risk_pred, risk_target)
 
         # Global Attention Graph-level loss (MAE)
         if self.w_graph > 0.0 and "graph_total" in preds and "graph_total" in targets:
             graph_pred = preds["graph_total"].float()
             graph_target = targets["graph_total"].float().reshape_as(graph_pred)
-            total_loss += self.w_graph * self.mae(graph_pred, graph_target)
+            total_loss = total_loss + self.w_graph * self.mae(graph_pred, graph_target)
+
+        if self.physics_active:
+            total_loss = total_loss + self._physics_loss(flood_prob, focal, edge_index, elevation, rain)
 
         return total_loss.mean() if total_loss.dim() > 0 else total_loss

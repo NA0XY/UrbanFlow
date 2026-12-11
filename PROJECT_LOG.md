@@ -1840,3 +1840,83 @@
     - Established a resumable SCP-based workflow that can download only the missing cache files into the repo-local `data/server_tensor_caches/` path.
 - **Impact:** Remote yearly tensor caches can now be mirrored locally in a controlled way without bloating the repository or forcing a one-shot archive download.
 - **Timestamp:** April 15, 2026
+
+---
+## Step 132: Complete HF Dataset Artifact Upload and Wire Hosted Inference Assets
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The hosted inference path required the full Bengaluru artifact bundle (model snapshot, static graph, and yearly dynamic caches) to be available from the private Hugging Face dataset source used by the service.
+- **Fixes Applied:**
+    - Uploaded Bengaluru model and cache artifacts to the private dataset repository under the expected `models/` and `yearly-cache/` paths.
+    - Verified dataset file layout alignment with inference runtime key conventions.
+    - Confirmed large-file transfer via LFS-backed upload workflow.
+- **Impact:** Hosted inference now has access to the full artifact surface required for year-specific prediction loading.
+- **Timestamp:** April 15, 2026
+
+---
+## Step 133: Harden Cloudflare Worker CORS, Upstream Handling, and Optional R2 Paths
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** Production frontend calls were blocked by static CORS origin settings, while transient upstream states were surfacing as hard failures more often than desired.
+- **Fixes Applied:**
+    - Added dynamic origin resolution and wildcard-aware allowlist behavior in Worker CORS utilities.
+    - Expanded `wrangler.toml` origin configuration to include Pages production and preview domains.
+    - Added upstream timeout controls plus defensive wake-up translation behavior for transient inference failures.
+    - Made saved-map artifact paths explicitly optional when R2 bindings are not configured.
+- **Impact:** Browser requests from deployed Pages domains now pass preflight correctly, and wake-up periods are handled more gracefully at the edge boundary.
+- **Timestamp:** April 15, 2026
+
+---
+## Step 134: Align Frontend Runtime API Targeting and Replace Mapbox Dependency Path
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** Deployed frontend builds were intermittently attempting local API calls, and the map layer needed to avoid card-gated token requirements.
+- **Fixes Applied:**
+    - Migrated frontend map rendering to MapLibre-based integration and free style URL usage.
+    - Added MapLibre CSS/runtime wiring and dependency updates.
+    - Removed localhost default API fallback from deployed runtime config by pinning default API base to the live Worker URL unless explicitly overridden.
+    - Redeployed both production and preview Pages branches after verification builds.
+- **Impact:** Deployed frontend bundles now target the public Worker endpoint consistently and no longer depend on Mapbox token provisioning.
+- **Timestamp:** April 15, 2026
+
+---
+## Step 135: Fix HF Runtime Prediction Stability and Root Probe Behavior
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The Space runtime encountered inference instability (import/tensor-shape/runtime transitions) and root probe requests were generating `404` noise.
+- **Fixes Applied:**
+    - Added fallback model import support for standalone Space runtime packaging.
+    - Corrected dynamic tensor window ordering in prediction flow to match model input expectations.
+    - Added a root (`/`) endpoint in the FastAPI app so signed root probes return `200` with service metadata.
+    - Restarted Space runtime and validated authenticated `GET /`, `GET /health`, and `POST /predict` behavior.
+- **Impact:** Space startup/probe behavior is cleaner, and end-to-end prediction stability improved after runtime alignment fixes.
+- **Timestamp:** April 15, 2026
+
+---
+## Step 136: Publish Structured Multi-Commit Newarch Update Series
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The repo needed the day’s platform work captured as reviewable, domain-grouped commits instead of a single mixed change.
+- **Fixes Applied:**
+    - Created and pushed a multi-commit sequence on `newarch`, grouped by inference service, Worker edge layer, backend proxy integration, frontend UX/map stack, and deployment documentation.
+    - Verified remote push completion to GitHub for the updated `newarch` branch head.
+    - Kept temporary local upload staging folders out of version control.
+- **Impact:** The branch history is now easier to review, cherry-pick, and audit across platform surfaces.
+- **Timestamp:** April 15, 2026
+
+---
+## Step 137: Record Commit and Deployment Audit Trail for Edge Rollout
+- **Role:** Senior Full-Stack MLOps Engineer (Harsh)
+- **Context:** The rollout needed an explicit audit entry containing exact commit IDs and active deployment endpoints for reproducibility and operations handoff.
+- **Fixes Applied:**
+    - Captured GitHub `newarch` commit sequence used for the edge rollout:
+        - `e9a0414` (`feat(hf-inference): switch artifacts to HF dataset and harden startup/runtime`)
+        - `486eb53` (`feat(worker): add resilient upstream handling and dynamic CORS allowlist`)
+        - `ed71485` (`feat(backend): implement predict route via worker proxy with waking response`)
+        - `3a2e4d1` (`feat(frontend): cinematic map flow, heatmaps, city switcher, and MapLibre`)
+        - `d15ecb6` (`docs(deploy): add edge deployment runbooks and secret checklists`)
+        - `c30882d` (`docs(log): update project log through edge platform work`)
+    - Captured active edge and frontend deployment endpoints used during verification:
+        - Worker API: `https://urbanflow-api.successstairway52.workers.dev`
+        - HF Space host: `https://na0xy-urbanflow-inference.hf.space`
+        - Frontend production alias: `https://urbanflow-frontend.pages.dev`
+        - Frontend preview alias: `https://newarch.urbanflow-frontend.pages.dev`
+        - Latest recorded production deployment URL: `https://b94ca271.urbanflow-frontend.pages.dev`
+        - Latest recorded preview deployment URL: `https://44814806.urbanflow-frontend.pages.dev`
+- **Impact:** Release verification now includes a concrete source-to-runtime audit trail, making support, rollback, and handoff materially easier.
+- **Timestamp:** April 15, 2026

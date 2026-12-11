@@ -19,6 +19,7 @@ import random
 import gc
 import hashlib
 import json
+import math
 import os
 import shutil
 import signal
@@ -35,7 +36,7 @@ import torch
 import torch.nn as nn
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import ReduceLROnPlateau, LambdaLR
-from torch.optim.swa_utils import AveragedModel, SWALR, update_bn
+from torch.optim.swa_utils import AveragedModel, SWALR
 from tqdm.auto import tqdm
 import yaml
 
@@ -208,8 +209,38 @@ def build_resume_config(args, config: dict) -> dict:
 
 
 def save_resume_state(path: Path, state: dict) -> None:
+    # Atomic: write a temp file then rename, so an interrupt mid-write can't leave a
+    # truncated (unparseable) resume_state.json.
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, indent=2, default=str), encoding="utf-8")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(state, indent=2, default=str), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def atomic_torch_save(obj, path: Path) -> None:
+    """torch.save to a temp file, then rename into place. A SIGINT/SIGTERM/preemption during
+    the write used to leave a truncated checkpoint that crashed the next resume."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
+def load_latest_valid_checkpoint(checkpoints_dir: Path, fold_idx: int, max_epoch: int, device):
+    """Newest readable checkpoint of this fold with epoch <= max_epoch; skips unreadable
+    (e.g. truncated by an interrupted write) ones and falls back to the previous."""
+    ep = max_epoch
+    while ep >= 1:
+        path = find_latest_fold_checkpoint(checkpoints_dir, fold_idx, max_epoch=ep)
+        if path is None:
+            return None, None
+        try:
+            return torch.load(path, map_location=device, weights_only=False), path
+        except Exception as exc:
+            print(f"   WARN checkpoint {path.name} is unreadable ({type(exc).__name__}); "
+                  f"falling back to an earlier one.", flush=True)
+            ep = int(path.stem.split("_")[-1]) - 1
+    return None, None
 
 
 def load_resume_state(path: Path) -> Optional[dict]:
@@ -237,6 +268,22 @@ def find_latest_fold_checkpoint(
         return None
     candidates.sort(key=lambda item: item[0])
     return candidates[-1][1]
+
+
+_MODEL_TYPE_ALIASES = {"gat": "gatv2", "gatv2": "gatv2", "gcn": "gcn"}
+
+
+def normalize_model_type(value) -> str:
+    """
+    'gat' and 'gatv2' both mean the GATv2 model; 'gcn' the GCN baseline. Anything else
+    raises. (Previously `use_gat = (model_type == "gatv2")` meant a config value of
+    'gat' silently trained the GCN while the log still said 'GAT'.)
+    """
+    key = str(value).strip().lower()
+    if key not in _MODEL_TYPE_ALIASES:
+        raise ValueError(f"architecture.model_type={value!r} is not one of "
+                         f"{sorted(_MODEL_TYPE_ALIASES)}")
+    return _MODEL_TYPE_ALIASES[key]
 
 
 def configure_streams() -> None:
@@ -308,10 +355,9 @@ def resolve_static_feature_path(data_dir: Path, city: str) -> Path:
 
 
 def load_static_feature_frame(data_dir: Path, city: str):
-    import geopandas as gpd
-
     path = resolve_static_feature_path(data_dir, city)
     if str(path).endswith(".geojson"):
+        import geopandas as gpd  # only needed for the geojson source
         return gpd.read_file(path)
     return pd.read_parquet(path)
 
@@ -1056,13 +1102,21 @@ def load_static_features(data_dir: Path, city: str):
         frame[col] = frame[col].fillna(median)
 
     hex_ids   = gdf["hex_id"].tolist()
+    all_cols  = feature_cols + extra_cols
+
+    # Convert to a tensor BEFORE normalizing. Previously this block referenced
+    # X_static.mean(...) without ever assigning X_static first, which raised
+    # UnboundLocalError the moment this function ran without a valid cache on
+    # disk (i.e. any fresh build: new city, deleted cache, changed features).
+    X_static = torch.tensor(
+        frame[all_cols].to_numpy(dtype=np.float64), dtype=torch.float32
+    )
     # Normalize static features to zero mean, unit variance to prevent GATv2 exp() overflow (NaNs)
     # Add 1e-6 to std to prevent division by zero for zero-variance features
     mean = X_static.mean(dim=0, keepdim=True)
     std = X_static.std(dim=0, keepdim=True) + 1e-6
     X_static = (X_static - mean) / std
-    
-    all_cols  = feature_cols + extra_cols
+
     return X_static, hex_ids, all_cols
 
 
@@ -1800,7 +1854,14 @@ def load_fold_tensors(
     hex_ids: Optional[list[str]] = None,
     mapping_df: Optional[pd.DataFrame] = None,
     cache_root: Optional[Path] = None,
-) -> tuple[torch.Tensor, torch.Tensor, list[pd.Timestamp], list[str]]:
+    return_scaler: bool = False,
+):
+    """
+    Returns (dynamic_tensor, label_tensor, timestamps, dyn_cols). With
+    return_scaler=True returns two extra dicts (means, stds) -- the z-score
+    parameters fitted on `train_years` -- so callers can convert physical
+    thresholds (e.g. "0.1 mm of rain") into the model's scaled units.
+    """
     static_payload = load_or_build_static_graph_cache(data_dir, city, cache_root=cache_root)
     cached_hex_ids = list(static_payload["hex_ids"])
     hex_ids = hex_ids or cached_hex_ids
@@ -1837,6 +1898,8 @@ def load_fold_tensors(
 
     # Global Cleanup: Strip NaNs and Infinites once so the DataLoader doesn't choke.
     dynamic_tensor = torch.nan_to_num(dynamic_tensor, nan=0.0, posinf=0.0, neginf=0.0)
+    if return_scaler:
+        return dynamic_tensor, label_tensor, timestamps, dyn_cols, means, stds
     return dynamic_tensor, label_tensor, timestamps, dyn_cols
 
 
@@ -2231,6 +2294,294 @@ def summarize_batch_tensors(preds: dict, targets: dict) -> dict:
         }
     return summary
 
+# ------------------ Batch-Norm recalibration for SWA ------------------
+
+def recalibrate_batchnorm(
+    model: nn.Module,
+    loader,
+    x_static: torch.Tensor,
+    edge_index: torch.Tensor,
+    edge_attr: Optional[torch.Tensor],
+    device: torch.device,
+    max_batches: int = 200,
+) -> None:
+    """
+    Manual replacement for torch.optim.swa_utils.update_bn().
+
+    update_bn(loader, model) assumes a model whose forward() takes a single
+    tensor pulled straight from the loader (`model(input)`); UrbanFlowSTGNN's
+    forward() needs four positional arguments (x_static, x_dynamic_seq,
+    edge_index, edge_attr), which is exactly the TypeError this project's
+    comment referred to when update_bn() was removed for SWA.
+
+    Running the model in train() mode with gradients disabled updates
+    BatchNorm's running_mean/running_var via its own forward-pass hook,
+    the same underlying mechanism update_bn() relies on -- this just calls
+    the model the normal way instead of assuming a single-tensor signature.
+    """
+    momenta = {}
+    for module in model.modules():
+        if isinstance(module, nn.modules.batchnorm._BatchNorm):
+            momenta[module] = module.momentum
+            module.reset_running_stats()
+            module.momentum = None  # cumulative moving average, matching update_bn()
+
+    if not momenta:
+        return  # no BatchNorm layers found; nothing to recalibrate
+
+    was_training = model.training
+    model.train()
+    with torch.no_grad(), torch.amp.autocast(device_type="cuda", enabled=(device.type == "cuda")):
+        for batch_idx, (x_dyn, _y_flood) in enumerate(loader):
+            if batch_idx >= max_batches:
+                break
+            # Slice batch to <= 4 windows to guarantee zero OOM during BN recalibration
+            x_dyn = x_dyn[:4].to(device=device, dtype=torch.float32, non_blocking=True)
+            model(x_static, x_dyn.permute(0, 2, 1, 3), edge_index, edge_attr)
+
+    for module, momentum in momenta.items():
+        module.momentum = momentum
+    model.train(was_training)
+
+
+# ------------------ State-dict helpers ------------------
+
+def clean_state_dict(state: dict) -> dict:
+    """CPU copy of a state dict with torch.compile's `_orig_mod.` prefix stripped."""
+    return {k.replace("_orig_mod.", ""): v.detach().cpu().clone() for k, v in state.items()}
+
+
+def load_init_weights(path) -> dict:
+    """
+    Read model weights from any checkpoint this project has produced and return a plain,
+    CPU, prefix-free state dict:
+      * a bare state dict (best_model.pt / base_model.pt / physics_*.pt)
+      * a per-epoch training checkpoint ({"model_state": ..., "optimizer_state": ...})
+      * an SWA AveragedModel dump (keys "module.*" plus "n_averaged"), as written by the old code
+    A torch.compile `_orig_mod.` prefix is stripped in every case.
+    """
+    obj = torch.load(path, map_location="cpu", weights_only=False)
+    if isinstance(obj, dict) and "model_state" in obj:
+        obj = obj["model_state"]
+    if not isinstance(obj, dict):
+        raise ValueError(f"{path}: not a state dict / checkpoint (got {type(obj).__name__})")
+    if "n_averaged" in obj:                                   # AveragedModel wrapper
+        obj = {k[len("module."):]: v for k, v in obj.items() if k.startswith("module.")}
+    return clean_state_dict(obj)
+
+
+# Keys that older checkpoints contain but the current model no longer has (it was defined and
+# never used in forward(), so dropping it does not change predictions).
+_LEGACY_UNUSED_KEYS = {"dynamic_proj.weight", "dynamic_proj.bias"}
+
+
+def load_state_into(model: nn.Module, state: dict, strict: bool = True):
+    """
+    Load a (possibly `_orig_mod.`-prefixed) state dict into a model that may or may
+    not be wrapped by torch.compile. Parameters are shared with the compiled
+    wrapper, so loading into the underlying module updates both.
+    """
+    target = getattr(model, "_orig_mod", model)
+    return target.load_state_dict(
+        {k.replace("_orig_mod.", ""): v for k, v in state.items()}, strict=strict
+    )
+
+
+# ------------------ Physics fine-tuning stage ------------------
+
+PHYSICS_DEFAULTS = {
+    "enabled": False,            # master switch (config `physics.enabled`, CLI --no_physics)
+    "sweep": False,              # True: run every non-empty subset of {grav, mass, sink}
+    "weights": [0.1, 0.1, 0.1],  # [gravity, mass, sink], relative to the focal loss (auto_scale)
+    "experiments": None,         # optional explicit list of {name, weights}
+    "control": None,             # add a zero-physics fine-tune as a control (None -> on iff sweep)
+    "auto_scale": True,
+    "max_scale_factor": 50.0,
+    "max_phys_ratio": 1.0,
+    "epochs": 10,
+    "patience": 3,
+    "lr": 1e-5,
+    "rain_dry_mm": 0.1,          # window-max rainfall <= this counts as "dry"
+    "dry_prob_cap": 0.1,
+    "max_f1_drop": 0.02,         # physics model must keep >= (1 - this) x base F1@0.5
+    "require_phys_viol_not_worse": True,
+}
+
+_METRIC_KEYS = ("loss", "f1_at_0_5", "precision", "recall", "csi", "far",
+                "auc_pr", "roc_auc", "brier", "phys_viol")
+
+
+def _metric_summary(m: dict) -> dict:
+    return {k: float(m[k]) for k in _METRIC_KEYS if k in m}
+
+
+CONTROL_NAME = "Control_NoPhysics"
+
+
+def physics_experiment_grid(weights, sweep: bool, experiments=None, control: bool = False) -> list[dict]:
+    """
+    The experiments to run. `control=True` prepends a fine-tune with ALL physics weights
+    at zero: same extra epochs / LR, no physics. Without it, any F1 gain after the physics
+    stage can't be separated from simply having trained a few more epochs.
+    """
+    if experiments:
+        grid = [{"name": str(e["name"]), "weights": tuple(float(x) for x in e["weights"])}
+                for e in experiments]
+    else:
+        grid = _physics_grid(weights, sweep)
+    if control:
+        grid = [{"name": CONTROL_NAME, "weights": (0.0, 0.0, 0.0)}] + grid
+    return grid
+
+
+def _physics_grid(weights, sweep: bool) -> list[dict]:
+    wg, wm, ws = (float(x) for x in weights)
+    if not sweep:
+        return [{"name": "Physics", "weights": (wg, wm, ws)}]
+    combos = [
+        ("Grav", (wg, 0.0, 0.0)), ("Mass", (0.0, wm, 0.0)), ("Sink", (0.0, 0.0, ws)),
+        ("Grav_Mass", (wg, wm, 0.0)), ("Grav_Sink", (wg, 0.0, ws)),
+        ("Mass_Sink", (0.0, wm, ws)), ("Grav_Mass_Sink", (wg, wm, ws)),
+    ]
+    return [{"name": n, "weights": w} for n, w in combos if any(x > 0 for x in w)]
+
+
+def run_physics_finetune(
+    model,
+    base_state: dict,
+    name: str,
+    weights,
+    train_loader,
+    val_loader,
+    x_static,
+    edge_index,
+    edge_attr,
+    device,
+    elevation,
+    rain_idx: int,
+    loss_kwargs: dict,
+    physics_cfg: dict,
+    amp_enabled: bool,
+    grad_accum_steps: int,
+    log_every_batches: int,
+) -> dict:
+    """
+    Fine-tune from `base_state` for a few epochs with the physics terms switched on
+    (low LR), using the SAME train_epoch/eval_epoch/metrics as base training.
+    Returns the best epoch (by val f1_at_0_5, the same criterion base training
+    uses) as a CPU state dict plus its metrics and the per-epoch history.
+    """
+    load_state_into(model, base_state)
+    criterion = UrbanFlowLoss(
+        **loss_kwargs,
+        w_grav=weights[0], w_mass=weights[1], w_sink=weights[2],
+        auto_scale=physics_cfg["auto_scale"],
+        max_scale_factor=physics_cfg["max_scale_factor"],
+        max_phys_ratio=physics_cfg["max_phys_ratio"],
+        rain_dry_threshold=physics_cfg["rain_dry_threshold_scaled"],
+        dry_prob_cap=physics_cfg["dry_prob_cap"],
+    ).to(device)
+
+    decay_params, no_decay_params = [], []
+    for pname, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        (no_decay_params if ("bias" in pname or "norm" in pname) else decay_params).append(param)
+    optimizer = AdamW(
+        [{"params": decay_params, "weight_decay": 1e-4},
+         {"params": no_decay_params, "weight_decay": 0.0}],
+        lr=physics_cfg["lr"],
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
+
+    # With --curriculum the train sampler restricts the data by epoch (epochs < 5: "obvious" windows
+    # only, < 15: moderate). The physics stage is not part of that schedule -- always use the full
+    # (weighted) set, regardless of what epoch the sampler was last left on.
+    _sampler = getattr(train_loader, "sampler", None)
+    if hasattr(_sampler, "set_epoch"):
+        _sampler.set_epoch(10 ** 6)
+
+    tag = f"phys:{name}"
+    best = {"f1": -float("inf"), "state": None, "metrics": None, "epoch": 0}
+    history, stale = [], 0
+    epochs = int(physics_cfg["epochs"])
+    for ep in range(1, epochs + 1):
+        train_loss = train_epoch(
+            model, train_loader, criterion, optimizer, x_static, edge_index, edge_attr, device,
+            elevation=elevation, scaler=scaler, amp_enabled=amp_enabled,
+            fold_idx=tag, epoch_idx=ep, total_epochs=epochs,
+            log_every_batches=log_every_batches, grad_accum_steps=grad_accum_steps,
+            rain_idx=rain_idx,
+        )
+        val = eval_epoch(
+            model, val_loader, criterion, x_static, edge_index, edge_attr, device,
+            elevation=elevation, amp_enabled=amp_enabled,
+            fold_idx=tag, epoch_idx=ep, total_epochs=epochs,
+            log_every_batches=log_every_batches, rain_idx=rain_idx,
+        )
+        comps = criterion.describe_last()
+        rec = {"epoch": ep, "train_loss": float(train_loss), **_metric_summary(val),
+               "scale_grav": comps.get("scale_grav"), "scale_mass": comps.get("scale_mass"),
+               "scale_sink": comps.get("scale_sink")}
+        history.append(rec)
+        print(
+            f"   [{tag}] epoch {ep}/{epochs} | train_loss={train_loss:.4f} | "
+            f"f1@0.5={val['f1_at_0_5']:.4f} | csi={val['csi']:.4f} | far={val['far']:.4f} | "
+            f"recall={val['recall']:.4f} | phys_viol={val['phys_viol']:.4f} | "
+            f"scale(g/m/s)={comps.get('scale_grav', 0):.1f}/{comps.get('scale_mass', 0):.1f}/"
+            f"{comps.get('scale_sink', 0):.1f}",
+            flush=True,
+        )
+        if val["f1_at_0_5"] > best["f1"] + 1e-6:
+            best = {"f1": val["f1_at_0_5"], "state": clean_state_dict(model.state_dict()),
+                    "metrics": _metric_summary(val), "epoch": ep}
+            stale = 0
+        else:
+            stale += 1
+            if stale >= int(physics_cfg["patience"]):
+                print(f"   [{tag}] early stop at epoch {ep} (best epoch {best['epoch']})", flush=True)
+                break
+    del optimizer, scaler, criterion
+    return {"name": name, "weights": list(weights), "best_epoch": best["epoch"],
+            "best_metrics": best["metrics"], "best_state": best["state"], "history": history}
+
+
+def decide_physics_deployment(base_metrics: dict, results: list[dict], max_f1_drop: float,
+                              require_phys_viol_not_worse: bool):
+    """
+    A physics-tuned candidate is only deployable if it (a) keeps F1@0.5 within
+    `max_f1_drop` (relative) of the base model and (b) does not raise the physics
+    violation rate. Among the deployable ones, pick the lowest violation rate
+    (ties -> higher F1). Returns the chosen result dict, or None to keep the base.
+    """
+    base_f1 = float(base_metrics["f1_at_0_5"])
+    base_pv = float(base_metrics.get("phys_viol", float("nan")))
+    passing = []
+    for r in results:
+        m = r.get("best_metrics")
+        if sum(abs(float(w)) for w in r.get("weights", [1])) == 0.0:
+            r["guard"] = {"control": True}   # zero-physics control: reported, never deployed
+            continue
+        if not m:
+            r["guard"] = {"f1_ok": False, "phys_viol_ok": False}
+            continue
+        f1_ok = m["f1_at_0_5"] >= base_f1 * (1.0 - max_f1_drop)
+        pv_ok = True
+        if require_phys_viol_not_worse and not math.isnan(base_pv) and not math.isnan(m["phys_viol"]):
+            pv_ok = m["phys_viol"] <= base_pv + 1e-12
+        r["guard"] = {"f1_ok": bool(f1_ok), "phys_viol_ok": bool(pv_ok)}
+        if f1_ok and pv_ok:
+            passing.append(r)
+    if not passing:
+        return None
+
+    def _key(r):
+        pv = r["best_metrics"]["phys_viol"]
+        return (9e9 if math.isnan(pv) else pv, -r["best_metrics"]["f1_at_0_5"])
+
+    return min(passing, key=_key)
+
+
 # ------------------ Training Loop ------------------
 
 def train_epoch(
@@ -2251,6 +2602,7 @@ def train_epoch(
     log_every_batches: int = 25,
     progress_callback=None,
     grad_accum_steps: int = 1,
+    rain_idx: Optional[int] = None,
 ):
     model.train()
     total_loss  = 0.0
@@ -2281,11 +2633,15 @@ def train_epoch(
             print(f'[WARNING] NaN detected in flood_prob at batch {batch_idx}. Skipping batch.')
             optimizer.zero_grad(set_to_none=True)
             continue
+        # Per-node MAX rainfall over the input window (B, N), in scaled units. Only
+        # needed when the criterion has physics terms on; harmless otherwise.
+        rain = x_dyn[:, :, :, rain_idx].amax(dim=1) if rain_idx is not None else None
         raw_loss = criterion(
             preds,
             targets,
             edge_index=edge_index,
             elevation=elevation,
+            rain=rain,
         )
         loss = raw_loss / max(grad_accum_steps, 1)
         if not torch.isfinite(loss):
@@ -2372,6 +2728,7 @@ def eval_epoch(
     progress_callback=None,
     exp_dir=None,
     hex_ids=None,
+    rain_idx: Optional[int] = None,
 ):
     model.eval()
     total_loss  = 0.0
@@ -2405,11 +2762,13 @@ def eval_epoch(
 
         preds = cast_prediction_dict(preds)
         targets = build_targets(y_flood)
+        rain = x_dyn[:, :, :, rain_idx].amax(dim=1) if rain_idx is not None else None
         batch_loss = criterion(
             preds,
             targets,
             edge_index=edge_index,
             elevation=elevation,
+            rain=rain,
         )
         if not torch.isfinite(batch_loss):
             raise RuntimeError(
@@ -2594,9 +2953,21 @@ def main():
     parser.add_argument("--use_wandb", action="store_true")
     parser.add_argument("--dev", action="store_true")
     parser.add_argument("--hierarchical", action="store_true", default=None)
-    parser.add_argument("--lambda_physics", type=float, default=None)
+    parser.add_argument("--lambda_physics", type=float, default=None,
+                        help="DEPRECATED/ignored: replaced by the `physics:` config section")
+    parser.add_argument("--no_physics", action="store_true",
+                        help="Skip the physics fine-tuning stage even if enabled in config")
+    parser.add_argument("--physics_sweep", action="store_true",
+                        help="Run every subset of {gravity, mass, sink} instead of one configuration")
     parser.add_argument("--push_s3", action="store_true")
     parser.add_argument("--pretrained_from", type=str, default=None)
+    parser.add_argument("--init_from", type=str, default=None,
+                        help="Path to a checkpoint (any format this project writes) to start from. "
+                             "Without --physics_only this warm-starts base training.")
+    parser.add_argument("--physics_only", action="store_true",
+                        help="Skip base training: load --init_from as the base model, then run only "
+                             "the physics fine-tune stage, the deployment guard and the exports "
+                             "(final fold only).")
     parser.add_argument("--freeze_spatial_layers", type=int, default=0)
     parser.add_argument("--production", action="store_true", help="Run a single continuous training block")
     parser.add_argument("--no_resume",  action="store_true",
@@ -2617,19 +2988,26 @@ def main():
 
     # Merge command-line overrides with config
     cfg = config.copy()
-    for key in ["epochs", "lr", "batch_size", "seq_len", "hidden",
-                "early_stop_patience", "early_stop_min_delta",
-                "grad_accum_steps", "swa_start_epoch", "lambda_physics"]:
-        val = getattr(args, key, None)
+    # CLI flag -> (config section, config key). This used to look for the CLI name itself inside
+    # the training/hydrology/loss sections, so --lr, --hidden and --seq_len (whose config keys are
+    # learning_rate, architecture.hidden_dim, hydrology.time_of_concentration_hours) were
+    # silently ignored.
+    cli_to_cfg = {
+        "epochs": ("training", "epochs"), "lr": ("training", "learning_rate"),
+        "batch_size": ("training", "batch_size"), "grad_accum_steps": ("training", "grad_accum_steps"),
+        "early_stop_patience": ("training", "early_stop_patience"),
+        "early_stop_min_delta": ("training", "early_stop_min_delta"),
+        "swa_start_epoch": ("training", "swa_start_epoch"),
+        "seq_len": ("hydrology", "time_of_concentration_hours"),
+        "hidden": ("architecture", "hidden_dim"),
+    }
+    for flag, (section, key) in cli_to_cfg.items():
+        val = getattr(args, flag, None)
         if val is not None:
-            if key in cfg.get("training", {}):
-                cfg["training"][key] = val
-            elif key in cfg.get("hydrology", {}):
-                cfg["hydrology"][key] = val
-            elif key in cfg.get("loss", {}):
-                cfg["loss"][key] = val
+            cfg.setdefault(section, {})[key] = val
     if args.use_gat is not None:
         cfg["architecture"]["model_type"] = "gatv2" if args.use_gat else "gcn"
+    cfg["architecture"]["model_type"] = normalize_model_type(cfg["architecture"]["model_type"])
     if args.hierarchical is not None:
         cfg["architecture"]["use_hierarchical"] = args.hierarchical
     if args.curriculum is not None:
@@ -2650,7 +3028,35 @@ def main():
     # Reset grad_accum_steps inside each fold so OOM recovery does not drift across folds.
     curriculum          = cfg["training"]["curriculum"]
     swa_start_epoch_cfg = cfg["training"].get("swa_start_epoch", int(0.8 * epochs))
-    lambda_physics      = cfg["loss"]["lambda_physics"]
+    if args.lambda_physics is not None or cfg["loss"].get("lambda_physics"):
+        print("WARN `lambda_physics` (CLI/config) is deprecated and ignored; use the "
+              "`physics:` config section (w_grav/w_mass/w_sink via physics.weights).", flush=True)
+    swa_lr              = float(cfg["training"].get("swa_lr", 0.5 * lr))
+    # focal_alpha/focal_gamma/w_mse/w_risk/w_graph previously sat in config.yaml's
+    # loss section but were never actually read anywhere in this file -- w_mse/
+    # w_risk/w_graph were hardcoded at the UrbanFlowLoss(...) call site below, and
+    # alpha/gamma always fell back to UrbanFlowLoss's class defaults regardless of
+    # what config said. Now genuinely wired through, with those same values as
+    # defaults so omitting them from config.yaml keeps current behavior.
+    focal_alpha         = cfg["loss"].get("focal_alpha", 0.98)
+    focal_gamma         = cfg["loss"].get("focal_gamma", 2.0)
+    loss_w_mse          = cfg["loss"].get("w_mse", 0.0)
+    loss_w_risk         = cfg["loss"].get("w_risk", 0.0)
+    loss_w_graph        = cfg["loss"].get("w_graph", 0.05)
+
+    # ---- physics fine-tuning settings (all optional; disabled unless physics.enabled) ----
+    physics_cfg = dict(PHYSICS_DEFAULTS)
+    physics_cfg.update(cfg.get("physics") or {})
+    if args.physics_sweep:
+        physics_cfg["sweep"] = True
+    physics_enabled = bool(physics_cfg["enabled"]) and not args.no_physics
+    if args.physics_only:
+        if not args.init_from:
+            raise SystemExit("--physics_only needs --init_from <checkpoint> (the base model to fine-tune).")
+        if not physics_enabled:
+            raise SystemExit("--physics_only needs physics enabled (physics.enabled: true and no --no_physics).")
+        if not Path(args.init_from).exists():
+            raise SystemExit(f"--init_from file not found: {args.init_from}")
 
     if args.dev:
         epochs = min(epochs, 3)
@@ -2696,6 +3102,10 @@ def main():
         edge_attr_cpu  = edge_attr_cpu[keep_mask] if edge_attr_cpu is not None else None
     elevation_idx        = find_feature_index(feat_cols, ["elevation_m", "elevation"])
     elevation_tensor_cpu = X_static_cpu[:, elevation_idx] if elevation_idx is not None else None
+    if physics_enabled and elevation_tensor_cpu is None:
+        print("WARN physics requested but no elevation feature was found in the static "
+              "features; physics stage disabled.", flush=True)
+        physics_enabled = False
 
     # Resolve available years
     weather_path = (
@@ -2787,6 +3197,10 @@ def main():
                 "stale_epochs":      0,
             })
 
+        # Checkpoints belong to THIS run. (They used to live under the tag-keyed directory, so two
+        # runs sharing an --exp_name wrote into one folder and a later "latest checkpoint" lookup
+        # could return another run's weights.) On resume, exp_dir is the original run's directory.
+        checkpoints_dir = exp_dir / "checkpoints"
         exp_dir.mkdir(parents=True, exist_ok=True)
         checkpoints_dir.mkdir(parents=True, exist_ok=True)
         append_jsonl(runtime_log_path, {
@@ -2879,11 +3293,18 @@ def main():
         edge_attr      = edge_attr_cpu.to(device) if edge_attr_cpu is not None else None
         elevation_tensor = elevation_tensor_cpu.to(device) if elevation_tensor_cpu is not None else None
 
-        # Track the single best (fold, epoch) pair across all CV folds.
-        best_fold_checkpoint_path: Optional[Path] = None
-        best_fold_f1: float = float("-inf")
-        best_fold_meta: dict[str, int] = {"fold": 0, "epoch": 0}
+        # Best-epoch bookkeeping is PER FOLD. The deployed model comes from the FINAL
+        # fold only (most training data); taking the best score across folds would
+        # compare F1 on different validation years (the "lucky validation set" trap).
+        best_fold_f1: float = float("-inf")      # best f1_at_0_5 in the current fold
         swa_export_path: Optional[Path] = None
+        swa_eval_metrics: Optional[dict] = None
+        model = None
+        final_epoch_state: Optional[dict] = None
+        base_best_state: Optional[dict] = None
+        base_best_meta: dict = {}
+        deployed_state: Optional[dict] = None
+        deploy_info: dict = {"deployed": "final_epoch", "reason": "no fold completed in this invocation"}
 
         print(f"Expanding-window splits: {len(splits)} folds", flush=True)
 
@@ -2891,11 +3312,15 @@ def main():
             splits, desc="Overall CV Progress", unit="fold", disable=not use_tqdm
         )
         for fold_idx, (train_years, val_years) in enumerate(pbar_split):
+            if args.physics_only and fold_idx != len(splits) - 1:
+                print(f"Skipping fold {fold_idx + 1} (--physics_only runs the final fold only)", flush=True)
+                continue
             if fold_idx < resume_fold_idx:
                 print(f"Skipping completed fold {fold_idx + 1} from resumed state",
                       flush=True)
                 continue
 
+            best_fold_f1 = float("-inf")
             print(f"\n{'=' * 50}")
             print(f"  FOLD {fold_idx + 1}: Train {train_years[0]}-{train_years[-1]}"
                   f" -> Val {val_years[0]}-{val_years[-1]}")
@@ -2912,7 +3337,7 @@ def main():
             # Load fold data
             fold_years = list(train_years) + list(val_years)
             print(f"Loading data for years: {fold_years}", flush=True)
-            dynamic_tensor, label_tensor, timestamps, dyn_cols = load_fold_tensors(
+            dynamic_tensor, label_tensor, timestamps, dyn_cols, fold_means, fold_stds = load_fold_tensors(
                 data_dir=data_dir,
                 city=city,
                 source=source,
@@ -2920,7 +3345,16 @@ def main():
                 train_years=list(train_years),
                 hex_ids=hex_ids,
                 cache_root=cache_dir.parent.parent,
+                return_scaler=True,
             )
+            # The dynamic tensors are z-scored, so "dry" (e.g. <= 0.1 mm) must be expressed in
+            # scaled units for the physics rules; raw 0 mm is NOT 0 in model space.
+            fold_rain_idx = find_feature_index(dyn_cols, ["precipitation_mm", "rainfall", "rain", "precip"])
+            if physics_enabled and fold_rain_idx is not None:
+                _rc = dyn_cols[fold_rain_idx]
+                physics_cfg["rain_dry_threshold_scaled"] = (
+                    (float(physics_cfg["rain_dry_mm"]) - fold_means[_rc]) / fold_stds[_rc]
+                )
 
             print("Fold tensors ready.", flush=True)
             if args.smoke:
@@ -2975,7 +3409,7 @@ def main():
                 seq_len=seq_len,
                 dyn_cols=dyn_cols,
                 keep_dry_ratio=cfg["training"].get("keep_dry_ratio", 0.05),
-                augment=True,
+                augment=False,
             )
             val_ds = FloodWindowDataset(
                 dynamic_tensor[val_mask], label_tensor[val_mask],
@@ -2989,25 +3423,29 @@ def main():
                 print("  Insufficient data for this fold, skipping.", flush=True)
                 continue
 
-            # Dynamic BCE loss weighting
+            # Diagnostic: class-imbalance ratio (informational only). This used to be
+            # fed into UrbanFlowLoss as `pos_weight`, but UrbanFlowLoss never actually
+            # used that parameter -- it was accepted and silently discarded. Imbalance
+            # is handled by the focal loss alpha/gamma below; kept here purely as a
+            # logged diagnostic of how skewed this fold's training labels are.
             kept_labels = train_ds.labels[train_ds.valid_t]
             total_samples = int(kept_labels.numel())
             total_floods  = int((kept_labels > 0).sum().item())
             if total_floods > 0:
                 raw_weight = (total_samples - total_floods) / total_floods
-                # Cap the weight high enough to reflect severe class imbalance.
                 dynamic_pos_weight = min(max(raw_weight, 1.0), 50.0)
             else:
                 dynamic_pos_weight = 1.0
-            print(f"    pos_weight for BCE: {dynamic_pos_weight:.2f}", flush=True)
+            print(f"    class imbalance ratio (diagnostic only, not fed into the loss): "
+                  f"{dynamic_pos_weight:.2f}", flush=True)
 
-            criterion = UrbanFlowLoss(
-                pos_weight=dynamic_pos_weight,
-                w_mse=0.0,
-                w_risk=0.0,
-                w_graph=0.05,
-                lambda_physics=lambda_physics,
-            ).to(device)
+            loss_kwargs = dict(
+                w_mse=loss_w_mse, w_risk=loss_w_risk, w_graph=loss_w_graph,
+                alpha=focal_alpha, gamma=focal_gamma,
+            )
+            # Base training runs WITHOUT physics terms; physics is a separate fine-tuning
+            # stage that starts from the best base checkpoint (see below).
+            criterion = UrbanFlowLoss(**loss_kwargs).to(device)
 
             current_batch_size = (
                 int(saved_state.get("batch_size", batch_size))
@@ -3060,7 +3498,33 @@ def main():
                 seq_len=seq_len,
                 use_gat=use_gat,
                 hierarchical=hierarchical,
+                # These sat in config.yaml but were never passed to the model (it silently used
+                # its own defaults, which happen to be the same values). Now actually applied.
+                dropout=cfg["architecture"].get("dropout", 0.2),
+                gat_heads=cfg["architecture"].get("gat_heads", 4),
+                num_spatial_layers=cfg["architecture"].get("num_spatial_layers", 1),
+                gru_layers=cfg["architecture"].get("gru_layers", 2),
             ).to(device)
+
+            if args.init_from:
+                try:
+                    _res = load_state_into(model, load_init_weights(args.init_from), strict=False)
+                except RuntimeError as exc:      # shape mismatch (strict=False doesn't cover sizes)
+                    raise RuntimeError(
+                        f"--init_from {args.init_from} does not fit this architecture (a size mismatch -- "
+                        f"check architecture.hidden_dim / gat_heads / gru_layers / model_type in the "
+                        f"config, and that the static feature set is unchanged). First error: "
+                        f"{str(exc).strip().splitlines()[1] if len(str(exc).splitlines()) > 1 else exc}"
+                    ) from None
+                _bad_unexpected = set(_res.unexpected_keys) - _LEGACY_UNUSED_KEYS
+                if _res.missing_keys or _bad_unexpected:
+                    raise RuntimeError(
+                        f"--init_from {args.init_from} does not match this architecture "
+                        f"(missing={list(_res.missing_keys)[:5]}, unexpected={sorted(_bad_unexpected)[:5]}). "
+                        "Check hidden_dim / gat_heads / model_type in the config."
+                    )
+                print(f"OK Initialised from {args.init_from} "
+                      f"(ignored legacy keys: {sorted(set(_res.unexpected_keys))})", flush=True)
 
             if args.pretrained_from:
                 pretrain_root = REPO_ROOT / "model_training" / "weights" / args.pretrained_from
@@ -3074,8 +3538,13 @@ def main():
                     pretrained_state = torch.load(pretrain_path, map_location=device)
                     if isinstance(pretrained_state, dict) and "model_state" in pretrained_state:
                         pretrained_state = pretrained_state["model_state"]
-                    model.load_state_dict(pretrained_state, strict=False)
-                    print(f"OK Loaded pre-trained weights from: {args.pretrained_from}", flush=True)
+                    # Checkpoints saved from a torch.compile'd model carry an `_orig_mod.`
+                    # prefix; with strict=False those keys used to be silently ignored,
+                    # i.e. "loaded" nothing. Strip the prefix and report what matched.
+                    _res = load_state_into(model, pretrained_state, strict=False)
+                    print(f"OK Loaded pre-trained weights from: {args.pretrained_from} "
+                          f"(missing={len(_res.missing_keys)}, unexpected={len(_res.unexpected_keys)})",
+                          flush=True)
                 else:
                     print(f"WARN Pre-trained weights not found at {pretrain_path}, training from scratch.", flush=True)
 
@@ -3116,7 +3585,7 @@ def main():
             swa_start_epoch = args.swa_start_epoch or swa_start_epoch_cfg
             is_final_fold   = fold_idx == (len(splits) - 1)
             swa_model       = AveragedModel(model).to(device) if is_final_fold else None
-            swa_scheduler   = SWALR(optimizer, swa_lr=0.001) if is_final_fold else None
+            swa_scheduler   = SWALR(optimizer, swa_lr=swa_lr) if is_final_fold else None
 
             best_f1      = 0.0
             stale_epochs = 0
@@ -3125,13 +3594,10 @@ def main():
 
             # Resume checkpoint (if applicable)
             if fold_idx == resume_fold_idx and saved_state:
-                cp_path = checkpoints_dir / f"fold_{fold_idx + 1:02d}_epoch_{resume_epoch:03d}.pt"
-                if not cp_path.exists():
-                    cp_path = find_latest_fold_checkpoint(
-                        checkpoints_dir, fold_idx, max_epoch=resume_epoch
-                    )
-                if cp_path and cp_path.exists():
-                    ckpt = torch.load(cp_path, map_location=device, weights_only=False)
+                ckpt, cp_path = load_latest_valid_checkpoint(
+                    checkpoints_dir, fold_idx, resume_epoch, device
+                )
+                if ckpt is not None:
                     
                     # --- PATCH: Strip '_orig_mod.' prefix from compiled model keys ---
                     state_dict = ckpt["model_state"]
@@ -3151,6 +3617,7 @@ def main():
                     if "scaler_state" in ckpt and amp_enabled:
                         amp_scaler.load_state_dict(ckpt["scaler_state"])
                     best_f1      = float(ckpt.get("best_f1", 0.0))
+                    best_fold_f1 = best_f1
                     stale_epochs = int(ckpt.get("stale_epochs", 0))
                     early_stopper.best_f1 = best_f1
                     early_stopper.counter = stale_epochs
@@ -3167,6 +3634,14 @@ def main():
                         f"checkpoint exists; restarting from epoch 1",
                         flush=True,
                     )
+
+            # Defined here so the post-loop code is valid even when the epoch loop runs zero times
+            # (--physics_only).
+            epoch = 0
+            val_metrics = {}
+            train_loss = float("nan")
+            if args.physics_only and is_final_fold:
+                start_epoch = epochs + 1       # empty epoch range: base training is skipped
 
             # Compile model for faster execution on modern GPUs
             if hasattr(torch, "compile") and device.type == "cuda":
@@ -3334,7 +3809,7 @@ def main():
                 # Checkpoint on improvement to save disk I/O
                 if improved:
                     cp_path = checkpoints_dir / f"fold_{fold_idx + 1:02d}_epoch_{epoch:03d}.pt"
-                    torch.save({
+                    atomic_torch_save({
                         "run_id":          run_id,
                         "fold_idx":        fold_idx,
                         "epoch":           epoch,
@@ -3350,11 +3825,7 @@ def main():
                         "train_loss":      train_loss,
                     }, cp_path)
 
-                    # Track globally best (fold, epoch) for final model export.
-                    if val_metrics["f1_at_0_5"] > best_fold_f1:
-                        best_fold_f1              = val_metrics["f1_at_0_5"]
-                        best_fold_checkpoint_path = cp_path
-                        best_fold_meta = {"fold": fold_idx + 1, "epoch": epoch}
+                    best_fold_f1 = max(best_fold_f1, val_metrics["f1_at_0_5"])
 
                 state = {
                     "run_id":            run_id,
@@ -3407,6 +3878,140 @@ def main():
                     })
                     break
 
+            # ---------- final-fold post-processing: best base epoch + optional physics stage ----------
+            if is_final_fold:
+                final_epoch_state = clean_state_dict(model.state_dict())
+                if args.physics_only:
+                    base_best_state = final_epoch_state      # == the --init_from weights
+                    base_best_meta = {"fold": fold_idx + 1, "epoch": None,
+                                      "source": str(args.init_from),
+                                      "note": "--physics_only: base model = --init_from weights"}
+                    print(f"   -> --physics_only: base model = {args.init_from}", flush=True)
+                else:
+                    # Checkpoints are written only on improvement, so the highest-numbered
+                    # checkpoint of this fold IS its best epoch (also correct after a resume).
+                    ckpt_best, best_ckpt_path = load_latest_valid_checkpoint(
+                        checkpoints_dir, fold_idx, 10 ** 6, "cpu"   # skips truncated/unreadable files
+                    )
+                    if ckpt_best is not None:
+                        if ckpt_best.get("run_id") != run_id:
+                            print(f"   WARN checkpoint {best_ckpt_path.name} belongs to run "
+                                  f"{ckpt_best.get('run_id')!r}, not {run_id!r}; ignoring it.", flush=True)
+                            ckpt_best = None
+                    if ckpt_best is not None:
+                        base_best_state = clean_state_dict(ckpt_best["model_state"])
+                        base_best_meta = {
+                            "fold": fold_idx + 1,
+                            "epoch": int(ckpt_best.get("epoch", -1)),
+                            "val_metrics": {k: float(v) for k, v in ckpt_best.get("val_metrics", {}).items()
+                                            if isinstance(v, (int, float))},
+                        }
+                        _bf1 = base_best_meta["val_metrics"].get("f1_at_0_5", best_fold_f1)
+                        print(f"   -> Best base epoch of final fold: epoch {base_best_meta['epoch']} "
+                              f"(val f1@0.5={_bf1:.4f}); final epoch was {epoch}.", flush=True)
+                    else:
+                        base_best_state = final_epoch_state
+                        base_best_meta = {"fold": fold_idx + 1, "epoch": None,
+                                          "note": "no improved checkpoint recorded; using final epoch"}
+                        print("   -> WARNING: no improved checkpoint was recorded in the final fold "
+                              "(F1@0.5 never rose above 0); falling back to the final epoch's weights.",
+                              flush=True)
+
+                deployed_state = base_best_state
+                deploy_info = {"deployed": "base", "base": base_best_meta}
+
+                if physics_enabled and fold_rain_idx is None:
+                    print("WARN physics requested but no rainfall column was found; skipping.", flush=True)
+                elif physics_enabled:
+                    print("\n" + "=" * 50 + "\n  PHYSICS FINE-TUNING (final fold)\n" + "=" * 50, flush=True)
+                    load_state_into(model, base_best_state)
+                    base_eval = eval_epoch(
+                        model, val_loader, criterion, X_static, edge_index, edge_attr, device,
+                        elevation=elevation_tensor, amp_enabled=amp_enabled,
+                        fold_idx=fold_idx + 1, epoch_idx=0, total_epochs=epochs,
+                        log_every_batches=args.log_every_batches,
+                    )
+                    base_metrics = _metric_summary(base_eval)
+                    rec_f1 = base_best_meta.get("val_metrics", {}).get("f1_at_0_5")
+                    print(f"   base-best re-evaluated: f1@0.5={base_metrics['f1_at_0_5']:.4f} "
+                          f"csi={base_metrics['csi']:.4f} far={base_metrics['far']:.4f} "
+                          f"phys_viol={base_metrics['phys_viol']:.4f}"
+                          + (f" (checkpoint recorded f1@0.5={rec_f1:.4f})" if rec_f1 is not None else ""),
+                          flush=True)
+                    if rec_f1 is not None and abs(rec_f1 - base_metrics["f1_at_0_5"]) > 5e-3:
+                        print("   WARN re-evaluated base F1 differs from the checkpoint's recorded "
+                              "value by > 0.005 -- check that the right weights were loaded.", flush=True)
+                    del base_eval
+
+                    results = []
+                    _control = (physics_cfg["control"] if physics_cfg["control"] is not None
+                                else bool(physics_cfg["sweep"]))
+                    for exp_cfg in physics_experiment_grid(
+                        physics_cfg["weights"], physics_cfg["sweep"], physics_cfg["experiments"],
+                        control=bool(_control),
+                    ):
+                        print(f"\n  >>> physics experiment '{exp_cfg['name']}' "
+                              f"weights (grav, mass, sink) = {exp_cfg['weights']}", flush=True)
+                        results.append(run_physics_finetune(
+                            model, base_best_state, exp_cfg["name"], exp_cfg["weights"],
+                            train_loader, val_loader, X_static, edge_index, edge_attr, device,
+                            elevation_tensor, fold_rain_idx, loss_kwargs, physics_cfg,
+                            amp_enabled, grad_accum_steps, args.log_every_batches,
+                        ))
+                    chosen = decide_physics_deployment(
+                        base_metrics, results, float(physics_cfg["max_f1_drop"]),
+                        bool(physics_cfg["require_phys_viol_not_worse"]),
+                    )
+                    _ctl = next((r for r in results if r["name"] == CONTROL_NAME), None)
+                    if _ctl is not None and _ctl.get("best_metrics"):
+                        _cm = _ctl["best_metrics"]
+                        print(f"\n   Control (same fine-tune, NO physics): f1@0.5={_cm['f1_at_0_5']:.4f} "
+                              f"phys_viol={_cm['phys_viol']:.5f}  <- compare physics runs against THIS, "
+                              f"not just against the base model", flush=True)
+                    vs_control = None
+                    if chosen is not None and _ctl is not None and _ctl.get("best_metrics"):
+                        c_pv, p_pv = _ctl["best_metrics"]["phys_viol"], chosen["best_metrics"]["phys_viol"]
+                        if not (math.isnan(c_pv) or math.isnan(p_pv)):
+                            helps = p_pv <= 0.9 * c_pv          # >= 10% fewer violations than the control
+                            vs_control = {"control_phys_viol": c_pv, "physics_phys_viol": p_pv,
+                                          "control_f1_at_0_5": _ctl["best_metrics"]["f1_at_0_5"],
+                                          "physics_f1_at_0_5": chosen["best_metrics"]["f1_at_0_5"],
+                                          "physics_lowers_violations_vs_control": bool(helps)}
+                            if not helps:
+                                print("   ⚠️  Physics did NOT lower the violation rate by >=10% relative to the "
+                                      "zero-physics control, so any gain over the base model may just be the extra "
+                                      "fine-tuning epochs. Treat the physics benefit as unproven.", flush=True)
+                    if chosen is not None:
+                        deployed_state = chosen["best_state"]
+                        deploy_info = {"deployed": "physics", "experiment": chosen["name"],
+                                       "weights": chosen["weights"], "epoch": chosen["best_epoch"],
+                                       "metrics": chosen["best_metrics"], "vs_control": vs_control,
+                                       "base": base_best_meta}
+                        print(f"\n   ✅ Deploying physics model '{chosen['name']}': "
+                              f"f1@0.5 {base_metrics['f1_at_0_5']:.4f} -> {chosen['best_metrics']['f1_at_0_5']:.4f}, "
+                              f"phys_viol {base_metrics['phys_viol']:.4f} -> {chosen['best_metrics']['phys_viol']:.4f}",
+                              flush=True)
+                    else:
+                        deploy_info = {"deployed": "base",
+                                       "reason": "no physics candidate kept F1 within tolerance "
+                                                 "without raising the physics-violation rate",
+                                       "base": base_best_meta}
+                        print("\n   ℹ️  No physics candidate passed the guard; keeping the base model "
+                              "as best_model.pt (all candidates are still saved/reported).", flush=True)
+                    (exp_dir / "physics_results.json").write_text(json.dumps({
+                        "base_metrics": base_metrics,
+                        "guard": {"max_f1_drop": physics_cfg["max_f1_drop"],
+                                  "require_phys_viol_not_worse": physics_cfg["require_phys_viol_not_worse"]},
+                        "rain_dry_mm": physics_cfg["rain_dry_mm"],
+                        "rain_dry_threshold_scaled": physics_cfg["rain_dry_threshold_scaled"],
+                        "experiments": [{k: v for k, v in r.items() if k != "best_state"} for r in results],
+                        "deployed": deploy_info,
+                    }, indent=2, default=str), encoding="utf-8")
+                    for r in results:
+                        torch.save(r["best_state"], exp_dir / f"physics_{r['name']}.pt")
+                    del results
+                load_state_into(model, deployed_state)
+
             val_metrics["fold"]        = fold_idx + 1
             val_metrics["train_years"] = f"{train_years[0]}-{train_years[-1]}"
             val_metrics["val_years"]   = f"{val_years[0]}-{val_years[-1]}"
@@ -3437,9 +4042,32 @@ def main():
                 "val_years":   val_years,
             })
             if is_final_fold and swa_model is not None and epoch >= swa_start_epoch:
-                # BN updating removed to prevent TypeError on ST-GNN multi-tensor inputs
+                # Recalibrate BatchNorm running stats for the SWA-averaged weights.
+                # torch.optim.swa_utils.update_bn() was removed here because it
+                # TypeErrors against this model's 4-argument forward(); this
+                # calls the model the normal way in train() mode instead, which
+                # updates the same BN running-stat buffers update_bn() would.
+                recalibrate_batchnorm(
+                    swa_model, train_loader, X_static, edge_index, edge_attr, device
+                )
                 swa_export_path = exp_dir / "swa_model.pt"
-                torch.save(swa_model.state_dict(), swa_export_path)
+                # Save the wrapped model's plain weights (not the AveragedModel wrapper, whose
+                # `module.` prefix + `n_averaged` key can't be loaded like every other checkpoint).
+                torch.save(clean_state_dict(swa_model.module.state_dict()), swa_export_path)
+                try:  # informational only: SWA weights were previously exported without ever being scored
+                    _swa_eval = eval_epoch(
+                        swa_model, val_loader, criterion, X_static, edge_index, edge_attr, device,
+                        elevation=elevation_tensor, amp_enabled=amp_enabled,
+                        fold_idx=fold_idx + 1, epoch_idx=0, total_epochs=epochs,
+                        log_every_batches=args.log_every_batches,
+                    )
+                    swa_eval_metrics = _metric_summary(_swa_eval)
+                    print(f"   SWA model (BN recalibrated) val: f1@0.5={swa_eval_metrics['f1_at_0_5']:.4f} "
+                          f"csi={swa_eval_metrics['csi']:.4f} phys_viol={swa_eval_metrics['phys_viol']:.4f}",
+                          flush=True)
+                    del _swa_eval
+                except Exception as exc:
+                    print(f"   WARN could not evaluate SWA model: {exc}", flush=True)
             saved_state  = load_resume_state(resume_state_path)
             resume_epoch = 1
 
@@ -3461,25 +4089,44 @@ def main():
         weights_dir = REPO_ROOT / "model_training" / "weights" / city
         weights_dir.mkdir(parents=True, exist_ok=True)
 
-        # Force production export to use the final epoch of the final fold,
-        # ignoring the "lucky validation set" CV fallacy.
+        if deployed_state is None:
+            raise RuntimeError(
+                "Nothing was trained in this invocation (every fold was skipped as already "
+                "completed by the resume state). Re-run with --no_resume, or load the existing "
+                "checkpoints directly."
+            )
+
+        # What gets saved (all with torch.compile's `_orig_mod.` prefix stripped, so every
+        # consumer can load with strict=True):
+        #   best_model.pt         the DEPLOYED model: best base epoch of the final fold, or the
+        #                         physics-tuned model if it passed the guard (see model_selection.json)
+        #   base_model.pt         best base epoch of the final fold (pre-physics)
+        #   final_epoch_model.pt  weights at the end of base training (may be past the peak)
+        #   physics_<name>.pt     each physics candidate (only when the physics stage ran)
         final_version = f"model_v{len(splits)}_{epochs:03d}.pt"
-        torch.save(model.state_dict(), exp_dir / "model.pt")
-        torch.save(model.state_dict(), exp_dir / "best_model.pt")
-        torch.save(model.state_dict(), exp_dir / final_version)
-        torch.save(model.state_dict(), weights_dir / "best_model.pt")
-        torch.save(model.state_dict(), weights_dir / final_version)
+        torch.save(final_epoch_state, exp_dir / "final_epoch_model.pt")
+        torch.save(base_best_state, exp_dir / "base_model.pt")
+        torch.save(deployed_state, exp_dir / "best_model.pt")
+        torch.save(deployed_state, exp_dir / "model.pt")
+        torch.save(deployed_state, exp_dir / final_version)
+        torch.save(deployed_state, weights_dir / "best_model.pt")
+        torch.save(deployed_state, weights_dir / final_version)
         (exp_dir / "latest_model.txt").write_text(final_version, encoding="utf-8")
         (weights_dir / "latest_model.txt").write_text(final_version, encoding="utf-8")
+        (exp_dir / "model_selection.json").write_text(json.dumps(
+            {**deploy_info, "swa_model_val_metrics": swa_eval_metrics}, indent=2, default=str),
+            encoding="utf-8")
+        print(f"   -> best_model.pt = {deploy_info.get('deployed')} "
+              f"({deploy_info.get('experiment', 'best base epoch ' + str(base_best_meta.get('epoch')))})",
+              flush=True)
 
         if swa_export_path and swa_export_path.exists():
             shutil.copy2(swa_export_path, weights_dir / "swa_model.pt")
 
         if args.push_s3:
-            # If SWA exists (final fold completed), push the superior SWA weights.
-            # Otherwise, push the standard best model.
-            deploy_target = exp_dir / "swa_model.pt" if (swa_export_path and swa_export_path.exists()) else exp_dir / "best_model.pt"
-            push_to_s3(deploy_target, city, run_id)
+            # Push the validated, selected model. (SWA weights are exported separately above
+            # but are not pushed automatically: they were never part of model selection.)
+            push_to_s3(exp_dir / "best_model.pt", city, run_id)
 
         with open(exp_dir / "metrics.json", "w") as f:
             json.dump(all_metrics, f, indent=2, default=str)
@@ -3520,6 +4167,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-

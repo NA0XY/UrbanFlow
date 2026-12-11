@@ -1,0 +1,76 @@
+# UrbanFlow ST-GNN -- final config (GATv2 + physics fine-tuning stage)
+# Every key in the architecture / loss / physics / training sections below is actually READ by
+# train_gnn.py. Keys that nothing reads were removed (see notes at the bottom).
+
+architecture:
+  model_type: gatv2          # 'gat' is accepted as an alias; 'gcn' = baseline. Anything else raises.
+                             # (A value of 'gat' used to silently train the GCN -- fixed in the code.)
+  hidden_dim: 64
+  gat_heads: 4
+  gru_layers: 2
+  num_spatial_layers: 1
+  dropout: 0.2
+  use_hierarchical: false
+
+city: bengaluru
+source: openmeteo
+
+hydrology:                   # label/hazard generation lives in other pipeline stages;
+  decay_lambda: 0.75         # only time_of_concentration_hours is read here (input window length)
+  extreme_flood_mm: 300.0
+  municipal_drain_rate_mm: 22.5
+  nuisance_flood_mm: 100.0
+  routing_fraction: 0.85
+  severe_flood_mm: 150.0
+  target_label: severe_flood_mm
+  time_of_concentration_hours: 12
+
+loss:
+  # 0.98 is what actually trained the golden model (it was the hard-coded default; the 0.75 that was
+  # in the old config was never read). 0.98 targets the ~1.4% flood base rate. If you deliberately
+  # want 0.75, change it here -- it now takes effect -- but expect a different precision/recall trade-off.
+  focal_alpha: 0.75
+  focal_gamma: 2.0
+  w_graph: 0.0002              # NOTE: MAE on raw flooded-node COUNTS; can dominate the logged loss.
+  w_mse: 0.0
+  w_risk: 0.0
+
+# Physics fine-tuning stage (final fold only). Base training runs WITHOUT physics; the best base epoch
+# is then fine-tuned briefly with soft gravity / mass / sink regularizers and only deployed if it passes
+# the guard (see model_selection.json / physics_results.json).
+physics:
+  enabled: true
+  weights: [0.05, 0.05, 0.05]   # [gravity, mass, sink]; with auto_scale, 0.3 ~ "30% of the focal loss" each
+  auto_scale: true
+  max_scale_factor: 5.0     # cap on the auto-scale multiplier (stops near-zero terms exploding)
+  max_phys_ratio: 0.25        # combined physics loss never exceeds 1.0 x focal loss
+  epochs: 4                  # per experiment; each fine-tune epoch costs about one base epoch
+  patience: 2
+  lr: 0.00001                # ~0.1 x the base LR: this is a nudge, not retraining
+  control: true              # also run the SAME fine-tune with zero physics, to separate "physics helped"
+                             # from "a few more epochs helped". Set false to save ~1 stage of compute.
+  sweep: false               # true (or CLI --physics_sweep): try every subset of {grav, mass, sink}
+  rain_dry_mm: 0.1           # window-max rainfall <= this counts as dry (converted to scaled units in code)
+  dry_prob_cap: 0.2          # mass rule: dry nodes should stay below this flood probability
+  max_f1_drop: 0.02          # guard: physics model must keep >= 98% of base F1@0.5 ...
+  require_phys_viol_not_worse: true   # ... and must not raise the physics-violation rate
+
+training:
+  epochs: 30
+  batch_size: 15             # your real runs: --batch_size 15 --grad_accum_steps 2 (effective 30) --curriculum
+  grad_accum_steps: 2
+  learning_rate: 0.0001
+  warmup_epochs: 5
+  early_stop_patience: 15
+  early_stop_min_delta: 0.001
+  keep_dry_ratio: 0.10
+  curriculum: false           # staged sampling: epochs <5 'obvious' windows, <15 moderate, then everything (weighted)
+  seed: 42
+  swa_start_epoch: 24
+  # Was hard-coded to 0.001 (10x the base LR). With swa_start_epoch 24 that ramped the LR from 1e-4 to
+  # ~7e-4 over epochs 24-30, which lines up with the F1 curve peaking at epoch ~24 and then degrading.
+  swa_lr: 2.0e-5            # 0.5 x learning_rate
+
+# Removed (nothing in train_gnn.py reads them): loss.lambda_physics, loss.pos_weight_auto,
+# training.pos_weight, training.loss_fn, training.amp (use CLI --no_amp), training.num_workers
+# (use CLI --num_workers), paths.*.
