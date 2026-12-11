@@ -33,48 +33,6 @@ def load_config():
         cfg = yaml.safe_load(f)
         return cfg.get("cities", cfg)
 
-
-def _normalize_bbox(bbox):
-    """
-    Validate and normalize bbox payload to:
-    {north: float, south: float, east: float, west: float}
-    """
-    if not isinstance(bbox, dict):
-        return None
-
-    required = ("north", "south", "east", "west")
-    if not all(key in bbox for key in required):
-        return None
-
-    try:
-        normalized = {key: float(bbox[key]) for key in required}
-    except (TypeError, ValueError):
-        return None
-
-    if normalized["north"] <= normalized["south"] or normalized["east"] <= normalized["west"]:
-        return None
-
-    return normalized
-
-
-def _infer_bbox_from_hex_grid(hex_path):
-    """
-    Fallback bbox inference from a city hex grid file.
-    """
-    gdf = gpd.read_file(hex_path)
-    if gdf.empty:
-        raise ValueError(f"Hex grid file is empty: {hex_path}")
-
-    # total_bounds -> minx, miny, maxx, maxy
-    minx, miny, maxx, maxy = gdf.total_bounds
-    bbox = {
-        "north": float(maxy),
-        "south": float(miny),
-        "east": float(maxx),
-        "west": float(minx),
-    }
-    return _normalize_bbox(bbox)
-
 def get_grid_points(bbox, resolution=0.01):
     """
     Generate a grid of (lat, lon) coordinates covering the bounding box.
@@ -237,26 +195,7 @@ def execute_spatial_weather_engine(city_key, start_date, end_date, worker_id, to
          sys.exit(colored(f"Error: {city_key}_hex_grid.geojson not found! Run generate_hex_grid.py first.", "red"))
 
     # 2. Generate Sampling Grid
-    city_cfg = cities_config[city_key]
-    bbox = _normalize_bbox(city_cfg.get("bbox"))
-    if bbox is None:
-        print(colored(
-            f"[WARN] Missing or invalid bbox in configs for '{city_key}'. "
-            "Falling back to bounds from hex grid.",
-            "yellow"
-        ))
-        try:
-            bbox = _infer_bbox_from_hex_grid(hex_path)
-        except Exception as exc:
-            sys.exit(colored(f"Error: Unable to resolve bbox for '{city_key}': {exc}", "red"))
-
-    if bbox is None:
-        sys.exit(colored(
-            f"Error: Unable to resolve bbox for '{city_key}'. "
-            "Provide configs.cities.<city>.bbox or generate a valid hex grid.",
-            "red"
-        ))
-
+    bbox = cities_config[city_key]["bbox"]
     # 0.01 degrees ~ 1km resolution
     grid_points = get_grid_points(bbox, resolution=0.01)
     total_nodes = len(grid_points)

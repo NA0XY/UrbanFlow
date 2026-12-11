@@ -10,6 +10,7 @@ import { RadialBarChart, RadialBar, PolarAngleAxis, ResponsiveContainer } from '
 import { AnimatePresence, motion } from 'framer-motion';
 import { cellToLatLng } from 'h3-js';
 import platformConfig from './config/platformConfig';
+import LandingPage from './LandingPage.jsx';
 import './App.css';
 
 gsap.registerPlugin(ScrollTrigger);
@@ -737,8 +738,9 @@ function App() {
         controller={false}
         viewState={heroViewState}
       />
-      <HeroSection onExplore={handleExplore} transitioning={scene !== 'hero'} selectedCity={selectedCity} />
-      <ScrollStory muted={scene !== 'hero'} />
+      {(scene === 'hero' || scene === 'transition') && (
+        <LandingPage onExplore={handleExplore} transitioning={scene !== 'hero'} />
+      )}
       <Dashboard
         rows={rows}
         targetHour={targetHour}

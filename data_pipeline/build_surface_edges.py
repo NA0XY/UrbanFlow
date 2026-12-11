@@ -9,6 +9,7 @@ import rasterio
 import numpy as np
 from pathlib import Path
 from termcolor import colored
+from shapely.geometry import Point, LineString
 
 # Import the environment-aware path manager
 from config_utils import get_config_path, get_data_dir
@@ -111,26 +112,23 @@ def build_dual_resolution_graph(city_cfg: dict):
 
     return macro_graph, micro_graph, cross_edges
 
-def load_config():
-    """Load cities configuration.
 
-    Returns:
-        dict: The cities configuration dictionary.
-    """
+def load_config():
+    """Load cities configuration."""
     with open(CONFIG_PATH, "r") as f:
         cfg = yaml.safe_load(f)
         return cfg.get("cities", cfg)
 
-def build_surface_edges(city_key):
-    """Build directed edges based on elevation data using Rasterio sampling.
 
-    Args:
-        city_key (str): The key for the city (e.g., 'bengaluru').
+def build_surface_edges(city_key):
+    """Build directed edges based on elevation data using Rasterio sampling,
+    with hydro‑conditioning from OSM drainage edges.
     """
     
     # Paths
     hex_path = DATA_RAW_DIR / city_key / f"{city_key}_hex_grid.geojson"
     dem_path = DATA_RAW_DIR / city_key / "dem.tif"
+    infra_edges_path = DATA_PROCESSED_DIR / city_key / f"{city_key}_infra_edges.parquet"
     output_dir = DATA_PROCESSED_DIR / city_key
     output_path = output_dir / f"{city_key}_surface_edges.parquet"
 
@@ -138,7 +136,7 @@ def build_surface_edges(city_key):
         print(colored(f"   ↪ {output_path.name} already exists (CACHED). Skipping.", "green"))
         return
 
-    print(colored(f"Building surface edges for {city_key} (Rasterio Method)...", "cyan"))
+    print(colored(f"Building surface edges for {city_key} (Rasterio Method) with hydro‑conditioning...", "cyan"))
     
     # 0. Check Validation - Files Exist
     if not hex_path.exists():
@@ -174,7 +172,6 @@ def build_surface_edges(city_key):
     minx, miny, maxx, maxy = gdf.total_bounds
     dem_minx, dem_miny, dem_maxx, dem_maxy = raster.bounds
     
-    # Tolerance for float comparison
     tolerance = 1e-6
     if (minx < dem_minx - tolerance or 
         miny < dem_miny - tolerance or 
@@ -192,17 +189,11 @@ def build_surface_edges(city_key):
     # 4. Elevation Extraction (Rasterio Sample)
     print("Sampling elevation at hexagon centroids...")
     
-    # Calculate centroids
     centroids = gdf.geometry.centroid
-    
-    # Prepare coordinates list [(x, y), ...]
     coords = [(point.x, point.y) for point in centroids]
     
-    # Sample from raster
-    # raster.sample returns a generator of arrays (one value per band)
     try:
         sampled_values = raster.sample(coords)
-        # Extract the first band value
         elevations = [val[0] for val in sampled_values]
     except Exception as e:
         print(colored(f"Error sampling elevation: {e}", "red"))
@@ -210,20 +201,16 @@ def build_surface_edges(city_key):
         
     gdf["elevation_m"] = elevations
     
-    # Handle NoData or NaNs
-    # Check raster nodata value
     nodata = raster.nodata
     if nodata is not None:
-         # formatted string to handle potential float/int diff
         mask = gdf["elevation_m"] == nodata
         if mask.any():
             print(colored(f"Warning: {mask.sum()} hexagons have NoData value. Filling with 0.", "yellow"))
             gdf.loc[mask, "elevation_m"] = 0
 
-    # Also check numpy nans
     if gdf["elevation_m"].isnull().any():
-         print(colored("Warning: NaN elevations found. Filling with 0.", "yellow"))
-         gdf["elevation_m"] = gdf["elevation_m"].fillna(0)
+        print(colored("Warning: NaN elevations found. Filling with 0.", "yellow"))
+        gdf["elevation_m"] = gdf["elevation_m"].fillna(0)
          
     print(f"Elevation extracted. Range: {gdf['elevation_m'].min():.2f}m to {gdf['elevation_m'].max():.2f}m")
     
@@ -234,7 +221,6 @@ def build_surface_edges(city_key):
     # 5. Graph Edge Construction
     print("Constructing topography-based flow edges...")
     
-    # Create lookup map: hex_id -> elevation
     elevation_map = dict(zip(gdf["hex_id"], gdf["elevation_m"]))
     
     edges = []
@@ -244,33 +230,27 @@ def build_surface_edges(city_key):
         source_hex = row["hex_id"]
         source_elev = row["elevation_m"]
         
-        # Get neighbors
         try:
-            # H3 v4
             neighbors = h3.grid_disk(source_hex, 1)
         except AttributeError:
-             # v3 fallback
             neighbors = h3.k_ring(source_hex, 1)
 
         for target_hex in neighbors:
             if target_hex == source_hex:
                 continue
-            
-            # Boundary check
             if target_hex not in elevation_map:
                 continue
             
             target_elev = elevation_map[target_hex]
+            elevation_diff = source_elev - target_elev
+            slope = float(elevation_diff)  # proxy; can be refined later
             
-            # Flow Condition: Source > Target
-            if source_elev > target_elev:
-                elevation_diff = source_elev - target_elev
-                edges.append({
-                    "source": source_hex,
-                    "target": target_hex,
-                    "elevation_diff": float(elevation_diff),
-                    "slope": float(elevation_diff) # Proxy for now
-                })
+            edges.append({
+                "source": source_hex,
+                "target": target_hex,
+                "elevation_diff": elevation_diff,
+                "slope": slope
+            })
                 
         count_processed += 1
         if count_processed % 2000 == 0:
@@ -278,7 +258,33 @@ def build_surface_edges(city_key):
             
     print(f"\rProcessed {count_processed} hexagons. Generated {len(edges)} edges.")
 
-    # 6. Save as Parquet
+    # 6. Hydro‑Conditioning: Override slopes using OSM drainage edges
+    print("Applying hydro‑conditioning from OSM drainage edges...")
+    if infra_edges_path.exists():
+        infra_df = pd.read_parquet(infra_edges_path)
+        if not infra_df.empty and {"source", "target"}.issubset(infra_df.columns):
+            # Create a set of drainage edge pairs for fast lookup
+            drain_pairs = set(zip(infra_df["source"], infra_df["target"]))
+            # Also include reverse direction (drains are bidirectional in OSM)
+            drain_pairs.update((t, s) for s, t in drain_pairs)
+            
+            # Override slope for edges that coincide with a drainage path
+            conditioned = 0
+            for edge in edges:
+                pair = (edge["source"], edge["target"])
+                if pair in drain_pairs:
+                    # Force a small positive slope (downhill) even if DEM says otherwise
+                    if edge["slope"] <= 0:
+                        edge["slope"] = 0.01  # gentle downhill
+                        edge["elevation_diff"] = 0.01
+                        conditioned += 1
+            print(colored(f"   Hydro‑conditioned {conditioned} edges using OSM drainage.", "green"))
+        else:
+            print(colored("   Infra edges file exists but has no valid source/target columns.", "yellow"))
+    else:
+        print(colored("   No infra edges file found; skipping hydro‑conditioning.", "yellow"))
+
+    # 7. Save as Parquet
     print("Saving edges to Parquet...")
     
     edges_df = pd.DataFrame(edges)
@@ -292,21 +298,21 @@ def build_surface_edges(city_key):
     
     raster.close()
 
+
 def main():
-    """Main CLI entrypoint."""
-    parser = argparse.ArgumentParser(description="Build Surface Flow Edges from DEM (Rasterio).")
+    parser = argparse.ArgumentParser(description="Build Surface Flow Edges from DEM with Hydro‑Conditioning.")
     parser.add_argument("--city", required=True, help="City key (e.g., bengaluru)")
     
     args = parser.parse_args()
     city_key = args.city.lower()
     
-    # Verify city exists
     cities_config = load_config()
     if city_key not in cities_config:
         print(f"Error: City '{city_key}' not defined in config.")
         sys.exit(1)
         
     build_surface_edges(city_key)
+
 
 if __name__ == "__main__":
     main()
