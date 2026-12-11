@@ -24,6 +24,10 @@ from torch_geometric.nn import GATv2Conv, GCNConv, GlobalAttention
 #  Utilities (used for physics penalty)
 # ────────────────────────────────────────────────
 
+# ────────────────────────────────────────────────
+#  Utilities (used for physics penalty)
+# ────────────────────────────────────────────────
+
 def focal_loss(
     pred: torch.Tensor,
     target: torch.Tensor,
@@ -324,6 +328,10 @@ class TemporalBlock(nn.Module):
         else:
             return self.norm(out[-1, :])      # (hidden)
 
+
+# =============================================================================
+# Main ST-GNN Model
+# =============================================================================
 
 # =============================================================================
 # Main ST-GNN Model
@@ -819,22 +827,28 @@ class UrbanFlowLoss(nn.Module):
         rain: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
+        
+        # --- EXPERIMENT 2: FOCAL LOSS ---
+        # We use the raw probabilities instead of logits for the custom focal_loss
         flood_prob = preds["flood_prob"].float()
         flood_target = targets["flood_label"].float().reshape_as(flood_prob)
 
         focal = focal_loss(flood_prob, flood_target, alpha=self.alpha, gamma=self.gamma)
         total_loss = focal
 
+        # Optional hazard regression loss
         if self.w_mse > 0.0 and "hazard_mm" in preds and "hazard_mm" in targets:
             hazard_pred = preds["hazard_mm"].float()
             hazard_target = targets["hazard_mm"].float().reshape_as(hazard_pred)
             total_loss = total_loss + self.w_mse * huber_loss(hazard_pred, hazard_target)
 
+        # Optional risk loss
         if self.w_risk > 0.0 and "risk_score" in preds and "risk_score" in targets:
             risk_pred = preds["risk_score"].float()
             risk_target = targets["risk_score"].float().reshape_as(risk_pred)
             total_loss = total_loss + self.w_risk * self.mse(risk_pred, risk_target)
 
+        # Global Attention Graph-level loss (MAE)
         if self.w_graph > 0.0 and "graph_total" in preds and "graph_total" in targets:
             graph_pred = preds["graph_total"].float()
             graph_target = targets["graph_total"].float().reshape_as(graph_pred)
