@@ -3,6 +3,7 @@ import { DeckGL } from '@deck.gl/react';
 import { FlyToInterpolator, MapView, _GlobeView as GlobeView } from '@deck.gl/core';
 import { HeatmapLayer } from '@deck.gl/aggregation-layers';
 import { ScatterplotLayer } from '@deck.gl/layers';
+import { H3HexagonLayer } from '@deck.gl/geo-layers';
 import Map from 'react-map-gl/maplibre';
 import { gsap } from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
@@ -17,16 +18,12 @@ gsap.registerPlugin(ScrollTrigger);
 gsap.ticker.lagSmoothing(0);
 
 const API_BASE = platformConfig.apiBase;
-const CITY = platformConfig.defaultCity;
-const YEAR = platformConfig.defaultYear;
-const BASE_DATE = platformConfig.defaultBaseDate;
 const MAP_STYLE = 'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json';
 
 const STATUS_STEPS = platformConfig.coldStart.statusSteps;
 const TIMELINE_ITEMS = platformConfig.frontend.timelineItems;
 const HERO_TO_MAP_DURATION_MS = 2200;
 const HERO_TO_MAP_EASING = (t) => t * (2 - t);
-const SUPPORTED_CITIES = platformConfig.supportedCities || [platformConfig.defaultCity];
 
 const CITY_VIEW_STATES = {
   bengaluru: { longitude: 77.5946, latitude: 12.9716, zoom: 11, pitch: 45, bearing: -12 },
@@ -41,9 +38,49 @@ function cityLabel(city) {
   return city.charAt(0).toUpperCase() + city.slice(1);
 }
 
-function buildTimestamp(hourIndex) {
-  const hh = String(hourIndex).padStart(2, '0');
-  return `${BASE_DATE}T${hh}:00:00Z`;
+const IST_FORMAT = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata',
+  day: 'numeric',
+  month: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+function formatIst(isoUtc) {
+  return isoUtc ? `${IST_FORMAT.format(new Date(isoUtc))} IST` : '—';
+}
+
+function formatUtc(isoUtc) {
+  return isoUtc ? `${isoUtc.slice(5, 10)} ${isoUtc.slice(11, 16)} UTC` : '';
+}
+
+// Recorded scenarios (real model outputs exported from the training server).
+function useScenarios() {
+  const [scenarios, setScenarios] = useState([]);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch(`${API_BASE}/api/scenarios`)
+      .then((response) => {
+        if (!response.ok) throw new Error(`Backend returned ${response.status}`);
+        return response.json();
+      })
+      .then((body) => {
+        if (cancelled) return;
+        setScenarios(body.scenarios ?? []);
+        if (!body.scenarios?.length) setError('No recorded scenarios on the backend.');
+      })
+      .catch(() => {
+        if (!cancelled) setError('Backend unreachable: start the demo API on port 8000.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  return { scenarios, error };
 }
 
 function splitHeadline(text) {
@@ -61,17 +98,26 @@ function computeAverageRisk(rows) {
   return rows.reduce((sum, row) => sum + row.p, 0) / rows.length;
 }
 
-function deriveWeatherContext(rows) {
-  if (!rows.length) {
-    return { rain: 0, soil: 0, cn: 0 };
+const CHANGE_THRESHOLD = 0.1;
+
+function deriveHourStats(rows) {
+  let predicted = 0;
+  let observed = 0;
+  let rising = 0;
+  let falling = 0;
+  for (const row of rows) {
+    if (row.p >= 0.5) predicted += 1;
+    if (row.obs) observed += 1;
+    if ((row.dp ?? 0) >= CHANGE_THRESHOLD) rising += 1;
+    if ((row.dp ?? 0) <= -CHANGE_THRESHOLD) falling += 1;
   }
-  const avgRisk = computeAverageRisk(rows);
-  const avgUncertainty = rows.reduce((sum, row) => sum + row.u, 0) / rows.length;
-  return {
-    rain: Math.round(avgRisk * 100),
-    soil: Math.round((1 - avgUncertainty) * 100),
-    cn: Math.round(70 + avgRisk * 20),
-  };
+  return { predicted, observed, rising, falling };
+}
+
+function changeColor(dp) {
+  const strength = Math.min(Math.abs(dp) / 0.25, 1);
+  const alpha = Math.round(60 + strength * 190);
+  return dp >= 0 ? [255, 59, 48, alpha] : [0, 122, 255, alpha];
 }
 
 function buildPredictionPoints(rows) {
@@ -117,7 +163,7 @@ function useIsMobile() {
   return isMobile;
 }
 
-function usePredictionController(targetHour, selectedCity) {
+function usePredictionController(targetTimestamp, selectedCity, scenarioId) {
   const [rows, setRows] = useState([]);
   const [status, setStatus] = useState('idle');
   const [countdown, setCountdown] = useState(platformConfig.coldStart.defaultEstimatedTimeSeconds);
@@ -136,10 +182,13 @@ function usePredictionController(targetHour, selectedCity) {
   };
 
   const fetchPrediction = async () => {
+    if (!targetTimestamp) {
+      return;
+    }
     const payload = {
       city: selectedCity,
-      year: YEAR,
-      target_timestamp: buildTimestamp(targetHour),
+      target_timestamp: targetTimestamp,
+      scenario_id: scenarioId,
     };
 
     setStatus((current) => (current === 'ready' ? 'refreshing' : 'loading'));
@@ -182,7 +231,7 @@ function usePredictionController(targetHour, selectedCity) {
     fetchPrediction();
     return stopPolling;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [targetHour, selectedCity]);
+  }, [targetTimestamp, selectedCity, scenarioId]);
 
   return { rows, status, countdown };
 }
@@ -330,10 +379,14 @@ function ColdStartOverlay({ status, countdown }) {
   );
 }
 
-function DrawerContent({ avgRisk, targetHour, onSave, status, showConfidence, setShowConfidence, selectedCity }) {
+function DrawerContent({
+  avgRisk, targetTimestamp, status, showConfidence, setShowConfidence, selectedCity,
+  viewMode, setViewMode, showObserved, setShowObserved, scenario,
+}) {
+  const modelName = scenario?.model_id?.split('/')[0] ?? 'model';
   return (
     <div className="drawer-card">
-      <p className="eyebrow">City Risk Score</p>
+      <p className="eyebrow">Mean Flood Probability</p>
       <div className="donut-wrap">
         <ResponsiveContainer width="100%" height={180}>
           <RadialBarChart
@@ -349,28 +402,59 @@ function DrawerContent({ avgRisk, targetHour, onSave, status, showConfidence, se
         </ResponsiveContainer>
         <div className="donut-value">{Math.round(avgRisk * 100)}%</div>
       </div>
-      <div className="legend-list">
-        <div><span className="risk-dot low" />Low Risk</div>
-        <div><span className="risk-dot med" />Moderate</div>
-        <div><span className="risk-dot high" />High Risk</div>
+      <div className="view-mode-row" role="radiogroup" aria-label="Map view">
+        <button type="button" className={viewMode === 'risk' ? 'active' : ''} onClick={() => setViewMode('risk')}>
+          Flood risk
+        </button>
+        <button type="button" className={viewMode === 'change' ? 'active' : ''} onClick={() => setViewMode('change')}>
+          Change vs dry hour
+        </button>
       </div>
+      {viewMode === 'risk' ? (
+        <div className="legend-list">
+          <div><span className="risk-dot low" />Low Risk</div>
+          <div><span className="risk-dot med" />Moderate</div>
+          <div><span className="risk-dot high" />High Risk</div>
+        </div>
+      ) : (
+        <div className="legend-list">
+          <div><span className="risk-dot high" />Risk rising</div>
+          <div><span className="risk-dot change-down" />Risk falling</div>
+          <div className="legend-note">vs {formatIst(scenario?.baseline_utc)}</div>
+        </div>
+      )}
       <label className="toggle-row">
-        <span>Show AI Confidence</span>
+        <span>Show observed floods</span>
+        <input type="checkbox" checked={showObserved} onChange={() => setShowObserved((value) => !value)} />
+      </label>
+      <label className="toggle-row">
+        <span>Show model uncertainty</span>
         <input type="checkbox" checked={showConfidence} onChange={() => setShowConfidence((value) => !value)} />
       </label>
-      <div className="metadata-chip">{cityLabel(selectedCity)} · ST-GNN · GCN + GRU · 9-hop radius · Updated {String(targetHour).padStart(2, '0')}:00 IST</div>
-      <button className="save-button" type="button" onClick={onSave} disabled={status !== 'ready'}>
-        Save Current Map
-      </button>
+      <div className="metadata-chip">
+        {cityLabel(selectedCity)} · Recorded model replay · GATv2 + GRU (physics fine-tuned) · {formatIst(targetTimestamp)}
+      </div>
+      <div className="metadata-chip metadata-chip-muted" title={scenario?.checkpoint_sha256 ?? ''}>
+        {modelName} · {status === 'error' ? 'hour unavailable' : `${scenario?.num_hexes ?? 0} H3 cells`}
+      </div>
     </div>
   );
 }
 
-function Dashboard({ rows, targetHour, setTargetHour, onSave, status, mapVisible, viewState, setViewState, selectedCity, setSelectedCity }) {
+function Dashboard({
+  rows, hourIndex, setHourIndex, scenario, scenarioError, status, mapVisible, viewState, setViewState,
+  selectedCity, setSelectedCity, cities,
+}) {
   const isMobile = useIsMobile();
+  const hours = scenario?.hours ?? [];
+  const targetTimestamp = hours[hourIndex]?.timestamp_utc ?? null;
   const predictionPoints = useMemo(() => buildPredictionPoints(rows), [rows]);
-  const weather = useMemo(() => deriveWeatherContext(rows), [rows]);
+  const stats = useMemo(() => deriveHourStats(rows), [rows]);
   const avgRisk = useMemo(() => computeAverageRisk(rows), [rows]);
+  const changedRows = useMemo(() => rows.filter((row) => Math.abs(row.dp ?? 0) >= 0.03), [rows]);
+  const observedRows = useMemo(() => rows.filter((row) => row.obs), [rows]);
+  const [viewMode, setViewMode] = useState('risk');
+  const [showObserved, setShowObserved] = useState(false);
   const [showConfidence, setShowConfidence] = useState(false);
   const [sheetExpanded, setSheetExpanded] = useState(false);
   const [riskRadius, setRiskRadius] = useState(0);
@@ -408,7 +492,18 @@ function Dashboard({ rows, targetHour, setTargetHour, onSave, status, mapVisible
   }, [predictionPoints, status]);
 
   const layers = useMemo(() => {
-    const baseLayers = [
+    const baseLayers = viewMode === 'change' ? [
+      new H3HexagonLayer({
+        id: 'change-hexes',
+        data: changedRows,
+        getHexagon: (d) => d.h3,
+        getFillColor: (d) => changeColor(d.dp),
+        stroked: false,
+        extruded: false,
+        pickable: false,
+        updateTriggers: { getFillColor: [changedRows] },
+      }),
+    ] : [
       new HeatmapLayer({
         id: 'risk-heatmap',
         data: predictionPoints,
@@ -448,8 +543,24 @@ function Dashboard({ rows, targetHour, setTargetHour, onSave, status, mapVisible
       );
     }
 
+    if (showObserved) {
+      baseLayers.push(
+        new H3HexagonLayer({
+          id: 'observed-hexes',
+          data: observedRows,
+          getHexagon: (d) => d.h3,
+          filled: false,
+          stroked: true,
+          getLineColor: [20, 20, 20, 220],
+          lineWidthUnits: 'pixels',
+          getLineWidth: 1.5,
+          extruded: false,
+        })
+      );
+    }
+
     return baseLayers;
-  }, [predictionPoints, riskRadius, riskIntensity, showConfidence]);
+  }, [predictionPoints, riskRadius, riskIntensity, showConfidence, viewMode, changedRows, showObserved, observedRows]);
 
   const isLoadingPanels = status === 'loading' || status === 'refreshing';
 
@@ -479,16 +590,26 @@ function Dashboard({ rows, targetHour, setTargetHour, onSave, status, mapVisible
             value={selectedCity}
             onChange={(event) => setSelectedCity(event.target.value)}
           >
-            {SUPPORTED_CITIES.map((city) => (
+            {cities.map((city) => (
               <option value={city} key={city}>{cityLabel(city)}</option>
             ))}
           </select>
         </div>
 
         <div className="weather-pill">
-          <span>🌧️ {weather.rain}mm/hr</span>
-          <span>Soil Sat. {weather.soil}%</span>
-          <span>CN {weather.cn}</span>
+          {scenarioError ? (
+            <span>⚠️ {scenarioError}</span>
+          ) : status === 'error' ? (
+            <span>⚠️ No prediction for this hour</span>
+          ) : (
+            <>
+              <span title="Hexes the model puts at ≥ 50% flood probability">Predicted ≥50%: {stats.predicted}</span>
+              <span title="Hexes labelled flooded by the hazard engine for this hour">Observed: {stats.observed}</span>
+              <span title={`Hexes whose probability changed by ≥ ${CHANGE_THRESHOLD} vs the dry hour`}>
+                ▲ {stats.rising} · ▼ {stats.falling}
+              </span>
+            </>
+          )}
         </div>
 
         {!isMobile ? (
@@ -509,12 +630,16 @@ function Dashboard({ rows, targetHour, setTargetHour, onSave, status, mapVisible
             ) : (
               <DrawerContent
                 avgRisk={avgRisk}
-                targetHour={targetHour}
-                onSave={onSave}
+                targetTimestamp={targetTimestamp}
                 status={status}
                 showConfidence={showConfidence}
                 setShowConfidence={setShowConfidence}
                 selectedCity={selectedCity}
+                viewMode={viewMode}
+                setViewMode={setViewMode}
+                showObserved={showObserved}
+                setShowObserved={setShowObserved}
+                scenario={scenario}
               />
             )}
           </motion.aside>
@@ -548,12 +673,16 @@ function Dashboard({ rows, targetHour, setTargetHour, onSave, status, mapVisible
             ) : (
               <DrawerContent
                 avgRisk={avgRisk}
-                targetHour={targetHour}
-                onSave={onSave}
+                targetTimestamp={targetTimestamp}
                 status={status}
                 showConfidence={showConfidence}
                 setShowConfidence={setShowConfidence}
                 selectedCity={selectedCity}
+                viewMode={viewMode}
+                setViewMode={setViewMode}
+                showObserved={showObserved}
+                setShowObserved={setShowObserved}
+                scenario={scenario}
               />
             )}
           </motion.aside>
@@ -566,22 +695,32 @@ function Dashboard({ rows, targetHour, setTargetHour, onSave, status, mapVisible
           transition={{ duration: 0.5, delay: 0.6, ease: [0.22, 1, 0.36, 1] }}
         >
           <div className="slider-header">
-            <span>Forecast Timeline</span>
-            <span>{buildTimestamp(targetHour).replace('T', ' ').replace(':00Z', ' UTC')}</span>
+            <span>Storm replay · {hours.length ? `${hourIndex + 1}/${hours.length}` : 'loading'}</span>
+            <span>
+              {formatIst(targetTimestamp)}
+              <small className="slider-utc"> · {formatUtc(targetTimestamp)}</small>
+              {hours[hourIndex]?.is_peak ? <strong className="peak-badge">PEAK</strong> : null}
+            </span>
           </div>
           <input
             className="timeline-slider"
             type="range"
             min="0"
-            max="23"
+            max={Math.max(hours.length - 1, 0)}
             step="1"
-            value={targetHour}
-            onChange={(event) => setTargetHour(Number(event.target.value))}
+            value={hourIndex}
+            disabled={!hours.length}
+            onChange={(event) => setHourIndex(Number(event.target.value))}
           />
           <div className="slider-labels">
-            {[0, 3, 6, 9, 12, 15, 18, 21].map((hour) => (
-              <span key={hour}>{String(hour).padStart(2, '0')}:00</span>
-            ))}
+            {hours
+              .map((hour, index) => ({ hour, index }))
+              .filter(({ index }) => index % 6 === 0 || index === hours.length - 1)
+              .map(({ hour, index }) => (
+                <span key={hour.timestamp_utc} className={index === hourIndex ? 'active' : ''}>
+                  {formatIst(hour.timestamp_utc).replace(' IST', '')}
+                </span>
+              ))}
           </div>
         </motion.div>
       </div>
@@ -591,8 +730,7 @@ function Dashboard({ rows, targetHour, setTargetHour, onSave, status, mapVisible
 
 function App() {
   const [selectedCity, setSelectedCity] = useState(platformConfig.defaultCity);
-  const [targetHour, setTargetHour] = useState(platformConfig.defaultTargetHour);
-  const [saveState, setSaveState] = useState('idle');
+  const [hourPick, setHourPick] = useState({ scenarioId: null, index: 0 });
   const [scene, setScene] = useState('hero');
   const [heroViewMode, setHeroViewMode] = useState('globe');
   const [mapVisible, setMapVisible] = useState(false);
@@ -613,7 +751,21 @@ function App() {
     bearing: platformConfig.map.heroBearing,
   });
 
-  const { rows, status, countdown } = usePredictionController(targetHour, selectedCity);
+  const { scenarios, error: scenariosError } = useScenarios();
+  const cities = useMemo(() => {
+    const available = [...new Set(scenarios.map((s) => s.city))];
+    return available.length ? available : [selectedCity];
+  }, [scenarios, selectedCity]);
+  const scenario = useMemo(() => scenarios.find((s) => s.city === selectedCity) ?? null, [scenarios, selectedCity]);
+  const scenarioError = scenariosError || (scenarios.length && !scenario ? `No recorded scenario for ${cityLabel(selectedCity)}.` : null);
+
+  // Each scenario starts on its calm baseline hour, so the replay builds up to the storm.
+  const baselineIndex = scenario ? Math.max(scenario.hours.findIndex((h) => h.timestamp_utc === scenario.baseline_utc), 0) : 0;
+  const hourIndex = scenario && hourPick.scenarioId === scenario.id ? hourPick.index : baselineIndex;
+  const setHourIndex = (index) => setHourPick({ scenarioId: scenario?.id ?? null, index });
+
+  const targetTimestamp = scenario?.hours[hourIndex]?.timestamp_utc ?? null;
+  const { rows, status, countdown } = usePredictionController(targetTimestamp, selectedCity, scenario?.id);
   const ambientPoints = useMemo(() => buildAmbientPoints(), []);
   const globeLayers = useMemo(
     () => [
@@ -688,32 +840,6 @@ function App() {
     }, HERO_TO_MAP_DURATION_MS + 200);
   };
 
-  const handleSave = async () => {
-    setSaveState('saving');
-    try {
-      const response = await fetch(`${API_BASE}/api/maps`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          city: selectedCity,
-          year: YEAR,
-          target_timestamp: buildTimestamp(targetHour),
-          avg_risk: computeAverageRisk(rows),
-          prediction_rows: rows,
-        }),
-      });
-      if (!response.ok) {
-        throw new Error('Save failed');
-      }
-      setSaveState('saved');
-    } catch (error) {
-      console.error(error);
-      setSaveState('error');
-    } finally {
-      window.setTimeout(() => setSaveState('idle'), 2400);
-    }
-  };
-
   useEffect(() => {
     if (!mapVisible) {
       return;
@@ -743,9 +869,11 @@ function App() {
       )}
       <Dashboard
         rows={rows}
-        targetHour={targetHour}
-        setTargetHour={setTargetHour}
-        onSave={handleSave}
+        hourIndex={hourIndex}
+        setHourIndex={setHourIndex}
+        scenario={scenario}
+        scenarioError={scenarioError}
+        cities={cities}
         status={status}
         mapVisible={mapVisible}
         viewState={dashboardViewState}
@@ -754,11 +882,6 @@ function App() {
         setSelectedCity={setSelectedCity}
       />
       <ColdStartOverlay status={status} countdown={countdown} />
-      {saveState !== 'idle' ? (
-        <div className={`toast toast-${saveState}`}>
-          {saveState === 'saving' ? 'Saving map snapshot...' : saveState === 'saved' ? 'Map snapshot saved.' : 'Unable to save snapshot.'}
-        </div>
-      ) : null}
     </div>
   );
 }

@@ -205,6 +205,7 @@ def build_resume_config(args, config: dict) -> dict:
         "smoke":      bool(args.smoke),
         "dev":        bool(args.dev),
         "seed":       args.seed or config["training"]["seed"],
+        "test_years": sorted(int(y) for y in (getattr(args, "test_years", None) or [])),
     }
 
 
@@ -360,6 +361,26 @@ def load_static_feature_frame(data_dir: Path, city: str):
         import geopandas as gpd  # only needed for the geojson source
         return gpd.read_file(path)
     return pd.read_parquet(path)
+
+
+MIN_HOURS_PER_YEAR = 24 * 30
+
+
+def resolve_training_years(weather_path: Path, min_hours: int = MIN_HOURS_PER_YEAR) -> list[int]:
+    """Years with at least `min_hours` distinct hourly timestamps.
+
+    The weather series starts at 2004-01-01 00:00 IST = 2003-12-31 18:30 UTC, so a naive
+    year list contains a 6-hour '2003' with no rain and no labels. Skip such stubs.
+    """
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+    ts = pc.unique(pq.read_table(weather_path, columns=["timestamp"])["timestamp"])
+    counts = pc.value_counts(pc.year(ts)).to_pylist()
+    years = sorted(int(c["values"]) for c in counts if c["counts"] >= min_hours)
+    skipped = sorted(int(c["values"]) for c in counts if c["counts"] < min_hours)
+    if skipped:
+        print(f"   -> Skipping partial years {skipped} (< {min_hours} hours of weather).", flush=True)
+    return years
 
 
 def find_feature_index(feature_cols: list[str], candidates: list[str]) -> Optional[int]:
@@ -1056,6 +1077,58 @@ def load_graph(data_dir: Path, city: str, hex_ids: list[str] = None):
     return edge_index, edge_attr
 
 
+# Bump when load_static_features changes, so the static graph cache rebuilds.
+STATIC_FEATURE_VERSION = "static_v2_soilgroup_twi"
+
+H3_RES9_CENTER_SPACING_M = 302.0   # ~ sqrt(3) x 174 m mean edge length
+H3_RES9_EDGE_M = 174.0
+H3_RES9_AREA_M2 = 105_333.0
+
+
+def compute_twi_from_surface_graph(data_dir: Path, city: str, gdf) -> pd.Series:
+    """Topographic Wetness Index ln(a / tan(beta)) from the hex DEM graph.
+
+    The geojson's `twi` column is a constant (no slope / upslope-area inputs reached
+    map_advanced_features.compute_twi). Here: beta = steepest downhill slope to a neighbour,
+    a = upslope area accumulated along downhill edges (slope-weighted, like the hazard
+    engine's routing) divided by the hex edge length.
+    """
+    edges = pd.read_parquet(data_dir / "processed" / city / f"{city}_surface_edges.parquet")
+    hex_ids = gdf["hex_id"].astype(str).tolist()
+    idx = {h: i for i, h in enumerate(hex_ids)}
+    src = edges["source"].astype(str).map(idx)
+    dst = edges["target"].astype(str).map(idx)
+    ok = src.notna() & dst.notna()
+    src = src[ok].to_numpy(np.int64)
+    dst = dst[ok].to_numpy(np.int64)
+    drop = edges.loc[ok, "elevation_diff" if "elevation_diff" in edges.columns else "slope"].to_numpy(np.float64)
+    n = len(hex_ids)
+
+    down = drop > 0
+    s, d, w = src[down], dst[down], drop[down]
+    max_drop = np.zeros(n)
+    np.maximum.at(max_drop, s, w)
+    tan_beta = np.maximum(max_drop / H3_RES9_CENTER_SPACING_M, np.tan(np.deg2rad(0.1)))
+
+    total = np.bincount(s, weights=w, minlength=n)
+    frac = w / total[s]
+    elev = pd.to_numeric(gdf["elevation_m"], errors="coerce").fillna(0).to_numpy(np.float64) \
+        if "elevation_m" in gdf.columns else np.zeros(n)
+    order = np.argsort(-elev)                       # highest first
+    out_start = np.zeros(n + 1, dtype=np.int64)
+    by_src = np.argsort(s, kind="stable")
+    np.add.at(out_start, s + 1, 1)
+    out_start = np.cumsum(out_start)
+    s_sorted, d_sorted, f_sorted = s[by_src], d[by_src], frac[by_src]
+    area = np.full(n, H3_RES9_AREA_M2)
+    for i in order:
+        a = area[i]
+        for k in range(out_start[i], out_start[i + 1]):
+            area[d_sorted[k]] += a * f_sorted[k]
+    twi = np.log((area / H3_RES9_EDGE_M) / tan_beta)
+    return pd.Series(np.clip(twi, 0, 30), index=gdf.index, name="twi")
+
+
 def load_static_features(data_dir: Path, city: str):
     """
     Load the static feature matrix X_static (N, F_s).
@@ -1068,10 +1141,14 @@ def load_static_features(data_dir: Path, city: str):
     gdf = load_static_feature_frame(data_dir, city)
 
     if "soil_group" in gdf.columns:
-        _sg_map = {"A": 0, "B": 1, "C": 2, "D": 3}
-        gdf["soil_group_enc"] = (
-            gdf["soil_group"].map(_sg_map).fillna(-1).astype(np.int8)
-        )
+        # soil_group is stored as integers 1-4 (map_advanced_features.classify_hsg); older
+        # files used letters. Mapping only letters turned every hex into -1 (a dead feature).
+        _sg_map = {"A": 0, "B": 1, "C": 2, "D": 3, "1": 0, "2": 1, "3": 2, "4": 3}
+        sg = gdf["soil_group"].map(lambda v: str(int(v)) if isinstance(v, (int, float, np.integer, np.floating)) and pd.notna(v) else str(v).strip().upper())
+        gdf["soil_group_enc"] = sg.map(_sg_map).fillna(-1).astype(np.int8)
+
+    if "twi" not in gdf.columns or pd.to_numeric(gdf["twi"], errors="coerce").nunique(dropna=True) <= 1:
+        gdf["twi"] = compute_twi_from_surface_graph(data_dir, city, gdf)
 
     _EXCLUDE = {"hex_id", "geometry", "is_core", "name", "soil_group"}
     feature_cols = [
@@ -1294,7 +1371,7 @@ def get_year_temporal_hash_path(
 def compute_static_graph_hash(data_dir: Path, city: str) -> str:
     static_hash_path = resolve_static_feature_path(data_dir, city)
     edge_path = data_dir / "processed" / city / f"{city}_surface_edges.parquet"
-    return compute_data_hash(static_hash_path, edge_path)
+    return f"{compute_data_hash(static_hash_path, edge_path)}|{STATIC_FEATURE_VERSION}"
 
 
 def compute_temporal_base_hash(data_dir: Path, city: str) -> str:
@@ -2970,6 +3047,9 @@ def main():
                              "(final fold only).")
     parser.add_argument("--freeze_spatial_layers", type=int, default=0)
     parser.add_argument("--production", action="store_true", help="Run a single continuous training block")
+    parser.add_argument("--test_years", type=int, nargs="*", default=[],
+                        help="Years held out completely (never trained on, never used for epoch/threshold "
+                             "selection). Score them afterwards with tools/evaluate_test_year.py.")
     parser.add_argument("--no_resume",  action="store_true",
                         help="Start fresh instead of resuming the latest checkpoint")
     parser.add_argument("--smoke",      action="store_true",
@@ -3114,9 +3194,14 @@ def main():
     )
     import pyarrow.parquet as pq
     import pyarrow.compute as pc
-    ts_table = pq.read_table(weather_path, columns=["timestamp"])
-    ts_years = sorted(pc.year(ts_table["timestamp"]).unique().to_pylist())
-    del ts_table
+    ts_years = resolve_training_years(weather_path)
+    test_years = sorted(int(y) for y in (args.test_years or []))
+    if test_years:
+        missing = [y for y in test_years if y not in ts_years]
+        if missing:
+            raise SystemExit(f"--test_years {missing} not in the available years {ts_years}")
+        ts_years = [y for y in ts_years if y not in test_years]
+        print(f"   -> Held-out TEST years {test_years}: excluded from training and validation.", flush=True)
     gc.collect()
 
     # Build CV splits
@@ -4113,6 +4198,12 @@ def main():
         torch.save(deployed_state, weights_dir / final_version)
         (exp_dir / "latest_model.txt").write_text(final_version, encoding="utf-8")
         (weights_dir / "latest_model.txt").write_text(final_version, encoding="utf-8")
+        (exp_dir / "split.json").write_text(json.dumps({
+            "train_years": [int(y) for y in splits[-1][0]],
+            "val_years": [int(y) for y in splits[-1][1]],
+            "test_years": test_years,
+            "note": "scaler is fitted on train_years; test_years were never seen in training or selection",
+        }, indent=2), encoding="utf-8")
         (exp_dir / "model_selection.json").write_text(json.dumps(
             {**deploy_info, "swa_model_val_metrics": swa_eval_metrics}, indent=2, default=str),
             encoding="utf-8")

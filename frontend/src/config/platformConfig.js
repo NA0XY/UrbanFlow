@@ -1,6 +1,8 @@
 import rawPlatformConfig from '../../../configs/web_platform.json';
 
-const DEFAULT_API_BASE = 'http://localhost:8787';
+// Empty = same origin: the Vite dev server proxies /api to the local FastAPI backend.
+// Set VITE_WORKER_API_BASE to point at a hosted worker instead.
+const DEFAULT_API_BASE = '';
 
 function parseNumber(value, fallback) {
   const parsed = Number(value);

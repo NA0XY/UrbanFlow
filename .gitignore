@@ -23,3 +23,7 @@ backend.txt
 frontend.txt
 docs.txt
 models.txt
+# local demo API environment
+.venv-demo/
+# private server login details
+*.local.md
