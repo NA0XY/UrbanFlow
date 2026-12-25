@@ -1,0 +1,130 @@
+<!------------------------------------------------------------------------
+  URBANFLOW - HERO SECTION
+  Full viewport. No scroll (overflow hidden).
+  Three.js renders to #hero-canvas.
+  All UI overlays are siblings layered via z-index.
+------------------------------------------------------------------------->
+<section class="uf-hero" id="hero-section">
+
+  <!-- -- Three.js canvas ------------------------------------------------ -->
+  <canvas id="hero-canvas"></canvas>
+
+  <nav class="uf-nav" id="hero-nav">
+    <span class="uf-nav-logo">URBANFLOW</span>
+    <ul class="uf-nav-links">
+      <li><a href="#section-cloud-wrapper">How it works</a></li>
+      <li><a href="#section-network">The model</a></li>
+      <li><a href="#section-team">Team</a></li>
+      <li>
+        <a href="https://github.com/your-repo"
+           class="uf-nav-github"
+           target="_blank"
+           rel="noopener">GitHub &#8599;</a>
+      </li>
+    </ul>
+  </nav>
+
+  <!-- Left word -->
+  <div class="uf-word-left" id="word-urban">
+    <span class="uf-word-main">URBAN</span>
+    <span class="uf-word-sub">infrastructure</span>
+  </div>
+
+  <!-- Right word -->
+  <div class="uf-word-right" id="word-flow">
+    <span class="uf-word-main uf-word-flow-style">Flow</span>
+    <span class="uf-word-sub uf-word-sub-right">prediction</span>
+  </div>
+
+  <!-- Central tagline (sits over globe equator) -->
+  <div class="uf-tagline" id="hero-tagline">
+    Urban flood intelligence &nbsp;&middot;&nbsp; ST-GNN
+  </div>
+
+  <!-- Click-to-explore cue (below globe centre) -->
+  <div class="uf-explore-cue" id="explore-cue" aria-label="Click the globe to explore">
+    <div class="uf-explore-ring">
+      <svg width="36" height="36" viewBox="0 0 36 36" fill="none"
+           xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <!-- Animated dashed ring -->
+        <circle cx="18" cy="18" r="16"
+                stroke="rgba(255,255,255,0.35)"
+                stroke-width="1"
+                stroke-dasharray="4 3"
+                fill="none"/>
+        <!-- Static inner ring -->
+        <circle cx="18" cy="18" r="10"
+                stroke="rgba(255,255,255,0.15)"
+                stroke-width="0.5"
+                fill="none"/>
+        <!-- Centre dot -->
+        <circle cx="18" cy="18" r="2"
+                fill="rgba(255,255,255,0.5)"/>
+      </svg>
+    </div>
+    <span class="uf-explore-label">click to explore</span>
+  </div>
+
+  <!-- Scroll hint (bottom centre) -->
+  <div class="uf-scroll-hint" id="scroll-hint" aria-hidden="true">
+    <span class="uf-scroll-label">scroll</span>
+    <div class="uf-scroll-line"></div>
+  </div>
+
+  <!-- -- Click pulse ring (shows on globe hover) ------------------------ -->
+  <div class="uf-pulse-ring" id="pulse-ring" aria-hidden="true"></div>
+
+  <!-- Cloud atmosphere backdrop (STATE_CLOUDS) -->
+  <div class="uf-cloud-backdrop" id="cloud-backdrop"></div>
+
+  <!-- -- City selector popup (STATE_CLOUDS only) ------------------------ -->
+  <div class="uf-city-popup" id="city-popup" aria-live="polite">
+    <h2 class="uf-city-popup-heading">Select your city.</h2>
+    <div class="uf-city-pills" id="city-pills">
+      <button class="uf-city-pill" data-city="bengaluru">Bengaluru</button>
+      <button class="uf-city-pill" data-city="mumbai">Mumbai</button>
+      <button class="uf-city-pill" data-city="delhi">Delhi</button>
+      <button class="uf-city-pill" data-city="chennai">Chennai</button>
+      <button class="uf-city-pill" data-city="hyderabad">Hyderabad</button>
+    </div>
+  </div>
+
+  <!-- -- Map container (STATE_MAP - revealed after city select) --------- -->
+  <div class="uf-map-wrap" id="map-wrap">
+    <div id="mapbox-map"></div>
+    <!-- Map UI overlay: city name + back button -->
+    <div class="uf-map-ui" id="map-ui">
+      <div class="uf-map-city-name" id="map-city-name">Bengaluru</div>
+      <p class="uf-map-legend-label">
+        Flood risk index - Hexagonal micro-zones - Real-time
+      </p>
+      <button class="uf-map-back-btn" id="map-back-btn">&larr; Back to Earth</button>
+    </div>
+    <!-- Hex color legend -->
+    <div class="uf-map-legend" id="map-legend">
+      <div class="uf-legend-row">
+        <span class="uf-legend-swatch" style="background:#1a1aff"></span>
+        <span>Low risk</span>
+      </div>
+      <div class="uf-legend-row">
+        <span class="uf-legend-swatch" style="background:#00ccff"></span>
+        <span>Moderate</span>
+      </div>
+      <div class="uf-legend-row">
+        <span class="uf-legend-swatch" style="background:#ffcc00"></span>
+        <span>High</span>
+      </div>
+      <div class="uf-legend-row">
+        <span class="uf-legend-swatch" style="background:#ff4400"></span>
+        <span>Critical</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- -- Loading screen (shown while textures load) --------------------- -->
+  <div class="uf-loader" id="hero-loader">
+    <div class="uf-loader-ring"></div>
+    <span class="uf-loader-text">Loading Earth...</span>
+  </div>
+
+</section>

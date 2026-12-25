@@ -1,0 +1,565 @@
+/* ================================================================
+   URBANFLOW HERO - CSS
+   All values use custom properties defined here or in global.css.
+   Dark space aesthetic. Everything overlays the Three.js canvas.
+================================================================= */
+
+/* -- Reset & base ------------------------------------------------ */
+.uf-hero {
+  position: relative;
+  width: 100%;
+  height: 100vh;
+  overflow: hidden;
+  background: #000000;
+  cursor: default;
+}
+
+/* -- Three.js canvas --------------------------------------------- */
+#hero-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: pointer;
+}
+
+/* -- NAV ---------------------------------------------------------- */
+.uf-nav {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 24px 52px;
+  mix-blend-mode: difference;
+  pointer-events: none;
+  opacity: 0;
+}
+
+.uf-nav-logo,
+.uf-nav-links,
+.uf-nav-links a {
+  pointer-events: auto;
+}
+
+.uf-nav-logo {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: #ffffff;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.uf-nav-links {
+  display: flex;
+  align-items: center;
+  gap: 32px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.uf-nav-links a {
+  font-size: 11px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.8);
+  text-decoration: none;
+  transition: opacity 0.2s;
+}
+
+.uf-nav-links a:hover {
+  opacity: 1;
+  color: #ffffff;
+}
+
+.uf-nav-github {
+  border: 1px solid rgba(255, 255, 255, 0.35) !important;
+  padding: 6px 16px !important;
+  border-radius: 20px !important;
+  color: rgba(255, 255, 255, 0.9) !important;
+  transition: border-color 0.2s, color 0.2s !important;
+}
+
+.uf-nav-github:hover {
+  border-color: rgba(255, 255, 255, 0.7) !important;
+  color: #ffffff !important;
+}
+
+/* -- Left word: URBAN -------------------------------------------- */
+.uf-word-left {
+  position: absolute;
+  left: 4.5%;
+  top: 50%;
+  transform: translateY(-58%);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  pointer-events: none;
+  opacity: 0;
+}
+
+.uf-word-left .uf-word-main {
+  font-size: clamp(4rem, 11.5vw, 8.5rem);
+  font-weight: 900;
+  color: #ffffff;
+  letter-spacing: 0.06em;
+  line-height: 1;
+  font-family: system-ui, -apple-system, 'Helvetica Neue', sans-serif;
+  text-transform: uppercase;
+  display: block;
+}
+
+/* -- Right word: Flow -------------------------------------------- */
+.uf-word-right {
+  position: absolute;
+  right: 4.5%;
+  top: 50%;
+  transform: translateY(-58%);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+  pointer-events: none;
+  opacity: 0;
+}
+
+.uf-word-right .uf-word-main {
+  font-size: clamp(4rem, 11.5vw, 8.5rem);
+  font-weight: 200;
+  color: #ffffff;
+  letter-spacing: -0.02em;
+  line-height: 1;
+  display: block;
+}
+
+.uf-word-flow-style {
+  font-family: 'Playfair Display', 'Didot', Georgia, 'Times New Roman', serif !important;
+  font-style: italic !important;
+  font-weight: 300 !important;
+}
+
+.uf-word-sub {
+  font-size: 10px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.3);
+  display: block;
+}
+
+.uf-word-sub-right {
+  text-align: right;
+}
+
+/* -- Central tagline --------------------------------------------- */
+.uf-tagline {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, 180%);
+  z-index: 20;
+  font-size: 10px;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.3);
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+}
+
+/* -- Click-to-explore cue ---------------------------------------- */
+.uf-explore-cue {
+  position: absolute;
+  top: 62%;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+  opacity: 0;
+}
+
+.uf-explore-ring svg {
+  animation: ringRotate 8s linear infinite;
+}
+
+@keyframes ringRotate {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.uf-explore-label {
+  font-size: 9px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.35);
+}
+
+/* -- Scroll hint -------------------------------------------------- */
+.uf-scroll-hint {
+  position: absolute;
+  bottom: 32px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+  opacity: 0;
+}
+
+.uf-scroll-label {
+  font-size: 9px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.25);
+}
+
+.uf-scroll-line {
+  width: 1px;
+  height: 36px;
+  background: linear-gradient(to bottom, rgba(255, 255, 255, 0.4), transparent);
+  animation: scrollPulse 2.4s ease-in-out infinite;
+  transform-origin: top center;
+}
+
+@keyframes scrollPulse {
+  0% { transform: scaleY(1); opacity: 0.7; }
+  50% { transform: scaleY(0.5); opacity: 0.2; }
+  100% { transform: scaleY(1); opacity: 0.7; }
+}
+
+/* -- Cloud atmosphere backdrop (STATE_CLOUDS only) --------------- */
+.uf-cloud-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  opacity: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 70% 55% at 50% 45%,
+      rgba(255,255,255,0.18) 0%,
+      rgba(255,255,255,0.08) 40%,
+      transparent 70%),
+    radial-gradient(ellipse 45% 40% at 28% 35%,
+      rgba(255,255,255,0.12) 0%,
+      transparent 60%),
+    radial-gradient(ellipse 50% 45% at 72% 60%,
+      rgba(255,255,255,0.10) 0%,
+      transparent 60%),
+    radial-gradient(ellipse 35% 30% at 55% 20%,
+      rgba(255,255,255,0.09) 0%,
+      transparent 55%),
+    radial-gradient(ellipse 40% 35% at 20% 70%,
+      rgba(255,255,255,0.08) 0%,
+      transparent 55%);
+  animation: cloudDrift 12s ease-in-out infinite alternate;
+}
+
+@keyframes cloudDrift {
+  0% { background-position: 0% 0%; }
+  100% { background-position: 3% 2%; }
+}
+
+.uf-cloud-backdrop.uf-visible {
+  pointer-events: none;
+}
+
+/* -- Pulse ring (hover on globe) --------------------------------- */
+.uf-pulse-ring {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 220px;
+  height: 220px;
+  border-radius: 50%;
+  border: 1px solid rgba(100, 180, 255, 0.4);
+  transform: translate(-50%, -50%) scale(0);
+  pointer-events: none;
+  z-index: 10;
+  opacity: 0;
+}
+
+.uf-pulse-ring.uf-pulsing {
+  animation: pulseRing 1.8s ease-out infinite;
+}
+
+@keyframes pulseRing {
+  0% { transform: translate(-50%, -50%) scale(0.8); opacity: 0.8; }
+  100% { transform: translate(-50%, -50%) scale(1.6); opacity: 0; }
+}
+
+/* -- City selector popup ----------------------------------------- */
+.uf-city-popup {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 200;
+  width: min(520px, 88vw);
+  text-align: center;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.uf-city-popup.uf-active {
+  pointer-events: auto;
+}
+
+.uf-city-popup-heading {
+  font-size: clamp(2.2rem, 5vw, 3.6rem);
+  font-weight: 300;
+  color: #ffffff;
+  font-family: 'Playfair Display', Georgia, serif;
+  font-style: italic;
+  margin-bottom: 36px;
+  letter-spacing: -0.01em;
+  line-height: 1.1;
+  text-shadow: 0 2px 32px rgba(0, 0, 0, 0.4);
+}
+
+.uf-city-pills {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+}
+
+.uf-city-pill {
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 24px;
+  padding: 11px 24px;
+  font-size: 14px;
+  color: rgba(255, 255, 255, 0.85);
+  cursor: pointer;
+  transition: background 0.2s, border-color 0.2s, color 0.2s, transform 0.15s;
+  font-family: inherit;
+  letter-spacing: 0.06em;
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+
+.uf-city-pill:hover {
+  background: rgba(255, 255, 255, 0.2);
+  border-color: rgba(255, 255, 255, 0.6);
+  color: #ffffff;
+  transform: translateY(-2px);
+}
+
+.uf-city-pill:active {
+  transform: translateY(0) scale(0.97);
+}
+
+/* -- Map wrapper -------------------------------------------------- */
+.uf-map-wrap {
+  position: absolute;
+  inset: 0;
+  z-index: 80;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.uf-map-wrap.uf-active {
+  pointer-events: auto;
+}
+
+#mapbox-map {
+  width: 100%;
+  height: 100%;
+}
+
+.uf-map-ui {
+  position: absolute;
+  top: 80px;
+  left: 48px;
+  z-index: 10;
+  pointer-events: none;
+}
+
+.uf-map-city-name {
+  font-size: clamp(2rem, 4vw, 3.5rem);
+  font-weight: 300;
+  color: #ffffff;
+  font-family: 'Playfair Display', Georgia, serif;
+  letter-spacing: -0.02em;
+  text-shadow: 0 2px 20px rgba(0, 0, 0, 0.8);
+  margin-bottom: 8px;
+}
+
+.uf-map-legend-label {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.5);
+  letter-spacing: 0.08em;
+}
+
+.uf-map-back-btn {
+  display: block;
+  margin-top: 20px;
+  background: rgba(0, 0, 0, 0.5);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 6px;
+  padding: 9px 18px;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.8);
+  cursor: pointer;
+  pointer-events: auto;
+  font-family: inherit;
+  letter-spacing: 0.04em;
+  transition: background 0.2s;
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+
+.uf-map-back-btn:hover {
+  background: rgba(0, 0, 0, 0.7);
+  color: #ffffff;
+}
+
+.uf-map-legend {
+  position: absolute;
+  bottom: 48px;
+  right: 48px;
+  background: rgba(0, 0, 0, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  padding: 14px 18px;
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  z-index: 10;
+}
+
+.uf-legend-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.7);
+  padding: 4px 0;
+}
+
+.uf-legend-swatch {
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+/* -- Loader screen ------------------------------------------------ */
+.uf-loader {
+  position: absolute;
+  inset: 0;
+  z-index: 300;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  background: #000000;
+  transition: opacity 0.8s ease;
+}
+
+.uf-loader.uf-loaded {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.uf-loader-ring {
+  width: 40px;
+  height: 40px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-top-color: rgba(100, 180, 255, 0.8);
+  border-radius: 50%;
+  animation: loaderSpin 1s linear infinite;
+}
+
+@keyframes loaderSpin {
+  to { transform: rotate(360deg); }
+}
+
+.uf-loader-text {
+  font-size: 12px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.35);
+}
+
+/* -- Responsive --------------------------------------------------- */
+@media (max-width: 900px) {
+  .uf-nav {
+    padding: 18px 24px;
+  }
+
+  .uf-nav-links li:not(:last-child) {
+    display: none;
+  }
+
+  .uf-word-left {
+    left: 3%;
+  }
+
+  .uf-word-right {
+    right: 3%;
+  }
+
+  .uf-tagline {
+    display: none;
+  }
+
+  .uf-map-ui {
+    left: 24px;
+    top: 72px;
+  }
+
+  .uf-map-legend {
+    right: 16px;
+    bottom: 24px;
+  }
+}
+
+@media (max-width: 600px) {
+  .uf-word-left .uf-word-main,
+  .uf-word-right .uf-word-main {
+    font-size: clamp(2.8rem, 13vw, 4rem);
+  }
+
+  .uf-explore-cue {
+    top: 65%;
+  }
+}
+
+/* -- Reduced motion ---------------------------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  .uf-cloud-backdrop,
+  .uf-explore-ring svg,
+  .uf-scroll-line,
+  .uf-loader-ring,
+  .uf-pulse-ring.uf-pulsing {
+    animation: none;
+  }
+}
+
+/* -- Cloud/map states -------------------------------------------- */
+.uf-in-clouds .uf-word-left,
+.uf-in-clouds .uf-word-right,
+.uf-in-clouds .uf-tagline,
+.uf-in-clouds .uf-explore-cue,
+.uf-in-clouds .uf-scroll-hint {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.3s ease;
+}

@@ -296,13 +296,13 @@ export default function LandingPage({ onExplore, transitioning }) {
     {/* Holographic Sky HUD overlays */}
     <div className="hero-hud-left">
       <div className="hud-tag">STATUS // ACTIVE</div>
-      <div className="hud-line">SYSTEM: ST-GNN CORE</div>
-      <div className="hud-line">EPOCH: 412_CONV</div>
+      <div className="hud-line">SYSTEM: GATv2 ST-GNN</div>
+      <div className="hud-line">GRID: 15,548 H3 HEXES</div>
     </div>
     <div className="hero-hud-right">
       <div className="hud-tag">GRID // TARGET</div>
       <div className="hud-line">COORD: 12.97° N, 77.59° E</div>
-      <div className="hud-line">RADAR: ACTIVE</div>
+      <div className="hud-line">LEAD: +3 H</div>
     </div>
     {/* Cosmic GNN Network Grid Background */}
     <div className="cosmic-network-grid">
@@ -351,7 +351,7 @@ export default function LandingPage({ onExplore, transitioning }) {
       <h1 className="hero-title animate-reveal delay-1">Urban<br />Flow</h1>
       <p className="hero-subtag animate-reveal delay-2">Urban Flood Prediction Intelligence</p>
       <p className="hero-desc animate-reveal delay-3">
-        Spatio-Temporal Graph Neural Networks predict flood risk across road networks. Combining GCN and GRU architectures to watch the sky, read the soil, and map the city's warning zones — hour by hour.
+        A spatio-temporal graph neural network (GATv2 + GRU) forecasts flooding 3 hours ahead across 15,548 H3 hexagons of Bengaluru, linked by the way water flows downhill. It reads the rain, the soil and the water already on the ground — hour by hour.
       </p>
     </div>
   </section>
@@ -389,7 +389,7 @@ export default function LandingPage({ onExplore, transitioning }) {
             <circle cx="100" cy="170" r="6" className="cascade-node sink" />
             <circle cx="150" cy="170" r="5" className="cascade-node leaf" />
           </svg>
-          <div className="card-footer">RISK LEVEL: 78.4% // DANGER</div>
+          <div className="card-footer">DOWNHILL FLOW // 339 LAKES STORE WATER</div>
         </div>
       </div>
     </div>
@@ -408,15 +408,15 @@ export default function LandingPage({ onExplore, transitioning }) {
         <div className="stats-grid-3">
           <div className="stat-card animate-reveal delay-1">
             <h3 className="stat-number-cyan">ST-GNN</h3>
-            <p className="stat-desc">Spatio-Temporal Graph Neural Network predicts flood risk across city road graphs.</p>
+            <p className="stat-desc">Spatio-Temporal Graph Neural Network forecasts flood risk 3 hours ahead across a downhill surface-flow graph of H3 hexagons.</p>
           </div>
           <div className="stat-card animate-reveal delay-2">
-            <h3 className="stat-number-cyan">GCN + GRU</h3>
-            <p className="stat-desc">Graph Convolutional + Gated Recurrent layers learn both spatial topology and time-series rainfall patterns.</p>
+            <h3 className="stat-number-cyan">GATv2 + GRU</h3>
+            <p className="stat-desc">Graph attention (GATv2) layers learn how water moves between neighbouring hexagons; a GRU reads the last 12 hours of weather and simulated water depth.</p>
           </div>
           <div className="stat-card animate-reveal delay-3">
-            <h3 className="stat-number-cyan">9-hop radius</h3>
-            <p className="stat-desc">Each prediction node aggregates data from a 9-intersection radius across the city graph.</p>
+            <h3 className="stat-number-cyan">2-hop radius</h3>
+            <p className="stat-desc">Two GATv2 layers let each hexagon draw on neighbours up to two hops away along 92,250 downhill flow edges.</p>
           </div>
         </div>
         
@@ -462,7 +462,7 @@ export default function LandingPage({ onExplore, transitioning }) {
             
             {/* Infographic Technical Labels */}
             <text x="32" y="22" fontFamily="var(--font-body)" fontSize="7.5" fontWeight="500" fill="rgba(0, 240, 255, 0.55)" letterSpacing="0.1em">ST-GNN MODEL STACK // LATENT VECTOR SPACE</text>
-            <text x="568" y="22" fontFamily="var(--font-body)" fontSize="7" fill="rgba(255, 255, 255, 0.3)" textAnchor="end" letterSpacing="0.12em">VAL_LOSS: 0.0124 // GCN_9_HOP</text>
+            <text x="568" y="22" fontFamily="var(--font-body)" fontSize="7" fill="rgba(255, 255, 255, 0.3)" textAnchor="end" letterSpacing="0.12em">88,518 PARAMS // GATV2_2_HOP</text>
             <text x="32" y="278" fontFamily="var(--font-body)" fontSize="7" fill="rgba(255, 255, 255, 0.35)" letterSpacing="0.08em">SYSTEM CONDUIT STATUS: ACTIVE</text>
             
             {/* Connection edges */}
@@ -554,14 +554,14 @@ export default function LandingPage({ onExplore, transitioning }) {
       </div>
 
       <div className="text-block-right">
-        <span className="section-tag animate-reveal delay-1">REAL-TIME INPUTS</span>
+        <span className="section-tag animate-reveal delay-1">HOURLY INPUTS</span>
         <h2 className="display-data-readout animate-reveal delay-2">
           {rainVal}mm/hr.<br />
           Soil Sat. {soilVal}%.<br />
           CN {cnVal}.
         </h2>
         <p className="body-desc-light animate-reveal delay-3">
-          Three numbers tell the story of flood risk. Rainfall rate. Soil saturation. Curve number. UrbanFlow pulls these variables live, feeds them into the graph, and recalculates risk for every intersection in the city — every hour.
+          Three numbers tell the story of flood risk. Rainfall rate. Soil saturation. Curve number. UrbanFlow takes them hourly from Open-Meteo, adds antecedent rain and the simulated water depth, feeds them into the graph, and forecasts risk for every hexagon in the city — 3 hours ahead.
         </p>
       </div>
     </div>
@@ -582,7 +582,7 @@ export default function LandingPage({ onExplore, transitioning }) {
           </div>
           <div className="status-data-line">RAIN_RATE: {rainVal}mm/h</div>
           <div className="status-data-line">SOIL_SAT: {soilVal}%</div>
-          <div className="status-data-line">RUNOFF_COEFF: 0.84</div>
+          <div className="status-data-line">LEAD_TIME: 3H</div>
           <div className="status-data-line" style={{ color: "var(--color-amber)", marginTop: "0.25rem" }}>SYS_PING: 14ms</div>
         </div>
 
@@ -628,9 +628,9 @@ export default function LandingPage({ onExplore, transitioning }) {
             
             <div className="sidebar-model-info">
               <h4 className="sidebar-block-title">Model Attributes</h4>
-              <p>ST-GNN Architecture</p>
-              <p>GCN + GRU layers</p>
-              <p>9-hop prediction radius</p>
+              <p>GATv2 ST-GNN Architecture</p>
+              <p>GATv2 + GRU layers</p>
+              <p>2-hop radius · 3 h lead</p>
             </div>
             
             <button className="save-map-btn">Save Current Map</button>
@@ -642,8 +642,8 @@ export default function LandingPage({ onExplore, transitioning }) {
               {/* Monospace GNN Telemetry HUD */}
               <div className="telemetry-hud-box">
                 <div className="telemetry-header">GNN TELEMETRY // {selectedCity.toUpperCase()}_NET</div>
-                <div className="telemetry-row">PROP_HOP_RADIUS: 9</div>
-                <div className="telemetry-row">VAL_LOSS: 0.0124</div>
+                <div className="telemetry-row">PROP_HOP_RADIUS: 2</div>
+                <div className="telemetry-row">LEAD_TIME: 3H</div>
                 <div className="telemetry-row">ACTIVE_NODES: {Math.round(24 * scrubberPosition * 0.008 + 4)}/24</div>
                 <div className="telemetry-row">SCENARIO: TIME_{(12 * scrubberPosition * 0.01).toFixed(1)}H</div>
                 <div className="telemetry-row">COV_VEC: [{(scrubberPosition * 0.075 + 0.15).toFixed(3)}, {(soilVal * 0.004).toFixed(3)}, {(rainVal * 0.05).toFixed(3)}]</div>
@@ -731,7 +731,7 @@ export default function LandingPage({ onExplore, transitioning }) {
         <div className="hud-floating-logs animate-reveal delay-3">
           <div className="logs-header">LIVE CONSOLE STREAM</div>
           <div className="logs-line">&gt; GNN_API_FEED: OK</div>
-          <div className="logs-line">&gt; MODEL: ST-GNN-V2</div>
+          <div className="logs-line">&gt; MODEL: GATV2 + GRU</div>
           <div className="logs-line">&gt; REGION: {selectedCity.toUpperCase()}</div>
           <div className="logs-line blinking-cursor">&gt; COMPILING VECTORS...</div>
         </div>
@@ -758,7 +758,7 @@ export default function LandingPage({ onExplore, transitioning }) {
       ))}
     </div>
     <div className="content-container text-block-center">
-      <h2 className="display-title animate-reveal delay-1">SIX CITIES.<br />ONE SYSTEM.</h2>
+      <h2 className="display-title animate-reveal delay-1">BENGALURU TODAY.<br />MORE CITIES NEXT.</h2>
       
       <div className="cities-text-grid animate-reveal delay-2">
         <div className="city-grid-item">Bengaluru</div>
@@ -770,7 +770,7 @@ export default function LandingPage({ onExplore, transitioning }) {
       </div>
       
       <p className="body-desc-light animate-reveal delay-3" style={{ maxWidth: "600px", margin: "0 auto" }}>
-        Every city has a unique graph topology, rainfall pattern, and soil profile. UrbanFlow learns each one separately — and predicts for all of them.
+        Every city has a unique terrain, rainfall pattern, and soil profile. UrbanFlow is built and trained for Bengaluru today; each further city needs its own graph and its own training before it can be forecast.
       </p>
     </div>
   </section>
@@ -784,7 +784,7 @@ export default function LandingPage({ onExplore, transitioning }) {
       <div className="pipeline-row">
         {/* Node 1 */}
         <div className="pipeline-node">
-          <span className="node-label">Rainfall API</span>
+          <span className="node-label">Open-Meteo Weather</span>
         </div>
         
         {/* Connector */}
@@ -810,7 +810,7 @@ export default function LandingPage({ onExplore, transitioning }) {
 
         {/* Node 3 */}
         <div className="pipeline-node">
-          <span className="node-label">Road Graph</span>
+          <span className="node-label">Downhill Hex Graph</span>
         </div>
         
         {/* Connector */}
@@ -823,7 +823,7 @@ export default function LandingPage({ onExplore, transitioning }) {
 
         {/* Node 4 */}
         <div className="pipeline-node" style={{ borderColor: "var(--color-amber)" }}>
-          <span className="node-label">ST-GNN Model</span>
+          <span className="node-label">GATv2 ST-GNN</span>
         </div>
         
         {/* Connector */}
@@ -836,7 +836,7 @@ export default function LandingPage({ onExplore, transitioning }) {
 
         {/* Node 5 */}
         <div className="pipeline-node">
-          <span className="node-label">Risk Scores</span>
+          <span className="node-label">3 h Flood Risk</span>
         </div>
         
         {/* Connector */}
@@ -849,7 +849,7 @@ export default function LandingPage({ onExplore, transitioning }) {
 
         {/* Node 6 */}
         <div className="pipeline-node">
-          <span className="node-label">Live Map</span>
+          <span className="node-label">Replay Map</span>
         </div>
       </div>
     </div>
@@ -862,19 +862,19 @@ export default function LandingPage({ onExplore, transitioning }) {
       </div>
       <div className="stack-cell">
         <h4 className="stack-name">FastAPI</h4>
-        <p className="stack-purpose">Backend + Model Serving</p>
+        <p className="stack-purpose">Backend + Storm Replay API</p>
       </div>
       <div className="stack-cell">
-        <h4 className="stack-name">React + Leaflet</h4>
+        <h4 className="stack-name">React + deck.gl</h4>
         <p className="stack-purpose">Frontend Map Dashboard</p>
       </div>
       <div className="stack-cell">
         <h4 className="stack-name">Open-Meteo API</h4>
-        <p className="stack-purpose">Real-time Weather Data</p>
+        <p className="stack-purpose">Hourly Weather, 2003–2025</p>
       </div>
       <div className="stack-cell">
-        <h4 className="stack-name">Mapbox</h4>
-        <p className="stack-purpose">City Road Graph Topology</p>
+        <h4 className="stack-name">DEM + OpenStreetMap</h4>
+        <p className="stack-purpose">Downhill Flow Graph + Lakes</p>
       </div>
       <div className="stack-cell">
         <h4 className="stack-name">Docker</h4>

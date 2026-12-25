@@ -265,9 +265,9 @@ function HeroSection({ onExplore, transitioning, selectedCity }) {
       <div className={`hero-card ${transitioning ? 'hero-card-transitioning' : ''}`}>
         <p className="eyebrow">{platformConfig.frontend.heroEyebrow}</p>
         <h1 className="hero-title">{splitHeadline('Urban Flood Intelligence')}</h1>
-        <p className="hero-subline">{cityLabel(selectedCity)} · Real-time ST-GNN · H3 Resolution 9</p>
+        <p className="hero-subline">{cityLabel(selectedCity)} · GATv2 ST-GNN · H3 Resolution 9</p>
         <button className="hero-cta" type="button" onClick={onExplore} disabled={transitioning}>
-          Explore Live Forecast →
+          Explore Storm Replay →
           <span className="cta-shimmer" />
         </button>
       </div>
@@ -424,7 +424,7 @@ function DrawerContent({
         </div>
       )}
       <label className="toggle-row">
-        <span>Show observed floods</span>
+        <span>Show simulated floods</span>
         <input type="checkbox" checked={showObserved} onChange={() => setShowObserved((value) => !value)} />
       </label>
       <label className="toggle-row">
@@ -604,7 +604,7 @@ function Dashboard({
           ) : (
             <>
               <span title="Hexes the model puts at ≥ 50% flood probability">Predicted ≥50%: {stats.predicted}</span>
-              <span title="Hexes labelled flooded by the hazard engine for this hour">Observed: {stats.observed}</span>
+              <span title="Hexes labelled flooded by the hazard engine for this hour">Simulated: {stats.observed}</span>
               <span title={`Hexes whose probability changed by ≥ ${CHANGE_THRESHOLD} vs the dry hour`}>
                 ▲ {stats.rising} · ▼ {stats.falling}
               </span>
