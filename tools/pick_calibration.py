@@ -13,6 +13,9 @@ Rule (in order):
      surrogate mode: most routing passes per hour (physically realistic flow speed), then the
      highest threshold (closest to real flooding), then the rate closest to 1 %.
 If nothing passes, relax to 0.1-5 % and >= 10 hotspots. If still nothing: exit 1.
+Phase 1b grids (calib_v4+) also carry sink_share (share of flood-hours in raw-DEM pits); rows with
+sink_share >= 0.5 are dropped (labels would again be ponds), and fill_pits / lake_file /
+lake_min_fraction are copied into the config so the engine runs the same physics.
 
 Writes into --config (hydrology section):
   municipal_drain_rate_mm, route_substeps, calibrated_flood_mm, target_label: calibrated_flood_mm,
@@ -31,6 +34,8 @@ import yaml
 
 def pick(df: pd.DataFrame, lo: float, hi: float, min_hot: int, surrogate: bool = False) -> pd.DataFrame:
     ok = df[(df.min_rate >= lo) & (df.max_rate <= hi) & (df.hotspots_ever_flooded >= min_hot) & (df.top1pct_share < 0.5)]
+    if "sink_share" in ok.columns:
+        ok = ok[ok.sink_share.fillna(1.0) < 0.5]
     if surrogate:
         ok = ok.assign(_dist=(((ok.min_rate + ok.max_rate) / 2) - 0.01).abs())
         return ok.sort_values(["substeps", "threshold_mm", "_dist"], ascending=[False, False, True])
@@ -66,6 +71,9 @@ def main():
     print(f"  label rate per year: {r.min_rate:.3%} .. {r.max_rate:.3%}")
     print(f"  hotspot AUC {r.hotspot_auc:.3f}  hotspots flooded {int(r.hotspots_ever_flooded)}/26  "
           f"hexes ever flooded {int(r.hexes_ever_flooded)}  top-1% share {r.top1pct_share:.2f}")
+    if "sink_share" in r.index:
+        print(f"  share of flood-hours in DEM pits {r.sink_share:.2f}  pit filling {bool(r.fill_pits)}  "
+              f"lake hexes {int(r.lake_hexes)}")
 
     backup = args.config.with_name(args.config.name + ".before_calibration")
     if not backup.exists():
@@ -77,6 +85,14 @@ def main():
     hyd["route_substeps"] = int(r.substeps)
     hyd["calibrated_flood_mm"] = float(r.threshold_mm)
     hyd["target_label"] = "calibrated_flood_mm"
+    if "fill_pits" in r.index:
+        hyd["fill_pits"] = bool(r.fill_pits)
+        lake = r.get("lake_file")
+        if isinstance(lake, str) and lake.strip():
+            hyd["lake_file"] = lake.strip()
+            hyd["lake_min_fraction"] = float(r.lake_min_fraction)
+        else:
+            hyd.pop("lake_file", None)
     mode = "surrogate (labels = simulator output)" if args.surrogate else "hotspot-calibrated"
     hyd["calibration_note"] = (f"{mode}; calibrate_hazard.py: hotspot AUC {r.hotspot_auc:.3f}, "
                                f"rate {r.min_rate:.3%}-{r.max_rate:.3%}")

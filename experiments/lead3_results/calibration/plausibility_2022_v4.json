@@ -1,0 +1,237 @@
+{
+  "year": 2022,
+  "parameters": {
+    "drain": 0.5,
+    "decay": 0.98,
+    "substeps": 3,
+    "thr": 15.0
+  },
+  "routing": {
+    "fill_pits": true,
+    "lake_file": "~/urbanflow_fix/phase1b/water_bodies_bengaluru.parquet",
+    "lake_min_fraction": 0.5,
+    "lake_hexes": 339,
+    "dem_sinks_before": 691,
+    "outlets_boundary": 516,
+    "outlets_total": 839,
+    "hexes_raised": 1008,
+    "max_raise_m": 18.628960000000006,
+    "mean_raise_m_where_raised": 1.9656650198412544,
+    "unreached": 0,
+    "eps_m": 0.01,
+    "sinks_after": 193,
+    "sinks_after_excluding_lakes": 59,
+    "edge_exits": 59,
+    "sinks_left": 0
+  },
+  "water_balance": {
+    "rain": 17573262.0,
+    "runoff": 9856572.0,
+    "runoff_coefficient": 0.5608845984314125,
+    "losses": 3179906.446959217,
+    "into_lakes": 6676665.553040783,
+    "storage_end": 0.0,
+    "runoff_exceeds_rain_hexhours": 0
+  },
+  "rain_response": {
+    "bins_mm": [
+      "0",
+      "0.1-5",
+      "5-10",
+      "10-20",
+      "20-40",
+      "40-60",
+      "60-80",
+      ">80"
+    ],
+    "flooded_share": [
+      7.878601295911559e-05,
+      0.0012433234674260696,
+      0.018548391855430515,
+      0.04922236899192579,
+      0.07549592933641691,
+      0.13499377334993773,
+      NaN,
+      NaN
+    ],
+    "hex_hours": [
+      77310677,
+      45174085,
+      7965111,
+      4964694,
+      777883,
+      8030,
+      0,
+      0
+    ],
+    "monotonic": true
+  },
+  "recession": {
+    "lags_h": [
+      0,
+      3,
+      6,
+      12,
+      24,
+      48
+    ],
+    "events": [
+      {
+        "peak_utc": "2022-05-17 08:00:00+00:00",
+        "flooded": [
+          1767,
+          1160,
+          493,
+          596,
+          784,
+          11
+        ]
+      },
+      {
+        "peak_utc": "2022-06-05 11:00:00+00:00",
+        "flooded": [
+          1947,
+          667,
+          317,
+          105,
+          307,
+          0
+        ]
+      },
+      {
+        "peak_utc": "2022-08-01 13:00:00+00:00",
+        "flooded": [
+          2622,
+          1111,
+          1376,
+          630,
+          599,
+          635
+        ]
+      },
+      {
+        "peak_utc": "2022-08-29 15:00:00+00:00",
+        "flooded": [
+          2127,
+          1003,
+          631,
+          170,
+          581,
+          144
+        ]
+      },
+      {
+        "peak_utc": "2022-09-04 14:00:00+00:00",
+        "flooded": [
+          1899,
+          696,
+          1078,
+          236,
+          235,
+          467
+        ]
+      }
+    ],
+    "halving_hours": [
+      3,
+      3,
+      2,
+      3,
+      4
+    ]
+  },
+  "terrain": {
+    "auc_ever_flooded": {
+      "upstream_area": 0.8696282327553766,
+      "lower_than_neighbours": 0.8447948672096414,
+      "is_sink": 0.546953868829895
+    },
+    "spearman_floodhours_upstream_area": 0.5625771013843643,
+    "mean_flood_hours_sink": 140.9522431259045,
+    "mean_flood_hours_other": 28.053038971528572,
+    "dem_sinks": 691,
+    "sink_share_of_flood_hours": 0.189423200345403
+  },
+  "sensitivity": {
+    "base_rate": 0.0037751849332689578,
+    "drain -20%": {
+      "rate": 0.003944442780231024,
+      "jaccard_with_base": 0.9570895418206186,
+      "params": {
+        "drain": 0.4,
+        "decay": 0.98,
+        "substeps": 3,
+        "thr": 15.0
+      }
+    },
+    "drain +20%": {
+      "rate": 0.0036206406908404435,
+      "jaccard_with_base": 0.9590631332874352,
+      "params": {
+        "drain": 0.6,
+        "decay": 0.98,
+        "substeps": 3,
+        "thr": 15.0
+      }
+    },
+    "loss -20%": {
+      "rate": 0.003827622340244322,
+      "jaccard_with_base": 0.9863002662451757,
+      "params": {
+        "drain": 0.5,
+        "decay": 0.984,
+        "substeps": 3,
+        "thr": 15.0
+      }
+    },
+    "loss +20%": {
+      "rate": 0.00372220420955932,
+      "jaccard_with_base": 0.9859660587107288,
+      "params": {
+        "drain": 0.5,
+        "decay": 0.976,
+        "substeps": 3,
+        "thr": 15.0
+      }
+    },
+    "routing passes 1": {
+      "rate": 0.007305032992541583,
+      "jaccard_with_base": 0.3559299038801926,
+      "params": {
+        "drain": 0.5,
+        "decay": 0.98,
+        "substeps": 1,
+        "thr": 15.0
+      }
+    },
+    "threshold -20%": {
+      "rate": 0.004510226395677901,
+      "jaccard_with_base": 0.8370278123702781,
+      "params": {
+        "drain": 0.5,
+        "decay": 0.98,
+        "substeps": 3,
+        "thr": 12.0
+      }
+    },
+    "threshold +20%": {
+      "rate": 0.0032291149047345502,
+      "jaccard_with_base": 0.8553527739205184,
+      "params": {
+        "drain": 0.5,
+        "decay": 0.98,
+        "substeps": 3,
+        "thr": 18.0
+      }
+    }
+  },
+  "phase1b_criteria": {
+    "sink_share_below_0.5": true,
+    "halving_median_le_48h": true,
+    "terrain_auc_above_0.5": true,
+    "rate_0.3_to_3pct": true,
+    "median_halving_hours": 3.0,
+    "label_rate": 0.0037751849332689578,
+    "failed": []
+  }
+}

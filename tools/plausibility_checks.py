@@ -12,6 +12,12 @@ parameters in --config (hydrology section, as written by pick_calibration.py) an
   5. sensitivity    - label rate and overlap with the base labels when drain, loss (1-decay),
                       threshold and routing passes change
   6. (optional) --event_dates: city-wide flooded count on given dates vs the year's typical wet day
+  7. Phase 1b criteria - flood-hours not concentrated in DEM pits (< 50 %), flooded count halves
+                      within ~6-24 h of a peak (median <= 48 h passes), terrain AUC > 0.5,
+                      label rate 0.3-3 %. Prints "PHASE 1B CRITERIA MET" or names what failed.
+
+Pit filling and lakes come from the config (hydrology.fill_pits, hydrology.lake_file), through
+hazard_engine.build_routing: the same routing the engine uses.
 
 Read-only. Prints a report and writes --out (JSON, refuses to overwrite).
 
@@ -60,7 +66,7 @@ def simulate(params: dict) -> np.ndarray:
     W, _ = he.simulate_hours(g["precip"], g["sm"], g["cn"], state, decay=params["decay"],
                              drain_mm=params["drain"], routing_frac=g["routing_frac"],
                              fractions=g["fractions"], positions=np.arange(g["n"]), full_n=g["n"],
-                             dry_hours=g["dry_hours"], substeps=params["substeps"])
+                             dry_hours=g["dry_hours"], substeps=params["substeps"], lake_mask=g["lake_mask"])
     return W
 
 
@@ -103,30 +109,34 @@ def main():
     edges = edges[edges["source"].isin(idx) & edges["target"].isin(idx)]
     src, dst = edges["source"].map(idx).to_numpy(), edges["target"].map(idx).to_numpy()
     slope = edges["slope"].to_numpy(np.float32)
-    fractions = he.precompute_routing_fractions(np.stack([src, dst]).astype(np.int64), slope, n)
+    fractions, lake_mask, rinfo = he.build_routing(hex_order, elev, np.stack([src, dst]).astype(np.int64),
+                                                   slope, hyd, base_dir=args.config.resolve().parent)
 
     t0 = time.time()
     precip, sm = load_year(data_dir, args.year, hex_order)
     ts = pd.date_range(f"{args.year}-01-01", periods=precip.shape[0], freq="h", tz="UTC")
     print(f"loaded {args.year}: {precip.shape[0]} hours x {n} hexes ({time.time() - t0:.0f}s)", flush=True)
-    _G.update(n=n, cn=cn, precip=precip, sm=sm, fractions=fractions, routing_frac=routing_frac, dry_hours=dry_hours)
-    report: dict = {"year": args.year, "parameters": base}
+    _G.update(n=n, cn=cn, precip=precip, sm=sm, fractions=fractions, routing_frac=routing_frac, dry_hours=dry_hours,
+              lake_mask=lake_mask)
+    report: dict = {"year": args.year, "parameters": base, "routing": rinfo}
 
     # ---- 1. water balance (base run, with runoff)
     state = he.new_water_state(n)
     W, Rn = he.simulate_hours(precip, sm, cn, state, decay=base["decay"], drain_mm=base["drain"],
                               routing_frac=routing_frac, fractions=fractions, positions=np.arange(n),
-                              full_n=n, dry_hours=dry_hours, substeps=base["substeps"])
+                              full_n=n, dry_hours=dry_hours, substeps=base["substeps"], lake_mask=lake_mask)
     rain_tot, runoff_tot = float(precip.sum()), float(Rn.sum())
     over = int((Rn > precip + 1e-4).sum())
     storage_end = float(W[-1].sum())
-    losses = runoff_tot - storage_end
+    to_lakes = float(state.get("lake_in", 0.0))
+    losses = runoff_tot - storage_end - to_lakes
     print("\n1. WATER BALANCE (hex-mm summed over the year)")
     print(f"   rain {rain_tot:,.0f}  runoff {runoff_tot:,.0f} (runoff coefficient {runoff_tot / rain_tot:.2f})  "
-          f"lost to infiltration/drains {losses:,.0f}  stored at year end {storage_end:,.0f}")
+          f"into lakes {to_lakes:,.0f}  lost to infiltration/drains {losses:,.0f}  stored at year end {storage_end:,.0f}")
     print(f"   hex-hours where runoff > rain: {over}   (must be 0)  | routing conserved water every hour (asserted)")
     report["water_balance"] = {"rain": rain_tot, "runoff": runoff_tot, "runoff_coefficient": runoff_tot / rain_tot,
-                               "losses": losses, "storage_end": storage_end, "runoff_exceeds_rain_hexhours": over}
+                               "losses": losses, "into_lakes": to_lakes, "storage_end": storage_end,
+                               "runoff_exceeds_rain_hexhours": over}
 
     lab = W >= base["thr"]
     del Rn
@@ -193,9 +203,14 @@ def main():
     rho = spearman(np.log(acc), flood_hours)
     print(f"   flood-hours vs upstream area Spearman {rho:+.3f}")
     print(f"   flood-hours: sinks {flood_hours[sink].mean():.1f} h/yr vs others {flood_hours[~sink].mean():.1f} h/yr")
+    tot_fh = float(flood_hours.sum())
+    sink_share = float(flood_hours[sink].sum() / tot_fh) if tot_fh else float("nan")
+    print(f"   share of all flood-hours in the {int(sink.sum())} DEM pits: {sink_share:.1%}"
+          f"   (before pit filling ~100 %; lake hexes: {rinfo['lake_hexes']}, never flooded)")
     report["terrain"] = {"auc_ever_flooded": t_auc, "spearman_floodhours_upstream_area": rho,
                          "mean_flood_hours_sink": float(flood_hours[sink].mean()),
-                         "mean_flood_hours_other": float(flood_hours[~sink].mean())}
+                         "mean_flood_hours_other": float(flood_hours[~sink].mean()),
+                         "dem_sinks": int(sink.sum()), "sink_share_of_flood_hours": sink_share}
 
     # ---- 6. known dates (optional)
     if args.event_dates:
@@ -235,6 +250,26 @@ def main():
             sens[name] = {"rate": rate, "jaccard_with_base": jac, "params": params}
             print(f"   {name:18s} rate {rate:7.3%}  ({rate / lab.mean():4.2f}x base)  overlap {jac:.2f}")
     report["sensitivity"] = sens
+
+    # ---- 7. Phase 1b success criteria
+    halves = [h for h in half if h is not None]
+    med_half = float(np.median(halves)) if halves else float("nan")
+    rate = float(lab.mean())
+    crit = {
+        "sink_share_below_0.5": bool(sink_share == sink_share and sink_share < 0.5),
+        "halving_median_le_48h": bool(med_half == med_half and med_half <= 48),
+        "terrain_auc_above_0.5": bool(t_auc["upstream_area"] > 0.5),
+        "rate_0.3_to_3pct": bool(0.003 <= rate <= 0.03),
+    }
+    print("\n7. PHASE 1B CRITERIA")
+    print(f"   flood-hours in DEM pits {sink_share:.1%} (< 50 %): {'OK' if crit['sink_share_below_0.5'] else 'NO'}")
+    print(f"   median hours to halve after a peak {med_half:.0f} h (target 6-24, <= 48 passes): "
+          f"{'OK' if crit['halving_median_le_48h'] else 'NO'}")
+    print(f"   terrain AUC (upstream area) {t_auc['upstream_area']:.3f} (> 0.5): {'OK' if crit['terrain_auc_above_0.5'] else 'NO'}")
+    print(f"   label rate {rate:.3%} (0.3-3 %): {'OK' if crit['rate_0.3_to_3pct'] else 'NO'}")
+    failed = [k for k, v in crit.items() if not v]
+    print("PHASE 1B CRITERIA MET" if not failed else f"PHASE 1B CRITERIA NOT MET: {', '.join(failed)}")
+    report["phase1b_criteria"] = {**crit, "median_halving_hours": med_half, "label_rate": rate, "failed": failed}
 
     args.out.write_text(json.dumps(report, indent=2, default=str))
     print(f"\nwrote {args.out}  ({time.time() - t0:.0f}s)")

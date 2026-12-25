@@ -3,7 +3,9 @@
 Mirrors the inference path of UrbanFlow_Full_Pipeline.ipynb (Cell 7):
   * deployed checkpoint: <RUN_DIR>/best_model.pt (physics fine-tuned GATv2)
   * production scheme: scaler fitted on all years but the last; replay year = last year
-  * 12-hour input window (time_of_concentration_hours) ending just before the target hour
+  * 12-hour input window (time_of_concentration_hours); for a run trained with --lead_hours L the
+    hour shown, h, is forecast from inputs up to h-L; with --depth_input the simulated water-depth
+    channel is fed too (both read from split.json / config_snapshot `task:`)
 
 For each of N_HOURS consecutive hours around the worst storm it writes
   hours/<UTC timestamp>.json  ->  [{"h3", "p", "d", "u", "obs"}]
@@ -36,6 +38,8 @@ from model_training.train_gnn import (  # noqa: E402
     load_init_weights,
     load_or_build_static_graph_cache,
     load_state_into,
+    build_input_window,
+    find_feature_index,
 )
 
 
@@ -66,6 +70,14 @@ def main() -> None:
     city, source = cfg["city"], cfg["source"]
     A = cfg["architecture"]
     seq_len = int(cfg["hydrology"]["time_of_concentration_hours"])
+    task = cfg.get("task") or {}
+    split_info = json.loads((args.run_dir / "split.json").read_text()) if (args.run_dir / "split.json").exists() else {}
+    lead = int(split_info.get("lead_hours", task.get("lead_hours", 1)))
+    depth_input = bool(split_info.get("depth_input", task.get("depth_input", False)))
+    future_rain = bool(split_info.get("future_rain", task.get("future_rain", False)))
+    off = lead - 1   # each shown hour h is forecast from inputs h-off-seq_len .. h-off-1
+    print(f"lead {lead} h, water-depth input {'ON' if depth_input else 'off'}, "
+          f"rain for the forecast hours {'ON (perfect forecast)' if future_rain else 'off'}", flush=True)
 
     import pyarrow.compute as pc
     import pyarrow.parquet as pq
@@ -83,7 +95,8 @@ def main() -> None:
         print(f"scaler years from split.json: {train_years[0]}-{train_years[-1]}; replay year {year}", flush=True)
 
     dyn, lab, ts, dyn_cols = load_fold_tensors(
-        data_dir=args.data_dir, city=city, source=source, fold_years=[year], train_years=train_years
+        data_dir=args.data_dir, city=city, source=source, fold_years=[year], train_years=train_years,
+        include_depth=depth_input,
     )
     sp = load_or_build_static_graph_cache(args.data_dir, city)
     hex_ids = [str(h) for h in sp["hex_ids"]]
@@ -94,7 +107,7 @@ def main() -> None:
     edge_attr = sp["edge_attr"].to(device) if sp["edge_attr"] is not None else None
 
     model = UrbanFlowSTGNN(
-        static_dim=x_static.shape[1], dynamic_dim=len(dyn_cols), hidden_dim=A["hidden_dim"],
+        static_dim=x_static.shape[1], dynamic_dim=len(dyn_cols) + int(future_rain), hidden_dim=A["hidden_dim"],
         seq_len=seq_len, use_gat=True, gat_heads=A["gat_heads"], dropout=A["dropout"],
         num_spatial_layers=A["num_spatial_layers"], gru_layers=A["gru_layers"],
     ).to(device)
@@ -102,11 +115,13 @@ def main() -> None:
     res = load_state_into(model, load_init_weights(ckpt), strict=False)
     assert not res.missing_keys and set(res.unexpected_keys) <= {"dynamic_proj.weight", "dynamic_proj.bias"}, res
 
+    fr_idx = find_feature_index(list(dyn_cols), ["precipitation_mm", "rainfall", "rain", "precip"]) if future_rain else None
+    first = seq_len + off   # first hour that has a full input window before it
     counts = lab.sum(dim=1).clone()
-    counts[:seq_len] = 0
+    counts[:first] = 0
     peak = int(counts.argmax())
     end = min(peak + args.hours_after_peak, len(ts) - 1)
-    start = max(end - args.hours + 1, seq_len)
+    start = max(end - args.hours + 1, first)
     if args.start_utc or args.end_utc:
         import pandas as pd
         tsu = pd.DatetimeIndex(ts)
@@ -117,7 +132,7 @@ def main() -> None:
                 raise SystemExit(f"{v} is not an hour in the {year} tensors")
             return int(hits[0])
         if args.start_utc:
-            start = max(locate(args.start_utc), seq_len)
+            start = max(locate(args.start_utc), first)
         if args.end_utc:
             end = locate(args.end_utc)
         if not start <= peak <= end:
@@ -135,7 +150,8 @@ def main() -> None:
     summary = []
     torch.manual_seed(42)
     for t in idxs:
-        x_in = dyn[t - seq_len:t].unsqueeze(0).float().to(device).permute(0, 2, 1, 3).contiguous()
+        t_in = t - off   # window end (exclusive)
+        x_in = build_input_window(dyn, t_in, seq_len, lead, fr_idx).unsqueeze(0).float().to(device).permute(0, 2, 1, 3).contiguous()
         with torch.no_grad():
             model.eval()
             p = model(x_static, x_in, edge_index, edge_attr)["flood_prob"].view(-1).cpu().numpy()
@@ -176,6 +192,9 @@ def main() -> None:
         "model_selection": sel,
         "scaler_fit_years": [train_years[0], train_years[-1]],
         "seq_len_hours": seq_len, "dynamic_features": list(dyn_cols),
+        "lead_hours": lead, "water_depth_input": depth_input, "future_rain_input": future_rain,
+        "rain_forecast_assumption": "perfect (recorded rain up to the shown hour)" if future_rain else "none",
+        "input_window": f"each hour h is predicted from hours h-{off + seq_len} .. h-{off + 1}",
         "num_hexes": len(hex_ids), "mc_dropout_samples": args.mc_samples,
         "fields": {"p": "flood probability", "u": "MC-dropout std of p",
                    "d": "always 0: model has no trained depth head (w_mse=0)",

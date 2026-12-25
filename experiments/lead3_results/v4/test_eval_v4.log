@@ -1,0 +1,28 @@
+train 2004-2023 | val (thresholds, LR fit) 2024 | TEST 2025 | lead 3 h (inputs t-12..t-1 -> label at t+2) | GNN depth input ON
+   -> Static graph restored from cache.
+   -> Year 2024 restored from cache.
+   -> Reading hazard timestamps for 2025
+   -> Building yearly labels from hazard_2025.parquet
+   Building cache for 2025:   0%|                                                                      | 0/4 [00:00<?, ?it/s]   Building cache for 2025:  25%|███████████████▌                                              | 1/4 [00:30<01:30, 30.20s/it]   -> Building yearly dynamics from weather year 2025
+   Building cache for 2025:  50%|███████████████████████████████                               | 2/4 [00:59<00:59, 29.54s/it]   Building cache for 2025:  75%|██████████████████████████████████████████████▌               | 3/4 [01:25<00:27, 27.81s/it]   Building cache for 2025: 100%|██████████████████████████████████████████████████████████████| 4/4 [01:29<00:00, 18.73s/it]                                                                                                                                -> Saved yearly tensor cache for 2025
+loaded tensors (17538, 15548, 5) in 127s
+   -> Static graph restored from cache.
+logistic fitted on 458,646 positive / 2,999,340 negative 2024 hex-hours (158s)
+logistic_depth fitted on 458,646 positive / 2,999,340 negative 2024 hex-hours (186s)
+scored 2024: 8770 hours (389s)
+scored 2025: 8754 hours (595s)
+
+TEST 2025  (lead 3 h; positive rate 0.255%; thresholds chosen on 2024)
+method            thr      F1    prec  recall     CSI  PR-AUC ROC-AUC
+gnn             0.522  0.6191  0.6590  0.5838  0.4484  0.6360  0.9889
+persistence     0.500  0.5847  0.5847  0.5847  0.4131  0.3429  0.7918
+depth_now       0.681  0.5890  0.6267  0.5556  0.4175  0.5925  0.9148
+rain_12h        0.491  0.0660  0.0388  0.2204  0.0341  0.0278  0.9152
+logistic        0.983  0.2486  0.2077  0.3097  0.1420  0.1638  0.9702
+logistic_depth  0.998  0.5347  0.5631  0.5089  0.3649  0.4894  0.9824
+climatology     0.500  0.0000  0.0000  0.0000  0.0000  0.0025  0.5000
+gnn @0.5        0.500  0.6154  0.6172  0.6136  0.4445
+GNN uphill-violation rate on 2025: 0.0008
+best baseline by F1: depth_now (0.5890); by PR-AUC: depth_now (0.5925)
+GNN BEATS ALL BASELINES
+wrote ~/Geospatial-Urban-Flood-Analytics/local_stage/data/experiments/model_outputs/openmeteo/bengaluru_openmeteo_gatv2_lead3_v4_gatv2_9f268e9a/test_eval.json
