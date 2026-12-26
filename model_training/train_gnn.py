@@ -205,6 +205,10 @@ def build_resume_config(args, config: dict) -> dict:
         "smoke":      bool(args.smoke),
         "dev":        bool(args.dev),
         "seed":       args.seed or config["training"]["seed"],
+        "test_years": sorted(int(y) for y in (getattr(args, "test_years", None) or [])),
+        "lead_hours": int(getattr(args, "lead_hours", 1) or 1),
+        "depth_input": bool(getattr(args, "depth_input", False)),
+        "future_rain": bool(getattr(args, "future_rain", False)),
     }
 
 
@@ -360,6 +364,26 @@ def load_static_feature_frame(data_dir: Path, city: str):
         import geopandas as gpd  # only needed for the geojson source
         return gpd.read_file(path)
     return pd.read_parquet(path)
+
+
+MIN_HOURS_PER_YEAR = 24 * 30
+
+
+def resolve_training_years(weather_path: Path, min_hours: int = MIN_HOURS_PER_YEAR) -> list[int]:
+    """Years with at least `min_hours` distinct hourly timestamps.
+
+    The weather series starts at 2004-01-01 00:00 IST = 2003-12-31 18:30 UTC, so a naive
+    year list contains a 6-hour '2003' with no rain and no labels. Skip such stubs.
+    """
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+    ts = pc.unique(pq.read_table(weather_path, columns=["timestamp"])["timestamp"])
+    counts = pc.value_counts(pc.year(ts)).to_pylist()
+    years = sorted(int(c["values"]) for c in counts if c["counts"] >= min_hours)
+    skipped = sorted(int(c["values"]) for c in counts if c["counts"] < min_hours)
+    if skipped:
+        print(f"   -> Skipping partial years {skipped} (< {min_hours} hours of weather).", flush=True)
+    return years
 
 
 def find_feature_index(feature_cols: list[str], candidates: list[str]) -> Optional[int]:
@@ -804,7 +828,17 @@ def compute_base_curve_numbers(static_df: pd.DataFrame) -> pd.Series:
     return pd.Series(values, index=static_df.index, dtype=float)
 
 
-TEMPORAL_FEATURE_CACHE_VERSION = "event_based_scs_cn_v4"
+TEMPORAL_FEATURE_CACHE_VERSION = "event_based_scs_cn_v5_depth"   # v5: per-year cache also stores water depth
+
+# Phase 1b: the simulated surface-water depth (hazard parquet residual_water_mm) as an extra dynamic
+# input channel, with a FIXED scaling log1p(mm) / 4 (no scaler change; 500 mm cap -> 1.55).
+# Enabled with --depth_input; the channel is appended after the scaled weather channels.
+DEPTH_COL = "water_depth_log1p"
+DEPTH_LOG_DIVISOR = 4.0
+
+
+def scale_water_depth(mm: np.ndarray) -> np.ndarray:
+    return (np.log1p(np.clip(np.nan_to_num(mm, nan=0.0), 0.0, None)) / DEPTH_LOG_DIVISOR).astype(np.float16)
 
 
 def compute_cn_runoff_from_arrays(
@@ -1056,6 +1090,58 @@ def load_graph(data_dir: Path, city: str, hex_ids: list[str] = None):
     return edge_index, edge_attr
 
 
+# Bump when load_static_features changes, so the static graph cache rebuilds.
+STATIC_FEATURE_VERSION = "static_v2_soilgroup_twi"
+
+H3_RES9_CENTER_SPACING_M = 302.0   # ~ sqrt(3) x 174 m mean edge length
+H3_RES9_EDGE_M = 174.0
+H3_RES9_AREA_M2 = 105_333.0
+
+
+def compute_twi_from_surface_graph(data_dir: Path, city: str, gdf) -> pd.Series:
+    """Topographic Wetness Index ln(a / tan(beta)) from the hex DEM graph.
+
+    The geojson's `twi` column is a constant (no slope / upslope-area inputs reached
+    map_advanced_features.compute_twi). Here: beta = steepest downhill slope to a neighbour,
+    a = upslope area accumulated along downhill edges (slope-weighted, like the hazard
+    engine's routing) divided by the hex edge length.
+    """
+    edges = pd.read_parquet(data_dir / "processed" / city / f"{city}_surface_edges.parquet")
+    hex_ids = gdf["hex_id"].astype(str).tolist()
+    idx = {h: i for i, h in enumerate(hex_ids)}
+    src = edges["source"].astype(str).map(idx)
+    dst = edges["target"].astype(str).map(idx)
+    ok = src.notna() & dst.notna()
+    src = src[ok].to_numpy(np.int64)
+    dst = dst[ok].to_numpy(np.int64)
+    drop = edges.loc[ok, "elevation_diff" if "elevation_diff" in edges.columns else "slope"].to_numpy(np.float64)
+    n = len(hex_ids)
+
+    down = drop > 0
+    s, d, w = src[down], dst[down], drop[down]
+    max_drop = np.zeros(n)
+    np.maximum.at(max_drop, s, w)
+    tan_beta = np.maximum(max_drop / H3_RES9_CENTER_SPACING_M, np.tan(np.deg2rad(0.1)))
+
+    total = np.bincount(s, weights=w, minlength=n)
+    frac = w / total[s]
+    elev = pd.to_numeric(gdf["elevation_m"], errors="coerce").fillna(0).to_numpy(np.float64) \
+        if "elevation_m" in gdf.columns else np.zeros(n)
+    order = np.argsort(-elev)                       # highest first
+    out_start = np.zeros(n + 1, dtype=np.int64)
+    by_src = np.argsort(s, kind="stable")
+    np.add.at(out_start, s + 1, 1)
+    out_start = np.cumsum(out_start)
+    s_sorted, d_sorted, f_sorted = s[by_src], d[by_src], frac[by_src]
+    area = np.full(n, H3_RES9_AREA_M2)
+    for i in order:
+        a = area[i]
+        for k in range(out_start[i], out_start[i + 1]):
+            area[d_sorted[k]] += a * f_sorted[k]
+    twi = np.log((area / H3_RES9_EDGE_M) / tan_beta)
+    return pd.Series(np.clip(twi, 0, 30), index=gdf.index, name="twi")
+
+
 def load_static_features(data_dir: Path, city: str):
     """
     Load the static feature matrix X_static (N, F_s).
@@ -1068,10 +1154,14 @@ def load_static_features(data_dir: Path, city: str):
     gdf = load_static_feature_frame(data_dir, city)
 
     if "soil_group" in gdf.columns:
-        _sg_map = {"A": 0, "B": 1, "C": 2, "D": 3}
-        gdf["soil_group_enc"] = (
-            gdf["soil_group"].map(_sg_map).fillna(-1).astype(np.int8)
-        )
+        # soil_group is stored as integers 1-4 (map_advanced_features.classify_hsg); older
+        # files used letters. Mapping only letters turned every hex into -1 (a dead feature).
+        _sg_map = {"A": 0, "B": 1, "C": 2, "D": 3, "1": 0, "2": 1, "3": 2, "4": 3}
+        sg = gdf["soil_group"].map(lambda v: str(int(v)) if isinstance(v, (int, float, np.integer, np.floating)) and pd.notna(v) else str(v).strip().upper())
+        gdf["soil_group_enc"] = sg.map(_sg_map).fillna(-1).astype(np.int8)
+
+    if "twi" not in gdf.columns or pd.to_numeric(gdf["twi"], errors="coerce").nunique(dropna=True) <= 1:
+        gdf["twi"] = compute_twi_from_surface_graph(data_dir, city, gdf)
 
     _EXCLUDE = {"hex_id", "geometry", "is_core", "name", "soil_group"}
     feature_cols = [
@@ -1294,7 +1384,7 @@ def get_year_temporal_hash_path(
 def compute_static_graph_hash(data_dir: Path, city: str) -> str:
     static_hash_path = resolve_static_feature_path(data_dir, city)
     edge_path = data_dir / "processed" / city / f"{city}_surface_edges.parquet"
-    return compute_data_hash(static_hash_path, edge_path)
+    return f"{compute_data_hash(static_hash_path, edge_path)}|{STATIC_FEATURE_VERSION}"
 
 
 def compute_temporal_base_hash(data_dir: Path, city: str) -> str:
@@ -1414,6 +1504,7 @@ def build_year_temporal_cache(
     T, N, D = len(ts_index), len(hex_ids), len(value_cols)
     dynamic_np = np.zeros((T, N, D), dtype=np.float16)
     labels_np = np.zeros((T, N), dtype=np.uint8)
+    depth_np = np.zeros((T, N), dtype=np.float16)
     feature_stats = _empty_feature_stats(value_cols)
     raw_rainfall_min: Optional[float] = None
     node_cats = pd.Index(mapping_df["weather_node_id"].dropna().unique())
@@ -1423,13 +1514,16 @@ def build_year_temporal_cache(
     hazard_path = data_dir / "hydrologic_components" / city / source / f"hazard_{year}.parquet"
     print(f"   -> Building yearly labels from {hazard_path.name}", flush=True)
     with tqdm(total=4, desc=f"   Building cache for {year}", leave=False) as pbar:
-        hazard_df = pd.read_parquet(hazard_path, columns=["timestamp", "hex_id", "flood_label"])
+        hazard_df = pd.read_parquet(hazard_path, columns=["timestamp", "hex_id", "flood_label", "residual_water_mm"])
         hazard_df["timestamp"] = pd.to_datetime(hazard_df["timestamp"])
         ts_codes = ts_index.get_indexer(hazard_df["timestamp"])
         hex_codes = pd.Categorical(hazard_df["hex_id"], categories=hex_ids, ordered=True).codes
         label_values = pd.to_numeric(hazard_df["flood_label"], errors="coerce").fillna(0).to_numpy(dtype=np.uint8)
         valid_labels = (ts_codes >= 0) & (hex_codes >= 0)
         labels_np[ts_codes[valid_labels], hex_codes[valid_labels]] = label_values[valid_labels]
+        depth_values = pd.to_numeric(hazard_df["residual_water_mm"], errors="coerce").to_numpy(dtype=np.float32)
+        depth_np[ts_codes[valid_labels], hex_codes[valid_labels]] = scale_water_depth(depth_values[valid_labels])
+        del depth_values
         del hazard_df
         gc.collect()
         pbar.update(1)
@@ -1505,6 +1599,7 @@ def build_year_temporal_cache(
             "year": int(year),
             "x_dynamic": torch.from_numpy(dynamic_np),
             "labels": torch.from_numpy(labels_np),
+            "depth": torch.from_numpy(depth_np),   # log1p(residual_water_mm) / 4, see DEPTH_COL
             "timestamps": [pd.Timestamp(ts).isoformat() for ts in ts_index],
             "dyn_cols": list(value_cols),
         }
@@ -1715,7 +1810,9 @@ def assemble_yearly_temporal_tensors(
     static_payload: Optional[dict] = None,
     mapping_df: Optional[pd.DataFrame] = None,
     base_hash: Optional[str] = None,
+    include_depth: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, list[pd.Timestamp], list[str]]:
+    """include_depth appends the fixed-scaled water-depth channel (DEPTH_COL) after the z-scored ones."""
     x_parts: list[torch.Tensor] = []
     y_parts: list[torch.Tensor] = []
     timestamps: list[pd.Timestamp] = []
@@ -1737,13 +1834,19 @@ def assemble_yearly_temporal_tensors(
             expected_cols = year_cols
         elif year_cols != expected_cols:
             raise ValueError(f"Dynamic feature columns changed between cached years for {city}.")
-        x_parts.append(scale_dynamic_tensor(payload["x_dynamic"], year_cols, means, stds))
+        x_year = scale_dynamic_tensor(payload["x_dynamic"], year_cols, means, stds)
+        if include_depth:
+            if "depth" not in payload:
+                raise KeyError(f"year {year} cache has no water depth: rebuild it (cache version {TEMPORAL_FEATURE_CACHE_VERSION})")
+            x_year = torch.cat([x_year, payload["depth"].to(torch.float16).unsqueeze(-1)], dim=-1)
+        x_parts.append(x_year)
         y_parts.append(payload["labels"].to(torch.uint8))
         timestamps.extend(pd.Timestamp(ts) for ts in payload["timestamps"])
 
     if not x_parts:
         raise FileNotFoundError(f"No yearly tensor caches found for years {years}.")
-    return torch.cat(x_parts, dim=0), torch.cat(y_parts, dim=0), timestamps, list(expected_cols or dyn_cols)
+    out_cols = list(expected_cols or dyn_cols) + ([DEPTH_COL] if include_depth else [])
+    return torch.cat(x_parts, dim=0), torch.cat(y_parts, dim=0), timestamps, out_cols
 
 
 def collect_temporal_cache_validation_stats(
@@ -1855,6 +1958,7 @@ def load_fold_tensors(
     mapping_df: Optional[pd.DataFrame] = None,
     cache_root: Optional[Path] = None,
     return_scaler: bool = False,
+    include_depth: bool = False,
 ):
     """
     Returns (dynamic_tensor, label_tensor, timestamps, dyn_cols). With
@@ -1889,6 +1993,7 @@ def load_fold_tensors(
         static_payload=static_payload,
         mapping_df=full_mapping_df,
         base_hash=base_hash,
+        include_depth=include_depth,
     )
     if hex_ids != cached_hex_ids:
         cache_index = {hex_id: idx for idx, hex_id in enumerate(cached_hex_ids)}
@@ -2111,6 +2216,34 @@ def build_label_tensor(
 
 # ------------------ Sliding Window Dataset (Vectorized Cloudburst) ------------------
 
+def build_input_window(dynamic: torch.Tensor, t: int, seq_len: int, lead: int = 1,
+                       future_rain_idx: Optional[int] = None) -> torch.Tensor:
+    """Input window for hours t-seq_len .. t-1, shape (seq_len, N, D) or (seq_len, N, D + 1).
+
+    With future_rain_idx (--future_rain) one channel is appended LAST: the same scaled rain shifted
+    `lead` hours ahead, so its final `lead` steps are the rain of hours t .. t+lead-1, i.e. up to and
+    including the target hour. That is recorded rain: a PERFECT rain forecast. Labels and water depth
+    of those hours are never exposed. Training, evaluation and export all build windows here.
+    """
+    x = dynamic[t - seq_len : t]
+    if future_rain_idx is None:
+        return x.clone()
+    ahead = dynamic[t - seq_len + lead : t + lead, :, future_rain_idx].unsqueeze(-1)
+    if ahead.shape[0] != seq_len:
+        raise IndexError(f"window ending at {t} has no rain up to hour {t + lead - 1}")
+    return torch.cat([x, ahead], dim=-1)
+
+
+def window_max_rain(x_dyn: torch.Tensor, rain_idx) -> Optional[torch.Tensor]:
+    """Per-node max scaled rain (B, N) over the window; rain_idx is one channel or a list of channels
+    (past rain + forecast rain), so the physics "dry" rule does not call a hex dry before forecast rain."""
+    if rain_idx is None:
+        return None
+    if isinstance(rain_idx, int):
+        return x_dyn[:, :, :, rain_idx].amax(dim=1)
+    return x_dyn[:, :, :, list(rain_idx)].amax(dim=(1, 3))
+
+
 class FloodWindowDataset(torch.utils.data.Dataset):
     """
     Sliding-window dataset over hourly flood data.
@@ -2118,6 +2251,10 @@ class FloodWindowDataset(torch.utils.data.Dataset):
     Returns (x_window, y_label) pairs where:
       x_window : (seq_len, N, D_dyn)  - dynamic features over the look-back window
       y_label  : (N,)                 - binary flood label at the target timestep
+
+    Windows cover hours t-seq_len .. t-1; the target is the label at t + lead_hours - 1
+    (lead_hours = 1 is the original next-hour task). `valid_t` holds window ends t, and
+    `target_t` the matching target hours.
 
     Applies Vectorized Cloudburst Downsampling to trim dry-weather windows
     while retaining 100 % of flooded timesteps and all rain-event windows.
@@ -2132,11 +2269,18 @@ class FloodWindowDataset(torch.utils.data.Dataset):
         dyn_cols:       list[str] = None,
         keep_dry_ratio: float = 0.10,
         augment: bool = False,
+        lead_hours: int = 1,
+        future_rain_idx: Optional[int] = None,
     ):
+        if augment and future_rain_idx is not None:
+            raise ValueError("augment=True is not supported with the future-rain channel")
+        self.future_rain_idx = future_rain_idx
         self.dynamic = dynamic_tensor
         self.labels  = label_tensor
         self.seq_len = seq_len
         self.augment = augment
+        self.lead = max(1, int(lead_hours))
+        off = self.lead - 1
 
         self.rain_indices: list[int] = []
         if dyn_cols is not None:
@@ -2149,8 +2293,10 @@ class FloodWindowDataset(torch.utils.data.Dataset):
               f"(keep_dry_ratio={keep_dry_ratio})...", flush=True)
         T = dynamic_tensor.size(0)
 
-        # -- 1. Keep every timestep where at least one hex flooded --
-        flood_mask = self.labels.sum(dim=1) > 0  # (T,)
+        # -- 1. Keep every window whose TARGET hour has at least one flooded hex --
+        target_flood = self.labels.sum(dim=1) > 0  # (T,) by target hour
+        flood_mask = torch.zeros(T, dtype=torch.bool, device=self.labels.device)
+        flood_mask[: T - off] = target_flood[off:]
 
         # -- 2. Keep every window where meaningful rain fell (cloudburst detection) --
         rain_mask = torch.zeros(T, dtype=torch.bool, device=self.labels.device)
@@ -2171,12 +2317,15 @@ class FloodWindowDataset(torch.utils.data.Dataset):
         # -- 4. Combine and enforce minimum valid window length --
         final_mask = flood_mask | rain_mask | random_mask
         final_mask[:seq_len] = False  # insufficient look-back
+        if off:
+            final_mask[T - off:] = False  # target hour t + lead - 1 must exist
 
         self.valid_t = final_mask.nonzero(as_tuple=True)[0].tolist()
+        self.target_t = [t + off for t in self.valid_t]
         self.window_rain = []
         self.window_is_flood = []
         for t in self.valid_t:
-            self.window_is_flood.append(bool((self.labels[t] > 0).any().item()))
+            self.window_is_flood.append(bool((self.labels[t + off] > 0).any().item()))
             if self.rain_indices:
                 rain_score = float(
                     self.dynamic[t - self.seq_len : t, :, self.rain_indices]
@@ -2212,7 +2361,7 @@ class FloodWindowDataset(torch.utils.data.Dataset):
         self.moderate_indices = moderate if moderate else list(range(len(self.valid_t)))
         self.sample_weights = torch.tensor(sample_weights, dtype=torch.float32)
 
-        original = max(T - seq_len, 1)
+        original = max(T - seq_len - off, 1)
         new_size = len(self.valid_t)
         reduction = 100.0 * (1.0 - new_size / original)
         print(
@@ -2229,11 +2378,11 @@ class FloodWindowDataset(torch.utils.data.Dataset):
         if self.augment and self.window_is_flood[idx]:
             jitter = random.choice([-1, 0, 1])
             candidate_t = t + jitter
-            if self.seq_len <= candidate_t < self.dynamic.size(0):
+            if self.seq_len <= candidate_t and candidate_t + self.lead - 1 < self.dynamic.size(0):
                 t = candidate_t
 
-        x_window = self.dynamic[t - self.seq_len : t].clone()  # (seq_len, N, D)
-        y = self.labels[t].clone().to(torch.float32)           # (N,)
+        x_window = build_input_window(self.dynamic, t, self.seq_len, self.lead, self.future_rain_idx)
+        y = self.labels[t + self.lead - 1].clone().to(torch.float32)       # (N,)
 
         if self.augment and self.window_is_flood[idx]:
             if self.rain_indices:
@@ -2244,7 +2393,7 @@ class FloodWindowDataset(torch.utils.data.Dataset):
                 mix_idx = random.choice(self.positive_indices)
                 mix_t = self.valid_t[mix_idx]
                 mix_x = self.dynamic[mix_t - self.seq_len : mix_t]
-                mix_y = self.labels[mix_t].to(torch.float32)
+                mix_y = self.labels[mix_t + self.lead - 1].to(torch.float32)
                 lam = np.random.beta(0.4, 0.4)
                 x_window = (lam * x_window) + ((1.0 - lam) * mix_x)
                 y = (lam * y) + ((1.0 - lam) * mix_y)
@@ -2635,7 +2784,7 @@ def train_epoch(
             continue
         # Per-node MAX rainfall over the input window (B, N), in scaled units. Only
         # needed when the criterion has physics terms on; harmless otherwise.
-        rain = x_dyn[:, :, :, rain_idx].amax(dim=1) if rain_idx is not None else None
+        rain = window_max_rain(x_dyn, rain_idx)
         raw_loss = criterion(
             preds,
             targets,
@@ -2762,7 +2911,7 @@ def eval_epoch(
 
         preds = cast_prediction_dict(preds)
         targets = build_targets(y_flood)
-        rain = x_dyn[:, :, :, rain_idx].amax(dim=1) if rain_idx is not None else None
+        rain = window_max_rain(x_dyn, rain_idx)
         batch_loss = criterion(
             preds,
             targets,
@@ -2970,6 +3119,16 @@ def main():
                              "(final fold only).")
     parser.add_argument("--freeze_spatial_layers", type=int, default=0)
     parser.add_argument("--production", action="store_true", help="Run a single continuous training block")
+    parser.add_argument("--test_years", type=int, nargs="*", default=[],
+                        help="Years held out completely (never trained on, never used for epoch/threshold "
+                             "selection). Score them afterwards with tools/evaluate_test_year.py.")
+    parser.add_argument("--lead_hours", type=int, default=1,
+                        help="Forecast lead: inputs t-12..t-1 predict the label at t+L-1 (1 = next hour, as before)")
+    parser.add_argument("--depth_input", action="store_true",
+                        help="Add the simulated water depth (hazard residual_water_mm, log1p/4) as an input channel")
+    parser.add_argument("--future_rain", action="store_true",
+                        help="Add the recorded rain of the forecast hours t..t+L-1 as an input channel "
+                             "(assumes a perfect rain forecast)")
     parser.add_argument("--no_resume",  action="store_true",
                         help="Start fresh instead of resuming the latest checkpoint")
     parser.add_argument("--smoke",      action="store_true",
@@ -3014,6 +3173,17 @@ def main():
         cfg["training"]["curriculum"] = args.curriculum
     if args.seed is not None:
         cfg["training"]["seed"] = args.seed
+    if args.lead_hours < 1:
+        raise SystemExit("--lead_hours must be >= 1")
+    # Recorded in config_snapshot.yaml and split.json; evaluate_test_year.py / export_demo_scenario.py read it.
+    cfg["task"] = {"lead_hours": int(args.lead_hours), "depth_input": bool(args.depth_input),
+                   "future_rain": bool(args.future_rain),
+                   "depth_channel": DEPTH_COL if args.depth_input else None,
+                   "depth_scaling": f"log1p(residual_water_mm) / {DEPTH_LOG_DIVISOR:g}" if args.depth_input else None}
+    lead_hours = int(args.lead_hours)
+    print(f"   -> Task: inputs t-{cfg['hydrology']['time_of_concentration_hours']}..t-1 -> label at t+{lead_hours - 1} "
+          f"(lead {lead_hours} h); water-depth input {'ON' if args.depth_input else 'off'}; "
+          f"rain for the forecast hours {'ON (perfect forecast)' if args.future_rain else 'off'}", flush=True)
 
     # Extract parameters from merged config
     seq_len             = cfg["hydrology"]["time_of_concentration_hours"]
@@ -3114,9 +3284,14 @@ def main():
     )
     import pyarrow.parquet as pq
     import pyarrow.compute as pc
-    ts_table = pq.read_table(weather_path, columns=["timestamp"])
-    ts_years = sorted(pc.year(ts_table["timestamp"]).unique().to_pylist())
-    del ts_table
+    ts_years = resolve_training_years(weather_path)
+    test_years = sorted(int(y) for y in (args.test_years or []))
+    if test_years:
+        missing = [y for y in test_years if y not in ts_years]
+        if missing:
+            raise SystemExit(f"--test_years {missing} not in the available years {ts_years}")
+        ts_years = [y for y in ts_years if y not in test_years]
+        print(f"   -> Held-out TEST years {test_years}: excluded from training and validation.", flush=True)
     gc.collect()
 
     # Build CV splits
@@ -3346,10 +3521,16 @@ def main():
                 hex_ids=hex_ids,
                 cache_root=cache_dir.parent.parent,
                 return_scaler=True,
+                include_depth=bool(args.depth_input),
             )
             # The dynamic tensors are z-scored, so "dry" (e.g. <= 0.1 mm) must be expressed in
             # scaled units for the physics rules; raw 0 mm is NOT 0 in model space.
             fold_rain_idx = find_feature_index(dyn_cols, ["precipitation_mm", "rainfall", "rain", "precip"])
+            if args.future_rain and fold_rain_idx is None:
+                raise SystemExit("--future_rain needs a rain column in the dynamic features")
+            future_rain_idx = fold_rain_idx if args.future_rain else None
+            # the future-rain channel is appended last, at index len(dyn_cols)
+            physics_rain_idx = [fold_rain_idx, len(dyn_cols)] if args.future_rain else fold_rain_idx
             if physics_enabled and fold_rain_idx is not None:
                 _rc = dyn_cols[fold_rain_idx]
                 physics_cfg["rain_dry_threshold_scaled"] = (
@@ -3378,7 +3559,7 @@ def main():
                 city=city,
                 source=source,
                 years=fold_years,
-                dynamic_feature_names=dyn_cols,
+                dynamic_feature_names=[c for c in dyn_cols if c != DEPTH_COL],
                 train_years=list(train_years),
                 cache_root=cache_dir.parent.parent,
             )
@@ -3410,6 +3591,8 @@ def main():
                 dyn_cols=dyn_cols,
                 keep_dry_ratio=cfg["training"].get("keep_dry_ratio", 0.05),
                 augment=False,
+                lead_hours=lead_hours,
+                future_rain_idx=future_rain_idx,
             )
             val_ds = FloodWindowDataset(
                 dynamic_tensor[val_mask], label_tensor[val_mask],
@@ -3417,6 +3600,8 @@ def main():
                 dyn_cols=dyn_cols,
                 keep_dry_ratio=1.0,
                 augment=False,
+                lead_hours=lead_hours,
+                future_rain_idx=future_rain_idx,
             )
 
             if len(train_ds) == 0 or len(val_ds) == 0:
@@ -3428,7 +3613,7 @@ def main():
             # used that parameter -- it was accepted and silently discarded. Imbalance
             # is handled by the focal loss alpha/gamma below; kept here purely as a
             # logged diagnostic of how skewed this fold's training labels are.
-            kept_labels = train_ds.labels[train_ds.valid_t]
+            kept_labels = train_ds.labels[train_ds.target_t]
             total_samples = int(kept_labels.numel())
             total_floods  = int((kept_labels > 0).sum().item())
             if total_floods > 0:
@@ -3493,7 +3678,7 @@ def main():
             # Re-create model from scratch for this fold
             model = UrbanFlowSTGNN(
                 static_dim=X_static_cpu.shape[1],
-                dynamic_dim=len(dyn_cols),
+                dynamic_dim=len(dyn_cols) + int(args.future_rain),
                 hidden_dim=hidden,
                 seq_len=seq_len,
                 use_gat=use_gat,
@@ -3955,7 +4140,7 @@ def main():
                         results.append(run_physics_finetune(
                             model, base_best_state, exp_cfg["name"], exp_cfg["weights"],
                             train_loader, val_loader, X_static, edge_index, edge_attr, device,
-                            elevation_tensor, fold_rain_idx, loss_kwargs, physics_cfg,
+                            elevation_tensor, physics_rain_idx, loss_kwargs, physics_cfg,
                             amp_enabled, grad_accum_steps, args.log_every_batches,
                         ))
                     chosen = decide_physics_deployment(
@@ -4113,6 +4298,15 @@ def main():
         torch.save(deployed_state, weights_dir / final_version)
         (exp_dir / "latest_model.txt").write_text(final_version, encoding="utf-8")
         (weights_dir / "latest_model.txt").write_text(final_version, encoding="utf-8")
+        (exp_dir / "split.json").write_text(json.dumps({
+            "train_years": [int(y) for y in splits[-1][0]],
+            "val_years": [int(y) for y in splits[-1][1]],
+            "test_years": test_years,
+            "lead_hours": lead_hours,
+            "depth_input": bool(args.depth_input),
+            "future_rain": bool(args.future_rain),
+            "note": "scaler is fitted on train_years; test_years were never seen in training or selection",
+        }, indent=2), encoding="utf-8")
         (exp_dir / "model_selection.json").write_text(json.dumps(
             {**deploy_info, "swa_model_val_metrics": swa_eval_metrics}, indent=2, default=str),
             encoding="utf-8")

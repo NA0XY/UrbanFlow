@@ -643,3 +643,66 @@ body {
     padding: 0.8rem;
   }
 }
+
+/* ── Recorded replay controls ───────────────────────────── */
+.view-mode-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.35rem;
+  padding: 0.25rem;
+  margin: 0.75rem 0;
+  border-radius: 14px;
+  background: rgba(0, 0, 0, 0.05);
+}
+
+.view-mode-row button {
+  border: 0;
+  border-radius: 11px;
+  padding: 0.5rem 0.4rem;
+  font: inherit;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+}
+
+.view-mode-row button.active {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.95);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
+}
+
+.risk-dot.change-down {
+  background: #007aff;
+}
+
+.legend-note {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.metadata-chip-muted {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+
+.slider-utc {
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
+.peak-badge {
+  margin-left: 0.5rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  letter-spacing: 0.06em;
+  color: #fff;
+  background: var(--red);
+}
+
+.slider-labels span.active {
+  color: var(--text);
+  font-weight: 600;
+}

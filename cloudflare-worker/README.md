@@ -16,4 +16,4 @@ Before deployment:
 1. Create the D1 database and apply the migration in `migrations/0001_init.sql`.
 2. (Optional) Create the R2 bucket for saved map artifacts and add the `ARTIFACTS` binding.
 3. Set the `HF_SECRET_TOKEN` secret with `wrangler secret put HF_SECRET_TOKEN`.
-4. Update `wrangler.toml` with the real `database_id` and `HF_BASE_URL`.
+4. Update `wrangler.toml` with the real `database_id`, `HF_BASE_URL`, and `ALLOWED_ORIGIN` values for your active Pages project domain (for example `https://quantis.pages.dev` and preview subdomains under it).

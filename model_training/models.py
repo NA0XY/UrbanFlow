@@ -24,6 +24,10 @@ from torch_geometric.nn import GATv2Conv, GCNConv, GlobalAttention
 #  Utilities (used for physics penalty)
 # ────────────────────────────────────────────────
 
+# ────────────────────────────────────────────────
+#  Utilities (used for physics penalty)
+# ────────────────────────────────────────────────
+
 def focal_loss(
     pred: torch.Tensor,
     target: torch.Tensor,
@@ -324,6 +328,10 @@ class TemporalBlock(nn.Module):
         else:
             return self.norm(out[-1, :])      # (hidden)
 
+
+# =============================================================================
+# Main ST-GNN Model
+# =============================================================================
 
 # =============================================================================
 # Main ST-GNN Model

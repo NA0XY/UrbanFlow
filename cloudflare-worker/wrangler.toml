@@ -3,7 +3,7 @@ main = "src/index.ts"
 compatibility_date = "2026-04-11"
 
 [vars]
-ALLOWED_ORIGIN = "http://localhost:5173,https://urbanflow-frontend.pages.dev,https://*.urbanflow-frontend.pages.dev"
+ALLOWED_ORIGIN = "http://localhost:5173,https://quantis.pages.dev,https://*.quantis.pages.dev"
 DEFAULT_CITY = "bengaluru"
 HF_BASE_URL = "https://na0xy-urbanflow-inference.hf.space"
 HF_TIMEOUT_MS = 30000

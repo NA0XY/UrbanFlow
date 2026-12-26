@@ -1,0 +1,69 @@
+architecture:
+  dropout: 0.2
+  gat_heads: 4
+  gru_layers: 2
+  hidden_dim: 64
+  model_type: gatv2
+  num_spatial_layers: 1
+  use_hierarchical: false
+city: bengaluru
+hydrology:
+  calibrated_flood_mm: 15.0
+  calibration_note: 'surrogate (labels = simulator output); calibrate_hazard.py: hotspot
+    AUC 0.493, rate 0.336%-0.378%'
+  decay_lambda: 0.98
+  extreme_flood_mm: 300.0
+  fill_pits: true
+  lake_file: ~/urbanflow_fix/phase1b/water_bodies_bengaluru.parquet
+  lake_min_fraction: 0.5
+  municipal_drain_rate_mm: 0.5
+  nuisance_flood_mm: 100.0
+  route_substeps: 3
+  routing_fraction: 0.85
+  severe_flood_mm: 150.0
+  target_label: calibrated_flood_mm
+  time_of_concentration_hours: 12
+loss:
+  focal_alpha: 0.75
+  focal_gamma: 2.0
+  w_graph: 0.0002
+  w_mse: 0.0
+  w_risk: 0.0
+physics:
+  auto_scale: true
+  control: true
+  dry_prob_cap: 0.2
+  enabled: true
+  epochs: 4
+  lr: 1.0e-05
+  max_f1_drop: 0.02
+  max_phys_ratio: 0.25
+  max_scale_factor: 5.0
+  patience: 2
+  rain_dry_mm: 0.1
+  require_phys_viol_not_worse: true
+  sweep: false
+  weights:
+  - 0.05
+  - 0.05
+  - 0.05
+source: openmeteo
+task:
+  depth_channel: water_depth_log1p
+  depth_input: true
+  depth_scaling: log1p(residual_water_mm) / 4
+  future_rain: true
+  lead_hours: 3
+training:
+  batch_size: 15
+  curriculum: false
+  early_stop_min_delta: 0.001
+  early_stop_patience: 15
+  epochs: 30
+  grad_accum_steps: 2
+  keep_dry_ratio: 0.1
+  learning_rate: 0.0001
+  seed: 42
+  swa_lr: 2.0e-05
+  swa_start_epoch: 24
+  warmup_epochs: 5

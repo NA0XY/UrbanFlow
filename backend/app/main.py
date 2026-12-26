@@ -9,6 +9,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from .api.replay import router as replay_router
 from .api.routes import router as api_router
 
 app = FastAPI(title="UrbanFlow API")
@@ -22,6 +23,7 @@ app.add_middleware(
 )
 
 app.include_router(api_router, prefix="/api")
+app.include_router(replay_router, prefix="/api")
 
 
 @app.get("/")
